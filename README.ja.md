@@ -302,9 +302,9 @@ make readiness
 | `BORING_LLM_API_KEY` | `llm.api_key_env` がここを指す場合の API キー（認証 provider） |
 | `DOCKER_BIN` | GUI/launchd 環境の `PATH` に Docker がない場合に使う任意の Docker CLI パス |
 | `BORING_DISTILL_RESOLUTION` | 取り込み解像度の契約: `compact`, `standard`, `evidence`（デフォルト）, `forensic`; 検証失敗時は 1 回だけ補強し、それでも失敗したら `remember` をブロック |
-| `DISTILL_CLAMP` | Claude Code hook が distill LLM に送る最大文字数。`INGEST_CLAMP`、次に `12000` の順で決まります |
-| `CODEX_DISTILL_CLAMP` | Codex セッション向けの同じ値。`INGEST_CLAMP`、次に `12000` |
-| `DISTILL_BACKSTOP_CLAMP` | 呼び出し側が clamp せずに渡した場合だけ効く最終上限（`48000`）。上の 3 つのデフォルトより意図的に高く置き、そのいずれかを上げたときに黙って切り戻されないようにしています。ここに掛かった場合はどのノブを上げるべきかをログに出します |
+| `DISTILL_CLAMP` | 蒸留モデル呼び出し 1 回に載せる記録の最大文字数（hermes ワーカーが読む）。それより長いセッションはターン境界で分割し、1 つのノートにまとめます。`INGEST_CLAMP`、次に `12000` |
+| `BORING_DISTILL_MAX_CHUNKS` | セッションごとに蒸留するチャンク数の上限（`16`）。漏れたチャンクがあるとノートに `조각 n/m 만 증류함` と理由が書かれます |
+| `CODEX_DISTILL_CLAMP` | Codex hook が残す最大文字数（先頭と末尾）。`INGEST_CLAMP`、次に `12000` |
 | `RECALL_CLAIMS_PER_HIT` | 注入されるスニペットごとに同送する claim の数（`2`）。claim は何を決め、次に何をし、何に噛まれたかです — スニペットがそのノートが何についてかを言うなら、claim はそれが何に落ち着いたかを言います。実際の一週間の注入で実測: 1 個ならヒットあたり 59 文字、2 個なら 102 文字で、スニペット三つが既に使う 840 文字の隣です。ヒットの 54.4% が二つ目の claim を持ちます。`0` で同送を止めます |
 | `RECALL_RELEVANCE_MAX_DIST` | 取得した hit が主題からどれだけ外れているかを*測る*ための cosine 距離の上限（`0.514`）。この値で破棄することはありません — スカラー 1 つでは 2 つのクラスを分離できません（`data/eval` のバンドが重なり、`0.514` はライブ注入 23 件のうち 47.8% を捨てる値でした）。よって支払う代わりに報告だけします。`vector_cosine` のみを比較し、`text_rank` の hit や距離を持たない hit はこの値で判定しません |
 | `BORING_EVENT_LOG` | ローカル NDJSON fallback スプール。デフォルトは `~/.cache/oh-my-boring/events.ndjson` |

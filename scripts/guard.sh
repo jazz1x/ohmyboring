@@ -69,6 +69,7 @@ echo "5) python unit tests…"
 uv run --locked --extra memory python src/ohmyboring/test_config.py
 uv run --locked --extra memory python src/ohmyboring/ingest/test_note.py
 uv run --locked --extra memory python src/ohmyboring/ingest/test_chunk.py
+uv run --locked --extra memory python src/ohmyboring/distill/test_chunks.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_graph.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_prompts.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_run.py

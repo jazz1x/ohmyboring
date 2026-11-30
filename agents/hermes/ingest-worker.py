@@ -7,8 +7,8 @@ configured source dirs MINUS the per-session markers (done/pending/retry/dead) a
 distill_queue.
 
 Flow per cron tick:
-  1. OFFER — scan the source-dir window for eligible sessions, extract + clamp each transcript
-     to a size the engine can digest without derailing (~4k chars), and enqueue it into the
+  1. OFFER — scan the source-dir window for eligible sessions, extract each transcript whole
+     (the engine splits long ones into chunks), and enqueue it into the
      shared distill_queue (the same queue the host SessionEnd hooks write, FIFO by mtime).
      The scan only tops the queue up to one tick's worth — at most
      max(0, QUEUE_PER_TICK − current queue length) — so no offered session waits past
@@ -60,6 +60,7 @@ from ohmyboring.adapters import events as event_log
 from ohmyboring.adapters import llm, workflow_contract
 from ohmyboring.adapters.engine import DrudgeClient, check_drudge_writable
 from ohmyboring.distill import budget as distill_budget
+from ohmyboring.distill import chunks as distill_chunks
 from ohmyboring.distill import run as distill_run
 from ohmyboring.result import Err, Ok
 
@@ -130,9 +131,6 @@ match boring_config.schedule():
 WINDOW_H = _collect.window_hours
 MIN_KB = _collect.min_bytes / 1024
 STABLE_AGE_S = _collect.stable_age_seconds
-# Measured wiki-00000012707 (gemma4:12b, 10 sessions, 30 calls/clamp): 1st-gate misses 7/30 at 4000,
-# 1/30 at 8000, 0/29 at 12000; timeouts 0/30, 0/30, 1/30 (p95 68s/62s/96s of the 120s limit).
-CLAMP = int(os.environ.get("INGEST_CLAMP") or "8000")
 MIN_TEXT = 500  # below this = no real content → skip
 # A pending-marker prevents the same session being re-offered every tick while the agent is still
 # working on it (or just failed). It expires so a crashed tick doesn't pin a session forever.
@@ -216,38 +214,30 @@ class Drain:
     reason: str = ""
 
 
-#: Last-resort guard against *unbounded* input, not a quality knob — every agent path clamps with
-#: its own `transcript.*_distill_clamp()` first, so reaching this is a caller bug. The number and
-#: its rationale live in transcript.py with every other clamp; see `distill_backstop_clamp`.
-BACKSTOP_CLAMP = transcript.distill_backstop_clamp()
-
-
-def _within_backstop(text):
-    if len(text) <= BACKSTOP_CLAMP:
-        return text
-    text, _ = transcript.clamp_text(text, BACKSTOP_CLAMP)
-    print(
-        f"[distill-session] caller passed unclamped text; cut to {len(text)} chars by the "
-        f"{BACKSTOP_CLAMP}-char backstop. Raise the caller's own clamp, not this one.",
-        file=sys.stderr,
-    )
-    return text
+def _chunk_budget_reason():
+    """Asked before each chunk: today's events plus what this run has spent but not yet logged."""
+    spent_now = {"ts": datetime.now(verdict_core.WINDOW_TZ).isoformat(), **llm.run_usage_fields()}
+    return _budget_defer_reason(_budget_state(unlogged=[spent_now]))
 
 
 def _distill(item):
     return distill_run.distill_and_remember(
-        _within_backstop(item.text),
+        item.text,
         item.origin,
         item.repo,
         item.session_id,
         item.since,
         session_until=item.until,
+        chunk_chars=transcript.claude_distill_clamp(),
+        spend_gate=_chunk_budget_reason,
     )
 
 
 def _attempt(item):
     try:
         ok = _distill(item)
+    except distill_chunks.BudgetStopped as e:
+        return Drain("deferred", str(e))
     except Exception as e:  # noqa: BLE001 — model output can break the graph in any way; count it as a failed try
         return Drain("failed", f"{type(e).__name__}: {e}")
     return Drain("ok") if ok else Drain("failed", "queue distill failed")
@@ -261,6 +251,8 @@ def _drain_one(item):
     if attempt.status == "ok":
         markers.mark_done(item.session_id, upto=item.enqueued_at)
         distill_queue.remove(item.session_id)
+        return attempt
+    if attempt.status == "deferred":
         return attempt
     markers.mark_retry(item.session_id, reason=attempt.reason)
     if markers.is_dead(item.session_id):
@@ -318,7 +310,7 @@ def _hours_since_window_midnight(now):
     return max(1, math.ceil((now - midnight).total_seconds() / 3600))
 
 
-def _budget_state():
+def _budget_state(unlogged=()):
     """Today's (WINDOW_TZ) distillation spend against the daily limit."""
     match boring_config.distill_budget():
         case Err(reason):
@@ -340,7 +332,7 @@ def _budget_state():
     # A full page may hide older rows of the day, so it must not be summed as if it were the whole day.
     if len(rows) >= BUDGET_READ_LIMIT:
         return distill_budget.Unmeasured(f"events read clamped at {BUDGET_READ_LIMIT}")
-    return distill_budget.judge_day_budget(rows, now.date(), verdict_core.WINDOW_TZ, budget)
+    return distill_budget.judge_day_budget([*rows, *unlogged], now.date(), verdict_core.WINDOW_TZ, budget)
 
 
 def _budget_defer_reason(state):
@@ -416,7 +408,6 @@ def main(argv=None):
                 source_chars=original_text_chars,
             )
             continue
-        text, was_clamped = transcript.clamp_text(text, CLAMP)
         cwd = transcript_cwd(p)
         origin, repo, repo_source = _origin_repo(cwd)
         # The shared queue replaces the old printed prompt: enqueue() marks the session pending,
@@ -433,8 +424,6 @@ def main(argv=None):
             repo=repo,
             repo_source=repo_source,
             source_chars=original_text_chars,
-            emitted_chars=len(text),
-            clamped=was_clamped,
             slice_end="missing" if until is None else "transcript",
         )
     # DRAIN — after the offer scan, so a session offered this tick is processed this tick.
