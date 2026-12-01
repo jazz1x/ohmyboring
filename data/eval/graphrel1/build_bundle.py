@@ -36,6 +36,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents" / "shared"))
+from vault_note import split_frontmatter  # noqa: E402
+
 HUB_MAX = 20
 PER_CELL = 20
 DF_STOP = 0.02
@@ -89,8 +92,7 @@ def read_note(doc_id):
     if not p.is_file():
         return None
     t = p.read_text(errors="replace")
-    m = re.match(r"---\n(.*?)\n---\n?(.*)", t, re.S)
-    fm, body = (m.group(1), m.group(2)) if m else ("", t)
+    fm, body = split_frontmatter(t) or ("", t)
     tm = re.search(r"^title:\s*(.+)$", fm, re.M)
     title = tm.group(1).strip().strip("'\"") if tm else ""
     body = body.strip()
@@ -117,7 +119,7 @@ def build_stopwords():
     for p in (VAULT / "wiki").glob("*.md"):
         t = p.read_text(errors="replace")
         n += 1
-        for w in raw_tokens(t.split("---", 2)[-1] if t.startswith("---") else t):
+        for w in raw_tokens((split_frontmatter(t) or ("", t))[1]):
             df[w] += 1
     return ENGLISH_STOP | {w for w, c in df.items() if c > DF_STOP * n}, n
 
