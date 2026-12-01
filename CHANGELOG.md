@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Fixed
 
+- **긴 세션의 가운데 턴이 증류에 들어간다 (C-DISTILL-CHUNK1)** — claude 훅(12,000자)·hermes 워커의 창 훑기(8,000자)·백스톱(48,000자)이 앞뒤만 남기고 잘라 가운데가 원장에 안 들어갔다. 이제 기록을 통째로 큐에 넣고, 한도를 넘으면 턴 경계에서 조각으로 나눠 조각마다 증류한 뒤 노트 하나로 합친다(주장은 같은 subject/predicate 면 뒤 조각이 이김). 조각마다 하루 지출 한도를 보고, 상한(`BORING_DISTILL_MAX_CHUNKS`, 16)이나 한도에 걸리면 본문 첫 줄에 `조각 n/m 만 증류함` 을 적는다. 한도 이하 기록은 전과 같다. codex 훅의 자르기는 그대로다.
+
 - **sync no longer touches `ingested_at` on unchanged notes (C-SEATSTATE1)** — `heal_claim_edges` called `touch_ingested_at` whenever `upsert_claim_node_on` returned its static edge count (>0), so every note with a claim went dirty on every sync and the `project_links` pass rewrote nearly the whole corpus (dirty 99.7%, median 5,789.5s). It now touches only when edge rows were actually written.
 - **조언 회차마다 결과 1행을 남긴다 (C-ADVICEZERO1)** — 조언이 0개인 날은 `card_advice_written` 이 0행이고 이유는 실행과 함께 사라졌다. `store_advice` 가 제안 개수와 상관없이 `card_advice_run` 1행(후보 수·`AdviseStats` 전 칸·resolve 탈락 셋·written)을 기록한다.
 - **카드 검토 줄 동의가 간선을 쓴다 (C-AGREEEDGE1)** — 동의 누름은 사건 한 줄만 남겨 소유자 동의가 간선 judge 에 닿지 않았다(10-30 뒤 동의 0/3 owner). 이제 뒤집기처럼 세션마다 제안 종류의 판정을 먼저 쓴다. 엔진이 죽어 있으면 동의 누름도 그 줄에 실패로 보인다.

@@ -302,9 +302,9 @@ make readiness
 | `BORING_LLM_API_KEY` | `llm.api_key_env`가 여기를 가리킬 때의 API 키(인증 provider) |
 | `DOCKER_BIN` | GUI/launchd 환경의 `PATH`에 Docker가 없을 때 사용할 선택적 Docker CLI 경로 |
 | `BORING_DISTILL_RESOLUTION` | 적재 해상도 계약: `compact`, `standard`, `evidence`(기본), `forensic`; 검증 실패 시 한 번 보강하고 그래도 실패하면 `remember` 차단 |
-| `DISTILL_CLAMP` | Claude Code hook이 distill LLM에 보내는 최대 문자 수; `INGEST_CLAMP`, 그다음 `12000` 순으로 결정됩니다 |
-| `CODEX_DISTILL_CLAMP` | Codex 세션에 대한 동일한 값; `INGEST_CLAMP`, 그다음 `12000` |
-| `DISTILL_BACKSTOP_CLAMP` | 호출자가 clamp 하지 않고 넘긴 경우에만 걸리는 최후 상한(`48000`). 위 세 기본값보다 의도적으로 높게 두어, 그중 하나를 올렸을 때 조용히 되잘리지 않게 합니다. 여기 걸리면 어느 노브를 올려야 하는지 로그로 알려줍니다 |
+| `DISTILL_CLAMP` | 증류 모델 호출 한 번에 싣는 기록의 최대 문자 수(hermes 워커가 읽음). 더 긴 세션은 턴 경계에서 조각으로 나눠 노트 하나로 합칩니다. `INGEST_CLAMP`, 그다음 `12000` |
+| `BORING_DISTILL_MAX_CHUNKS` | 세션당 증류하는 조각 수 상한(`16`). 못 한 조각이 있으면 노트에 `조각 n/m 만 증류함` 과 까닭이 적힙니다 |
+| `CODEX_DISTILL_CLAMP` | Codex hook 이 남기는 최대 문자 수(앞뒤); `INGEST_CLAMP`, 그다음 `12000` |
 | `RECALL_CLAIMS_PER_HIT` | 주입되는 스니펫마다 함께 실어 보낼 claim 개수(`2`). claim은 무엇을 정했고 다음이 무엇이며 무엇에 물렸는지입니다 — 스니펫이 그 노트가 무엇에 관한 것인지 말한다면, claim은 그것이 무엇으로 끝났는지 말합니다. 실제 한 주 주입으로 실측: 1개면 히트당 59자, 2개면 102자이고 스니펫 세 개가 이미 쓰는 840자 옆입니다. 히트의 54.4%가 두 번째 claim을 가지고 있습니다. `0`이면 인계를 끕니다 |
 | `RECALL_RELEVANCE_MAX_DIST` | 회수된 hit이 주제에서 얼마나 벗어났는지를 *측정*하는 cosine 거리 상한(`0.514`). 이 값으로 버리는 일은 없습니다 — 스칼라 하나로는 두 부류가 갈리지 않습니다(`data/eval` 밴드가 겹치고, `0.514`는 라이브 주입 23건 중 47.8%를 버렸을 값입니다). 그래서 비용을 지불하는 대신 보고만 합니다. `vector_cosine`만 비교하며, `text_rank` hit이나 거리가 없는 hit은 이 값으로 판정하지 않습니다 |
 | `BORING_EVENT_LOG` | 로컬 NDJSON fallback 스풀; 기본값 `~/.cache/oh-my-boring/events.ndjson` |

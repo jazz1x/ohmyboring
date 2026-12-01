@@ -983,21 +983,38 @@ class DistillMainLoggingTests(unittest.TestCase):
         self.assertIn("[omb-distill] transcript not found", err)
 
 
-class ClampWiringTest(unittest.TestCase):
-    """The distill clamp must come from transcript.py, not a literal in the hook.
+class WholeTranscriptQueuedTest(unittest.TestCase):
+    """The hook queues every turn: cutting here would lose the middle before the engine can chunk it."""
 
-    This guards a defect that shipped: the hook read `or "2000"` while the extractor
-    produced a median of 12,420 chars, so the model saw 0.16% of a median session and
-    every upstream extraction improvement was discarded at this line. A literal here is
-    the regression, so the assertion is against the shared constant rather than a number
-    repeated in the test.
-    """
-
-    def test_clamp_admits_a_median_extraction(self):
-        # Measured over 40 real sessions (seed 11): extraction median 24,243 chars after
-        # the tool-action allowlist, 12,420 before. A clamp under the pre-allowlist median
-        # would mean the extractor's output never reaches the model intact.
-        self.assertGreaterEqual(distill.CLAMP, 12000)
+    def test_a_middle_turn_of_a_long_session_reaches_the_queue(self):
+        middle = "가운데에만 있는 결정: 보랏빛 코뿔소는 7번 포트를 쓴다"
+        turns = [f"앞 턴 {i} " + "a" * 900 for i in range(30)]
+        turns += [middle] + [f"뒤 턴 {i} " + "b" * 900 for i in range(30)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "long.jsonl"
+            path.write_text(
+                "".join(
+                    json.dumps({"message": {"role": "user", "content": t}}, ensure_ascii=False) + "\n"
+                    for t in turns
+                ),
+                encoding="utf-8",
+            )
+            payload = {
+                "session_id": "s-long",
+                "cwd": tmp,
+                "hook_event_name": "PreCompact",
+                "transcript_path": str(path),
+            }
+            with (
+                mock.patch.object(distill.sys, "stdin", io.StringIO(json.dumps(payload))),
+                mock.patch.object(distill.distill_queue, "enqueue", return_value=True) as enqueue,
+                mock.patch.object(distill.distill_queue, "resume_since", return_value=None),
+                mock.patch.object(distill, "_throttled", return_value=False),
+                mock.patch.object(distill, "is_automated_run", return_value=False),
+                mock.patch.object(distill, "git_remote_url", return_value=""),
+            ):
+                self.assertEqual(distill.main(), 0)
+        self.assertIn(middle, enqueue.call_args.args[0].text)
 
 
 def _read_last_event(path):

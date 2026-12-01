@@ -98,7 +98,8 @@ def _claude_tool_call_text(name: str, arguments) -> str:
     return text[:CLAUDE_TOOL_ARG_CHARS]
 
 
-# Claude-jsonl clamp ceiling. Widening extraction to include tool_use signatures
+# Claude-jsonl size of one model call: the hermes worker hands longer text over in chunks of this size.
+# The measurements below set the number when it was still a head/tail clamp. Widening extraction to include tool_use signatures
 # roughly doubles the median extract() size (measured on 40 real sessions, seed 11:
 # median 12420 -> 24243 chars; p90 179763; max 1525152 before clamping) — the
 # pre-widening default (2000, hardcoded in agents/claude-code/distill-session.py,
@@ -116,20 +117,6 @@ def claude_distill_clamp() -> int:
     """Resolve the claude-jsonl clamp limit, honouring the existing env knobs."""
     raw = os.environ.get("DISTILL_CLAMP") or os.environ.get("INGEST_CLAMP")
     return int(raw) if raw else CLAUDE_CLAMP_DEFAULT
-
-
-# Guard against *unbounded* input reaching the model when a caller forgot to clamp — deliberately
-# well above the three per-path defaults so a raised clamp passes through untouched. A guard set at
-# the same value as the knob it guards is a second, hidden knob: the previous one sat at 12000 and
-# silently cut a clamp raised to 20000 straight back down. Genuinely unclamped input is an order of
-# magnitude larger again (measured p90 raw extraction 179,763 chars, max 1,525,152), so the net
-# still catches what it is for. Lives here because this module is where every clamp number lives.
-BACKSTOP_CLAMP_DEFAULT = 48000
-
-
-def distill_backstop_clamp() -> int:
-    """Resolve the last-resort backstop used when a caller passes unclamped text."""
-    return _env_int("DISTILL_BACKSTOP_CLAMP", BACKSTOP_CLAMP_DEFAULT)
 
 
 def _after(obj: dict, since: float) -> bool:

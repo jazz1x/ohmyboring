@@ -108,7 +108,7 @@ class IngestWorkerTest(unittest.TestCase):
         run.assert_called_once()
         text, origin, repo, sid, _since = run.call_args.args
         self.assertEqual((sid, origin, repo), ("s1", "personal", ""))
-        self.assertIn("y" * 600, text)  # the clamped transcript is what the engine receives
+        self.assertIn("y" * 600, text)  # the transcript is what the engine receives
         # the offer is recorded as queued with the same fields the old pending offer carried
         queued = self._offer_events("s1")
         self.assertEqual(len(queued), 1)
@@ -117,8 +117,6 @@ class IngestWorkerTest(unittest.TestCase):
         self.assertEqual(queued[0]["origin"], "personal")
         self.assertEqual(queued[0]["repo"], "")
         self.assertGreaterEqual(queued[0]["source_chars"], 500)
-        self.assertEqual(queued[0]["emitted_chars"], len(text))
-        self.assertFalse(queued[0]["clamped"])
         self.assertEqual(queued[0]["workflow_node"], "transcript_prepared")
         # the processing result rides the existing ingest_queue event
         drained = [e for e in self._events() if e["event"] == "ingest_queue" and e.get("session_id") == "s1"]
@@ -204,7 +202,8 @@ class IngestWorkerTest(unittest.TestCase):
         os.utime(pending, (stale, stale))
         stdout, run = self._run_main()
         # the drain ran the pre-queued item; the scan did not overwrite it
-        run.assert_called_once_with("preset-text", "personal", "repo", "s-q", None, session_until=None)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args, ("preset-text", "personal", "repo", "s-q", None))
         self.assertEqual(self._offer_events("s-q"), [])
 
     def test_scan_tops_up_queue_to_one_ticks_worth(self):
@@ -325,18 +324,11 @@ class IngestWorkerTest(unittest.TestCase):
         ]
         self.assertEqual(drained[-1]["agent"], "codex")
 
-    def test_scan_records_clamp_when_transcript_is_cut(self):
-        source_chars = ingest_worker.CLAMP + 2000
-        self._write_session("s-big", text="z" * source_chars)
-        stdout, run = self._run_main()
-        queued = self._offer_events("s-big")
-        self.assertTrue(queued[-1]["clamped"])
-        # clamp_text snaps cuts to newline boundaries, so the emitted size is CLAMP plus
-        # at most one kept line — well under the unclamped source, and byte-identical to
-        # what the engine received.
-        self.assertLess(queued[-1]["emitted_chars"], source_chars)
-        self.assertLessEqual(queued[-1]["emitted_chars"], ingest_worker.CLAMP + 600)
-        self.assertEqual(len(run.call_args.args[0]), queued[-1]["emitted_chars"])
+    def test_scan_queues_a_long_transcript_whole(self):
+        self._write_session("s-big", text="z" * 50_000)
+        _stdout, run = self._run_main()
+        self.assertIn("z" * 50_000, run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs["chunk_chars"], 12000)
 
     # ── eligibility ─────────────────────────────────────────────────────────
 
@@ -393,7 +385,7 @@ class IngestWorkerTest(unittest.TestCase):
         self._queue("q-a-boom")
         self._queue("q-b-good")
 
-        def graph(text, origin, repo, sid, since, session_until=None):
+        def graph(text, origin, repo, sid, since, **_kwargs):
             if sid == "q-a-boom":
                 raise TypeError("expected string or bytes-like object, got 'int'")
             return True
@@ -510,7 +502,8 @@ class IngestWorkerTest(unittest.TestCase):
     def test_queue_success_marks_done_and_removes_file(self):
         self._queue("q-ok")
         run = self._drain_with(True)
-        run.assert_called_once_with("text", "personal", "repo", "q-ok", None, session_until=None)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args, ("text", "personal", "repo", "q-ok", None))
         self.assertTrue(self._done_exists("q-ok"))
         self.assertFalse(ingest_worker.distill_queue.is_queued("q-ok"))
         self.assertEqual(self._last_event()["status"], "ok")
@@ -532,60 +525,118 @@ class IngestWorkerTest(unittest.TestCase):
         self.assertEqual(self._last_event()["status"], "dead")
 
 
-class BackstopClampTests(unittest.TestCase):
-    """The backstop is the last-resort bound for a caller that forgot to clamp.
+class ChunkedDistillTests(unittest.TestCase):
+    """A long queued session goes through the worker to the real graph; only the model and remember are fake."""
 
-    It used to truncate silently with its own head/tail split, so raising a caller's clamp
-    above it looked like it worked while the extra text was cut back here under a different
-    rule. Both properties are pinned: it must announce itself, and it must use the shared
-    truncation algorithm rather than a second one that disagrees.
-    """
+    LIMIT = 12000
+    MIDDLE = "가운데에만 있는 결정: 보랏빛 코뿔소는 7번 포트를 쓴다"
+    NOTE = {
+        "title": "조각 증류 시험 노트",
+        "body": "\n".join(
+            f"## {head}\nPR #12 를 make 로 3개 확인했다."
+            for head in ("배경", "현재 상태", "목표", "결정", "근거", "결과", "다음")
+        ),
+        "claims": [
+            {"subject": "s", "predicate": f"p{n}", "value": "PR #12 를 make 로 확인했다", "kind": kind}
+            for n, kind in enumerate(("decision", "fact", "risk", "next"))
+        ],
+    }
 
-    def _run(self, text):
-        stderr = io.StringIO()
-        seen = {}
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "BORING_EVENT_LOG": str(Path(self.tmp.name) / "events.ndjson"),
+                "BORING_EVENT_SINK": "spool",
+                "BORING_DISTILL_DAILY_USD": "100",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        ingest_worker.markers.set_mark_dir(self.tmp.name)
+        self.day_events = []
+        engine_events = mock.patch.object(
+            ingest_worker.event_log, "recent_engine_events", side_effect=lambda *a, **k: self.day_events
+        )
+        engine_events.start()
+        self.addCleanup(engine_events.stop)
+
+    def _long_text(self):
+        before = [f"[user] 앞 턴 {n} PR #12 " + "a" * 900 for n in range(80)]
+        after = [f"[assistant] 뒤 턴 {n} make " + "b" * 900 for n in range(80)]
+        return "\n".join([*before, f"[assistant] {self.MIDDLE}", *after])
+
+    def _drain(self, text):
+        prompts, bodies = [], []
 
         def fake_llm(prompt):
-            seen["prompt"] = prompt
-            return None  # stop right after the clamp; nothing downstream is under test
+            prompts.append(prompt)
+            ingest_worker.llm._run_usage["llm_calls"] += 1
+            ingest_worker.llm._run_usage["llm_input_tokens"] += 1_000_000  # $0.10 a call
+            return json.loads(json.dumps(self.NOTE))
 
-        item = ingest_worker.distill_queue.QueueItem("s-backstop", "claude-code", "personal", "repo", text)
+        def fake_remember(_title, body, *_args, **_kwargs):
+            bodies.append(body)
+            return mock.Mock(ok=True, status="remembered")
+
+        item = ingest_worker.distill_queue.QueueItem("s-long", "claude-code", "personal", "repo", text)
+        ingest_worker.distill_queue.enqueue(item)
         with (
             mock.patch.object(ingest_worker.llm, "call_llm", fake_llm),
-            mock.patch.object(ingest_worker.sys, "stderr", stderr),
+            mock.patch("ohmyboring.adapters.engine.call_remember", fake_remember),
         ):
-            ingest_worker._distill(item)
-        return seen.get("prompt", ""), stderr.getvalue()
+            result = ingest_worker._drain_one(item)
+        return result, prompts, bodies
 
-    def test_backstop_sits_above_every_caller_default(self):
-        # The previous backstop equalled the caller defaults, so raising a caller's clamp was
-        # silently undone here. A guard at the same value as the knob it guards is a hidden knob.
-        transcript = ingest_worker.transcript
-        for accessor in (
-            transcript.claude_distill_clamp,
-            transcript.codex_distill_clamp,
-        ):
-            self.assertGreater(ingest_worker.BACKSTOP_CLAMP, accessor())
+    @staticmethod
+    def _transcript_of(prompt):
+        return prompt.split("=== SESSION TRANSCRIPT ===\n", 1)[1]
 
-    def test_over_backstop_is_cut_and_announced(self):
-        text = "\n".join(f"line {i} " + "x" * 60 for i in range(4000))
-        self.assertGreater(len(text), ingest_worker.BACKSTOP_CLAMP)
-        _prompt, err = self._run(text)
-        self.assertIn("backstop", err)
-        self.assertIn("unclamped", err)
+    def test_a_sentence_only_in_the_middle_reaches_a_chunk_prompt(self):
+        text = self._long_text()
+        result, prompts, bodies = self._drain(text)
+        sent = [self._transcript_of(p) for p in prompts]
+        self.assertTrue(any(self.MIDDLE in part for part in sent), "middle sentence in no prompt")
+        self.assertTrue(all(len(part) <= self.LIMIT for part in sent))
+        self.assertEqual("".join(sent), text)
+        self.assertEqual(result.status, "ok")
+        self.assertNotIn("만 증류함", bodies[0])
 
-    def test_under_backstop_is_untouched_and_silent(self):
-        text = "short enough\n" * 10
-        _prompt, err = self._run(text)
-        self.assertNotIn("backstop", err)
+    def test_a_short_record_is_one_call_with_the_unchanged_prompt(self):
+        text = "[user] PR #12 를 make 로 확인해줘\n" + "[assistant] " + "c" * 11000
+        _result, prompts, bodies = self._drain(text)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(self._transcript_of(prompts[0]), text)
+        self.assertNotIn("[조각", bodies[0])
 
-    def test_backstop_uses_the_shared_truncator(self):
-        # clamp_text snaps to newline boundaries; the old inline split did not. If the backstop
-        # ever goes back to slicing by index this lands mid-line and the assertion fails.
-        text = "\n".join("y" * 200 for _ in range(1200))
-        prompt, _err = self._run(text)
-        body = prompt[prompt.find("y" * 200) :]
-        self.assertNotIn("y" * 201, body)
+    def test_spent_budget_stops_the_remaining_chunks_and_the_note_says_so(self):
+        with mock.patch.dict(os.environ, {"BORING_DISTILL_DAILY_USD": "0.25"}):
+            result, prompts, bodies = self._drain(self._long_text())
+        self.assertEqual(len(prompts), 3)
+        total = len(ingest_worker.distill_chunks.split(self._long_text(), self.LIMIT))
+        self.assertEqual(
+            bodies[0].splitlines()[0], f"조각 3/{total} 만 증류함 — daily budget: $0.30 >= $0.25"
+        )
+        self.assertEqual(result.status, "ok")
+
+    def test_budget_gone_before_the_first_chunk_defers_without_spending_a_try(self):
+        self.day_events = [
+            {"ts": datetime.now(UTC).isoformat(), "llm_input_tokens": 2_000_000_000, "llm_output_tokens": 0}
+        ]
+        result, prompts, bodies = self._drain(self._long_text())
+        self.assertEqual((prompts, bodies), ([], []))
+        self.assertEqual(result.status, "deferred")
+        self.assertTrue(ingest_worker.distill_queue.is_queued("s-long"))
+        self.assertFalse(ingest_worker.markers.is_retry("s-long", ttl=3600))
+
+    def test_chunk_cap_is_named_in_the_note(self):
+        with mock.patch.dict(os.environ, {"BORING_DISTILL_MAX_CHUNKS": "4"}):
+            _result, prompts, bodies = self._drain(self._long_text())
+        total = len(ingest_worker.distill_chunks.split(self._long_text(), self.LIMIT))
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual(bodies[0].splitlines()[0], f"조각 4/{total} 만 증류함 — 조각 수 상한 4")
 
 
 class ReachableTests(unittest.TestCase):

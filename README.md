@@ -303,9 +303,9 @@ The model ids must match what LM Studio reports. `make verify-llm` also calls `/
 | `BORING_LLM_API_KEY` | API key when `llm.api_key_env` points here (auth providers) |
 | `DOCKER_BIN` | optional Docker CLI path when GUI/launchd environments do not include Docker in `PATH` |
 | `BORING_DISTILL_RESOLUTION` | distillation detail contract: `compact`, `standard`, `evidence` (default), or `forensic`; verifier failures repair once, then block `remember` |
-| `DISTILL_CLAMP` | max characters the Claude Code hook sends to the distill LLM; falls back to `INGEST_CLAMP`, then `12000` |
-| `CODEX_DISTILL_CLAMP` | same, for Codex sessions; falls back to `INGEST_CLAMP`, then `12000` |
-| `DISTILL_BACKSTOP_CLAMP` | last-resort ceiling (`48000`) applied only when a caller passes unclamped text. It sits well above the three defaults on purpose, so raising one of them is not silently undone; hitting it logs which knob to raise instead |
+| `DISTILL_CLAMP` | max transcript characters per distill model call, read by the hermes worker; longer sessions are split at turn boundaries and merged into one note. Falls back to `INGEST_CLAMP`, then `12000` |
+| `BORING_DISTILL_MAX_CHUNKS` | max chunks distilled per session (`16`); a note that skipped any says `조각 n/m 만 증류함` and why |
+| `CODEX_DISTILL_CLAMP` | max characters the Codex hook keeps (head and tail); falls back to `INGEST_CLAMP`, then `12000` |
 | `RECALL_CLAIMS_PER_HIT` | how many settled claims ride along with each injected snippet (`2`). A claim is what was decided, what is next, or what bit you — the snippet says what the note is about, these say what it concluded. Measured on a week of real injections: one claim costs 59 characters per hit and two cost 102, against the 840 three snippets already spend, and 54.4% of hits have a second claim to give. `0` turns the handover off |
 | `RECALL_RELEVANCE_MAX_DIST` | cosine-distance ceiling used to *measure* how off-topic a recalled hit is (`0.514`). Nothing is ever discarded on it — a scalar cannot separate the two classes (the `data/eval` bands overlap, and `0.514` would have discarded 47.8% of 23 live injections), so recall reports the cost instead of paying it. Only compares `vector_cosine` distances; a `text_rank` hit or one with no distance is never judged by it |
 | `BORING_EVENT_LOG` | local NDJSON fallback spool; defaults to `~/.cache/oh-my-boring/events.ndjson` |
