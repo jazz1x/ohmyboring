@@ -48,7 +48,7 @@ run_doctor() {
 # Case (h) asserts doctor's own exit code, so the rest of the fixture has to pass --strict too:
 # wired hooks (with a deliverable SessionEnd command), a fresh note and hook marker, a healthy
 # compose stack, and no door. The fake docker answers only the calls doctor makes.
-mkdir -p "$tmp/home/.claude" "$tmp/fakebin" "$boring/vault/wiki"
+mkdir -p "$tmp/home/.claude" "$tmp/fakebin" "$boring/vault/wiki" "$tmp/home/.cache/boring-distill/queue"
 touch "$boring/vault/wiki/wiki-0001.md"
 touch "$tmp/home/.cache/boring-distill/session.ts"
 cat > "$tmp/home/.claude/settings.json" <<'JSON'
@@ -62,6 +62,8 @@ case "${1:-} ${2:-}" in
   "compose exec") exit 0 ;;
 esac
 [ "${1:-}" = logs ] && { echo "INFO ready"; exit 0; }
+# (d7c) boring-agent's bind mounts: one real, filled folder of the fixture home.
+[ "${1:-}" = inspect ] && { echo "$HOME/.claude"; exit 0; }
 exit 0
 SH
 chmod +x "$tmp/fakebin/docker"

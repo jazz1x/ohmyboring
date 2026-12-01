@@ -84,6 +84,9 @@ failed_maintenance=0
 failed_card=0
 failed_eventlog=0
 failed_door_image=0   # --fix never rebuilds the door; it only prints the command
+failed_queue=0        # (d7a)–(d7c): stalls to be fixed by a person; --fix repairs none of them
+failed_cron=0
+failed_shared=0
 
 ok()   { echo "✓ $1"; }
 bad()  { echo "✗ $1"; }
@@ -114,6 +117,9 @@ log_doctor_event() {
             --field "failed_maintenance=$failed_maintenance" \
             --field "failed_card=$failed_card" \
             --field "failed_eventlog=$failed_eventlog" \
+            --field "failed_queue=$failed_queue" \
+            --field "failed_cron=$failed_cron" \
+            --field "failed_shared=$failed_shared" \
             --field "drudge_down=$drudge_down"; then
             echo "⚠ doctor event log write failed" >&2
         fi
@@ -1154,6 +1160,240 @@ if [ -f "$door_dockerfile" ]; then
     fi
 fi
 
+# (d7) Three alarms for a distill that stops without a sound. 2026-11-27 11:45 the two folders hermes
+# read (omb-distill, omb-card) were deleted worktrees and read empty: distill failed every 20
+# minutes, the queue grew to 365 items, the morning card failed from 11-28, and for three days
+# nothing here went red. Each probe below is one of the places that stall showed up. "No reading"
+# is red in all of them — an unreadable queue, jobs file or container must never look like an
+# empty one.
+#
+# The readers are Python files written out first, not heredocs inside $( ): macOS /bin/sh is bash 3.2,
+# which cannot parse an unbalanced quote or paren (the regexes below) in a heredoc inside $( ).
+d7_tmp="$(mktemp -d)"
+
+# (d7a) The oldest waiting distill item. The queue is the hand-off between the SessionEnd hooks and
+# the hermes ingest worker (agents/shared/distill_queue.py queue_dir(): <MARK_DIR>/queue); a worker
+# that drains nothing leaves its oldest item aging, whatever the worker's own log says.
+queue_dir="$MARK_DIR/queue"
+queue_max_age_s="${BORING_QUEUE_MAX_AGE_S:-21600}"
+if [ ! -d "$queue_dir" ] || [ ! -r "$queue_dir" ] || [ ! -x "$queue_dir" ]; then
+    bad "cannot measure the distill queue — $queue_dir is missing, not a folder, or not readable"
+    failed_queue=1
+else
+    queue_n=0
+    queue_oldest_epoch=""
+    queue_oldest_file=""
+    for queue_item in "$queue_dir"/*.json; do
+        [ -e "$queue_item" ] || continue
+        queue_n=$((queue_n + 1))
+        queue_item_epoch="$(mtime_epoch "$queue_item")"
+        if [ -z "$queue_oldest_epoch" ] || [ "$queue_item_epoch" -lt "$queue_oldest_epoch" ]; then
+            queue_oldest_epoch="$queue_item_epoch"
+            queue_oldest_file="$queue_item"
+        fi
+    done
+    if [ "$queue_n" -eq 0 ]; then
+        ok "distill queue is empty ($queue_dir)"
+    else
+        queue_age_s=$(( $(date +%s) - queue_oldest_epoch ))
+        queue_age_h=$((queue_age_s / 3600))
+        if [ "$queue_oldest_epoch" -le 0 ]; then
+            bad "cannot measure the distill queue — no modification time for ${queue_oldest_file##*/}"
+            failed_queue=1
+        elif [ "$queue_age_s" -gt "$queue_max_age_s" ]; then
+            bad "distill queue is stalled — the oldest of $queue_n waiting items is ${queue_age_h}h old (limit $((queue_max_age_s / 3600))h): ${queue_oldest_file##*/}"
+            failed_queue=1
+        else
+            ok "distill queue: $queue_n waiting, oldest ${queue_age_h}h old (limit $((queue_max_age_s / 3600))h)"
+        fi
+    fi
+fi
+
+# (d7b) A hermes job whose last three runs all died. Newest by mtime: the output folder is rotated
+# to a fixed count, so a file count never moves and says nothing about recency. Three runs, not
+# one, because a single failed run is a bad minute; fewer than three runs is not a verdict.
+if [ ! -d "$HERMES_HOME" ]; then
+    warn "hermes job failures: 모름 — $HERMES_HOME does not exist, so no job was checked (not the same as working)"
+else
+    cron_jobs_json="$HERMES_HOME/cron/jobs.json"
+    cat >"$d7_tmp/cron.py" <<'PY'
+import json, os, re, sys
+
+jobs_path, out_root = sys.argv[1], sys.argv[2]
+try:
+    with open(jobs_path, encoding="utf-8") as fh:
+        jobs = json.load(fh).get("jobs", [])
+except FileNotFoundError:
+    # Same reading as the morning-card check above: a hermes home with no job record at all is 모름.
+    print("ABSENT")
+    sys.exit(0)
+except (OSError, ValueError, AttributeError) as exc:
+    print(f"UNREADABLE\t{type(exc).__name__}")
+    sys.exit(0)
+failed_status = re.compile(r"^\*\*Status:\*\*\s*script failed", re.MULTILINE)
+error_line = re.compile(r"Error|Exception")
+enabled = judged = 0
+for job in jobs:
+    if not job.get("enabled"):
+        continue
+    enabled += 1
+    job_dir = os.path.join(out_root, str(job.get("id", "")))
+    try:
+        files = [os.path.join(job_dir, n) for n in os.listdir(job_dir)]
+        files = sorted((f for f in files if os.path.isfile(f)),
+                       key=lambda f: (os.path.getmtime(f), f), reverse=True)[:3]
+    except OSError:
+        continue
+    if len(files) < 3:
+        continue
+    judged += 1
+    texts = []
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                texts.append(fh.read())
+        except OSError:
+            break
+    if len(texts) < 3 or not all(failed_status.search(t) for t in texts):
+        continue
+    after = texts[0].split("stderr:", 1)[-1].splitlines()
+    lines = [ln.strip() for ln in after if ln.strip()]
+    first = next((ln for ln in lines if error_line.search(ln)), lines[0] if lines else "no stderr")
+    print(f"FAIL\t{job.get('name', '?')}\t{job.get('id', '?')}\t{first[:200]}")
+print(f"COUNT\t{enabled}\t{judged}")
+PY
+    cron_verdict=$(python3 "$d7_tmp/cron.py" "$cron_jobs_json" "$HERMES_HOME/cron/output")
+    cron_rc=$?
+    case "$cron_verdict" in
+        ABSENT*)
+            warn "hermes job failures: 모름 — no job record at $cron_jobs_json, so no job was checked (not the same as working)"
+            ;;
+        UNREADABLE*)
+            bad "cannot measure hermes jobs — $cron_jobs_json exists but cannot be read as JSON (${cron_verdict#UNREADABLE	})"
+            failed_cron=1
+            ;;
+        *)
+            cron_counts=$(printf '%s\n' "$cron_verdict" | sed -n 's/^COUNT	//p')
+            if [ "$cron_rc" -ne 0 ] || [ -z "$cron_counts" ]; then
+                bad "cannot measure hermes jobs — the reader of $cron_jobs_json failed (exit $cron_rc)"
+                failed_cron=1
+            else
+                cron_enabled="${cron_counts%%	*}"
+                cron_judged="${cron_counts##*	}"
+                cron_failing=$(printf '%s\n' "$cron_verdict" | grep -c '^FAIL	' || true)
+                if [ "$cron_failing" -gt 0 ]; then
+                    printf '%s\n' "$cron_verdict" | sed -n 's/^FAIL	\([^	]*\)	\([^	]*\)	\(.*\)$/\1 (\2): \3/p' | while IFS= read -r cron_line; do
+                        bad "hermes job stopped — last 3 runs all 'script failed': $cron_line"
+                    done
+                    failed_cron=1
+                else
+                    ok "hermes jobs: 0 of $cron_judged judged (of $cron_enabled enabled) failed its last 3 runs"
+                fi
+            fi
+            ;;
+    esac
+fi
+
+# (d7c) A shared path that points at a worktree. A worktree is deleted when its branch is done, and
+# whatever still reads through it reads nothing — silently. Two readers matter: the hermes
+# container's mounts, and the global Claude hooks.
+shared_bad=0
+if ! shared_docker="$(resolve_docker)"; then
+    bad "cannot measure boring-agent mounts — docker not found"
+    shared_bad=1
+elif ! agent_mounts="$("$shared_docker" inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' boring-agent 2>&1)"; then
+    bad "cannot measure boring-agent mounts — docker inspect boring-agent failed: $agent_mounts"
+    shared_bad=1
+else
+    agent_mount_n=0
+    while IFS= read -r mount_src; do
+        [ -n "$mount_src" ] || continue
+        agent_mount_n=$((agent_mount_n + 1))
+        case "$mount_src" in
+            */.claude/worktrees/*) bad "boring-agent mount sits under .claude/worktrees (deleted with its branch): $mount_src"; shared_bad=1 ;;
+            *)
+                if [ ! -e "$mount_src" ]; then
+                    bad "boring-agent mount does not exist on this host: $mount_src"; shared_bad=1
+                elif [ -d "$mount_src" ] && [ -f "$mount_src/.git" ]; then
+                    bad "boring-agent mount is a git worktree (its .git is a file): $mount_src"; shared_bad=1
+                elif [ -d "$mount_src" ] && [ -z "$(ls -A "$mount_src" 2>/dev/null)" ]; then
+                    bad "boring-agent mount is an empty folder: $mount_src"; shared_bad=1
+                fi
+                ;;
+        esac
+    done <<EOF
+$agent_mounts
+EOF
+    if [ "$agent_mount_n" -eq 0 ]; then
+        bad "cannot measure boring-agent mounts — docker inspect listed no bind mount"
+        shared_bad=1
+    fi
+fi
+cat >"$d7_tmp/hooks.py" <<'PY'
+import json, os, re, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        doc = json.load(fh)
+    hooks = doc.get("hooks", {}) or {}
+    commands = [h.get("command", "") for groups in hooks.values() for g in groups for h in g.get("hooks", [])]
+except (OSError, ValueError, AttributeError, TypeError) as exc:
+    print(f"UNREADABLE\t{type(exc).__name__}")
+    sys.exit(0)
+absolute = re.compile(r"""(?:^|(?<=[\s'"=(]))(/(?:[\w.@+-]+/)*[\w.@+-]+)""")
+seen = set()
+for cmd in commands:
+    for path in absolute.findall(cmd):
+        if path in seen:
+            continue
+        seen.add(path)
+        if "/.claude/worktrees/" in path:
+            print(f"WORKTREE\t{path}")
+        elif not os.path.exists(path):
+            # The command may test the path itself and fall back (`S=<path>; [[ -r $S ]] && … || …`);
+            # then a missing path is the designed fallback, not a dead pointer. Say so, don't redden.
+            quoted = re.escape(path)
+            var = re.search(r"(\w+)=[\"']?" + quoted, cmd)
+            probe = r"-[efrxs]\s+[\"']?"
+            guarded = re.search(probe + quoted, cmd) or (
+                var and re.search(probe + r"\$\{?" + var.group(1) + r"\b", cmd))
+            print(f"{'GUARDED' if guarded else 'MISSING'}\t{path}")
+print(f"COUNT\t{len(seen)}")
+PY
+hook_paths=$(python3 "$d7_tmp/hooks.py" "$settings")
+hook_rc=$?
+case "$hook_paths" in
+    UNREADABLE*)
+        bad "cannot measure hook paths — $settings is missing or not JSON (${hook_paths#UNREADABLE	})"
+        shared_bad=1
+        ;;
+    *)
+        if [ "$hook_rc" -ne 0 ] || ! printf '%s\n' "$hook_paths" | grep -q '^COUNT	'; then
+            bad "cannot measure hook paths — the reader of $settings failed (exit $hook_rc)"
+            shared_bad=1
+        else
+            hook_path_n=$(printf '%s\n' "$hook_paths" | sed -n 's/^COUNT	//p')
+            hook_path_bad=0
+            while IFS='	' read -r hook_kind hook_path; do
+                case "$hook_kind" in
+                    WORKTREE) bad "Claude hook command names a path under .claude/worktrees: $hook_path"; shared_bad=1; hook_path_bad=$((hook_path_bad + 1)) ;;
+                    MISSING) bad "Claude hook command names a file that does not exist: $hook_path"; shared_bad=1; hook_path_bad=$((hook_path_bad + 1)) ;;
+                    GUARDED) warn "Claude hook command names $hook_path, which does not exist — the command tests for it and falls back, so it still runs" ;;
+                esac
+            done <<EOF
+$hook_paths
+EOF
+            [ "$hook_path_bad" -eq 0 ] && ok "Claude hook commands: $hook_path_n absolute path(s), none under .claude/worktrees or missing"
+        fi
+        ;;
+esac
+if [ "$shared_bad" -eq 1 ]; then
+    failed_shared=1
+else
+    ok "shared paths: boring-agent mounts ($agent_mount_n bind) are real, filled, non-worktree folders"
+fi
+rm -rf "$d7_tmp"
+
 if [ "$FIX" -eq 1 ]; then
     echo
     echo "Applying fixes..."
@@ -1165,6 +1405,9 @@ if [ "$FIX" -eq 1 ]; then
     # The door is built from the worktree the operator is in; a rebuild here would bake whatever
     # is checked out, so --fix only names the command.
     [ "$failed_door_image" -eq 1 ] && echo "  → door image is stale or unmeasurable: run 'make door-build && make door-up' yourself (--fix does not rebuild it)"
+    # A stalled queue, a failing hermes job and a worktree-pointing path are all decisions about
+    # someone's folders; --fix deletes and rewrites none of them (same reason as the door above).
+    [ "$failed_queue" -eq 1 ] || [ "$failed_cron" -eq 1 ] || [ "$failed_shared" -eq 1 ] && echo "  → distill stall alarms (d7): read the ✗ lines above and fix the named folder or job yourself (--fix repairs none of them)"
     echo
     echo "Re-running doctor to verify..."
     if [ "$STRICT" -eq 1 ]; then
@@ -1175,8 +1418,8 @@ fi
 
 echo
 if [ "$STRICT" -eq 1 ]; then
-    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}${failed_door_image}"
-    if [ "$failures" = "0000000000000000" ]; then
+    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}${failed_door_image}${failed_queue}${failed_cron}${failed_shared}"
+    if [ "$failures" = "0000000000000000000" ]; then
         ok "readiness: all doctor checks passed — briefing/write-door dependencies are ready."
         log_doctor_event ok
         exit 0
