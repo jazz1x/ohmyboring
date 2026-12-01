@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 ## [Unreleased]
 
 ### Changed
+- **feat(verdict): 주입 채널 판정 기간을 2026-12-03~12-09(7일, 연장 없음)로 다시 미리 등록한다** — `WINDOW_SINCE`·`WINDOW_UNTIL`·`MIDPOINT`(12-06). 지난 기간 11-23~11-29 는 11-26~29 주입이 꺼져 있어(노트 40269) 판정 무효다. 지표·하한·문턱은 그대로. 주입 훅(`hooks/recall.py`)은 같은 날 다시 켠다.
 - **feat(doctor): 증류가 소리 없이 멈추면 그날 안에 빨갛게 — 세 점검(d7)** — 2026-11-27 헤르메스가 읽던 폴더가 지워진 워크트리라 증류가 사흘 멈췄는데 아무것도 빨개지지 않았다. (d7a) 증류 대기열(`~/.cache/boring-distill/queue`) 에서 가장 오래된 `.json` 이 6시간(`BORING_QUEUE_MAX_AGE_S`)을 넘으면 빨강, 폴더가 없거나 못 읽어도 빨강(빈 대기열은 초록). (d7b) 켜진 hermes 작업마다 출력 폴더에서 mtime 이 가장 새 파일 3개가 모두 `script failed` 면 빨강이고 작업 이름과 첫 오류 줄을 찍는다(파일 개수는 50 에서 포화되므로 세지 않는다). (d7c) `boring-agent` 의 bind 마운트 원본이 `.claude/worktrees/` 아래·git 워크트리(`.git` 이 파일)·없는 폴더·빈 폴더이거나, `~/.claude/settings.json` 훅 명령의 절대 경로가 워크트리 아래이거나 없는 파일이면 빨강. docker 를 못 부르거나 settings 를 못 읽으면 그 반쪽은 「측정 불가」 빨강. 명령이 스스로 존재를 확인하고 대체하는 경로(`[[ -r $S ]]`)는 빨강 아닌 `!` 줄. 실패 플래그는 `failed_queue`·`failed_cron`·`failed_shared` 이고 `--fix` 는 아무것도 고치지 않는다.
 - **feat(verdict): 주입 채널 판정 기간을 2026-11-23~11-29(7일, 연장 없음)로 미리 등록한다** — `verdict_core` 의 `WINDOW_SINCE`·`WINDOW_UNTIL`·`MIDPOINT`(11-26)를 옮겼다. 끝 날짜를 포함한다. 지표·하한(세션 20, 주입 프롬프트 200)·문턱(2배, 3pp, +1pp)은 그대로다. PRD §2 의 기간 줄도 「7일, 하한 미달·사이 칸 모두 연장 없음, 날마다 한 줄 읽기」로 바꿨다.
 - **feat(uptake-verdict): `--until` 로 지난 기간을 자기 위 경계로 읽는다** — `--since` 만 있으면 위 경계가 `WINDOW_UNTIL` 에 묶여 지난 기간이 0행으로 나오던 것. 기본값은 등록된 창의 끝이다.
