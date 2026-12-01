@@ -974,7 +974,7 @@ if [ -f "$wiring" ]; then
     if reg_out="$(python3 "$wiring" --check-registrations --boring-home "$BORING_HOME" 2>&1)"; then
         ok "no hook of ours is registered twice (${reg_out##*checked_configs=})"
     else
-        bad "HOOK REGISTERED TWICE — $reg_out. Every prompt fires it twice, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2)."
+        bad "HOOK REGISTERED TWICE — $reg_out. The same event fires it twice, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2)."
         failed_hooks=1
     fi
 fi

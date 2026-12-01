@@ -1289,6 +1289,46 @@ def test_duplicate_registrations_pass_when_every_role_is_registered_once():
         assert rc == 0, err.getvalue()
 
 
+def _report_for_events(checkout: Path, base: Path, events: list):
+    """Run the registration check on a settings file that registers distill-session.py once
+    under each listed event name (repeat a name to register it twice under that event)."""
+    command = f"{sys.executable} {checkout}/agents/claude-code/distill-session.py"
+    hooks = {}
+    for event in events:
+        hooks.setdefault(event, [{"matcher": "", "hooks": []}])[0]["hooks"].append(
+            {"type": "command", "command": command}
+        )
+    settings = base / "settings.json"
+    settings.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    err = io.StringIO()
+    with (
+        mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)),
+        mock.patch.object(agent_wiring, "_REGISTRATION_FILES", (("claude-code", str(settings)),)),
+        redirect_stdout(io.StringIO()),
+        redirect_stderr(err),
+    ):
+        rc = agent_wiring._report_duplicate_registrations()
+    return rc, err.getvalue()
+
+
+def test_same_script_under_two_different_events_is_not_a_duplicate():
+    """Control: SessionEnd + PreCompact each run distill-session.py once. The count used to be
+    per script across events, so this read as 'registered twice' (doctor d5e false alarm)."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        rc, err = _report_for_events(checkout, Path(d), ["SessionEnd", "PreCompact"])
+        assert rc == 0, err
+
+
+def test_same_script_twice_under_one_event_is_still_a_duplicate():
+    """Mutant: the same event registered twice must still go red, with the event named."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        rc, err = _report_for_events(checkout, Path(d), ["PreCompact", "PreCompact"])
+        assert rc != 0
+        assert "event=PreCompact" in err and "count=2" in err, err
+
+
 def test_drop_duplicate_hooks_removes_a_role_registered_from_a_deleted_checkout():
     """Claude settings have the same hole: a role rooted at a checkout that no longer
     exists matched no role at all, so it survived every install."""
@@ -1359,4 +1399,6 @@ if __name__ == "__main__":
     test_wire_claude_code_leaves_a_strangers_recall_hook_untouched()
     test_duplicate_registrations_count_the_same_role_from_two_checkouts()
     test_duplicate_registrations_pass_when_every_role_is_registered_once()
+    test_same_script_under_two_different_events_is_not_a_duplicate()
+    test_same_script_twice_under_one_event_is_still_a_duplicate()
     print("ok - agent_wiring failure propagation + hermes wiring + settings_path")
