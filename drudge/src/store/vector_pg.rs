@@ -45,7 +45,7 @@ impl Pg<'_> {
                  WHERE c.source_path <> $1 AND c.embedding IS NOT NULL
                  GROUP BY c.source_path
                  HAVING MIN(c.embedding <=> s.embedding) <= $2
-                 ORDER BY dist ASC
+                 ORDER BY dist ASC, c.source_path ASC
                  LIMIT $3;",
                 &[&source_path, &max_dist, &limit],
             )
