@@ -1218,6 +1218,7 @@ fn spawn_server(dsn: &str, port: u16) -> ServerGuard {
         .env("PG_DSN", dsn)
         .env("BORING_HTTP_ADDR", format!("127.0.0.1:{port}"))
         .env("BORING_BRIEF_HOUR", "99")
+        .env("BORING_SYNC_DISABLED", "1") // no startup sync racing the test's own DB reads
         .env_remove("BORING_VAULT_DIR")
         .env_remove("BORING_LLM_BASE_URL")
         .env_remove("BORING_LLM_MODEL")
@@ -1995,6 +1996,10 @@ fn spawn_server_with_vault(
         .env("PG_DSN", dsn)
         .env("BORING_HTTP_ADDR", format!("127.0.0.1:{port}"))
         .env("BORING_BRIEF_HOUR", "99")
+        // No startup sync: it takes `sync_lock` right after /health answers, and a /remember that
+        // lands then is indexed later by a background worker — the test would read the DB first.
+        // A test that wants a sync POSTs /sync and gets its answer.
+        .env("BORING_SYNC_DISABLED", "1")
         .env("BORING_VAULT_DIR", vault)
         .env("BORING_LLM_BASE_URL", llm_base)
         .env("BORING_OWNER_TOKEN", OWNER_TOKEN)
