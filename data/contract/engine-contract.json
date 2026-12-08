@@ -261,6 +261,23 @@
       },
       "type": "object"
     },
+    "entity": {
+      "properties": {
+        "limit": {
+          "description": "recent notes returned by `name` (default 10, clamped 1..50, echoed as limit_applied)",
+          "type": "integer"
+        },
+        "name": {
+          "description": "concept name to look up, e.g. 'hand-off'",
+          "type": "string"
+        },
+        "source_path": {
+          "description": "source_path of a note to propose established concepts for",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "events": {
       "properties": {
         "component": {

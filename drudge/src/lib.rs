@@ -15,6 +15,7 @@ pub mod claim_priors;
 pub mod claim_source;
 pub mod code_index;
 pub mod config;
+pub mod entity;
 pub mod frontmatter;
 pub mod gap;
 pub mod graph;
