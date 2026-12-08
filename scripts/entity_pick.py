@@ -15,11 +15,15 @@ Reads only: the drudge MCP endpoint and the note files. Writes only the files na
 
 import argparse
 import json
+import os
 import random
 import re
 import sys
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "agents", "shared"))
+from vault_note import split_frontmatter  # noqa: E402
 
 MAX_PICKS = 4
 EXCERPT_CHARS = 1500
@@ -30,9 +34,10 @@ TIMEOUT_S = 120
 
 def read_concepts(text):
     """Concept slugs from a note's frontmatter (block or flow list), or None without frontmatter."""
-    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+    split = split_frontmatter(text)
+    if split is None:
         return None
-    front = text[4:].split("\n---\n", 1)[0].splitlines()
+    front = split[0].splitlines()
     for i, line in enumerate(front):
         if not line.startswith("concepts:"):
             continue
@@ -49,13 +54,13 @@ def read_concepts(text):
 
 
 def body_of(text):
-    if text.startswith("---\n") and "\n---\n" in text[4:]:
-        return text[4:].split("\n---\n", 1)[1]
-    return text
+    split = split_frontmatter(text)
+    return split[1] if split else text
 
 
 def title_of(text):
-    m = re.search(r"^title:\s*(.+)$", text.split("\n---\n", 1)[0], re.M)
+    split = split_frontmatter(text)
+    m = re.search(r"^title:\s*(.+)$", split[0] if split else "", re.M)
     return m.group(1).strip().strip("'\"") if m else ""
 
 
