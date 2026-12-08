@@ -323,6 +323,28 @@ fn mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "entity",
+            "description": "Look a concept up in the knowledge graph, or list the concepts closest to one note. Deterministic, no LLM — \
+                            the model pick stays with you. Pass exactly one of `name` or `source_path`. \
+                            `name`: slugified like ingest (lowercase, [a-z0-9] only, c++ -> cpp, c# -> csharp, .net -> dotnet) -> the `concept:<slug>` \
+                            node with `note_count` (distinct notes about it), `recent_notes` (source_path, title, updated_at, newest first, up to `limit`) \
+                            and `co_occurring` concepts (other concepts on the same notes, by shared notes). An unknown name is not an error: \
+                            `found:false` with up to 5 `near` names by prefix/containment. `source_path`: up to 10 `candidates` — concepts used \
+                            by >=2 notes that the note is not on yet — ranked by cosine between the note's mean chunk embedding and the concept's \
+                            centroid (mean of its notes' mean embeddings), each with `score` and `note_count`. \
+                            CALL THIS before you write `concepts` for a `remember` (reuse an established name instead of coining a variant), \
+                            and when a note has no concept in common with the rest of the corpus. Origins the policy hides are not counted. \
+                            Requires the vector backend; reads the same on pgvector and Surreal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "concept name to look up, e.g. 'hand-off'"},
+                    "source_path": {"type": "string", "description": "source_path of a note to propose established concepts for"},
+                    "limit": {"type": "integer", "description": "recent notes returned by `name` (default 10, clamped 1..50, echoed as limit_applied)"}
+                }
+            }
+        },
+        {
             "name": "corpus_status",
             "description": "Introspect KB health: total files/chunks, counts by origin/kind/project, company_contamination, missing_origin/project, \
                             a clean flag, graph/semantic node+edge counts, and current claims by anchor era (claims_anchored/unanchored/pre_anchor) \
@@ -611,7 +633,7 @@ impl ToolOut {
     }
 }
 
-const MCP_TOOL_NAMES: [&str; 25] = [
+const MCP_TOOL_NAMES: [&str; 26] = [
     "ask",
     "brief",
     "claims",
@@ -623,6 +645,7 @@ const MCP_TOOL_NAMES: [&str; 25] = [
     "context",
     "corpus_status",
     "decisions",
+    "entity",
     "events",
     "forget",
     "gap",
@@ -781,6 +804,7 @@ async fn dispatch(
                 .map_err(|e| (-32603_i32, format!("config: {e}")))?,
         ),
         "neighbors" => ToolOut::Structured(mcp_neighbors(s, args).await?),
+        "entity" => ToolOut::Structured(mcp_entity(s, args).await?),
         "corpus_status" => ToolOut::Structured(mcp_corpus_status(s).await?),
         "code_search" => ToolOut::Structured(mcp_code_search(s, args).await?),
         "code_symbol" => ToolOut::Structured(mcp_code_symbol(s, args).await?),
@@ -1344,6 +1368,21 @@ async fn mcp_neighbors(s: &AppState, args: Option<&Value>) -> Result<Value, (i32
         "graph_neighbors": out.graph_neighbors,
         "semantic_neighbors": out.semantic_neighbors,
     }))
+}
+
+async fn mcp_entity(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, String)> {
+    let text = |key: &str| args.and_then(|a| a.get(key)).and_then(Value::as_str);
+    let limit =
+        crate::entity::clamp_limit(args.and_then(|a| a.get("limit")).and_then(Value::as_u64));
+    let ask = crate::entity::parse_ask(text("name"), text("source_path"))
+        .map_err(|e| (-32602_i32, format!("entity: {e}")))?;
+    let store = s.store.as_ref().ok_or_else(vec_off_rpc)?;
+    crate::entity::answer(store, &ask, limit, &s.cfg.origins_excluded_by_policy())
+        .await
+        .map_err(|e| match e {
+            crate::entity::EntityError::BadInput(m) => (-32602_i32, format!("entity: {m}")),
+            crate::entity::EntityError::Store(_) => (-32603_i32, format!("entity: {e}")),
+        })
 }
 
 async fn mcp_corpus_status(s: &AppState) -> Result<Value, (i32, String)> {
@@ -3338,8 +3377,9 @@ mod tests {
     use crate::serve::remember_defer::DeferredNotes;
     use serde_json::{Value, json};
 
-    const VECTOR_REQUIRED_TOOLS: [&str; 13] = [
+    const VECTOR_REQUIRED_TOOLS: [&str; 14] = [
         "neighbors",
+        "entity",
         "claims",
         "corpus_status",
         "events",
