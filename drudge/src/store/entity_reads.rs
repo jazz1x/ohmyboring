@@ -3,7 +3,7 @@
 //! of the same tables. Both hand back plain rows — the ranking and counting live in
 //! `crate::entity`, so the two routes cannot drift apart in what they compute.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -51,6 +51,21 @@ impl Store {
         match &self.vector_route {
             VectorRoute::Pgvector => self.entity_concept_nodes_pg().await,
             VectorRoute::Surreal(client) => client.entity_concept_nodes().await,
+        }
+    }
+
+    /// The labels of the named concept nodes, by id; an id with no node is absent. Reads the ids
+    /// asked for, never the node table.
+    ///
+    /// # Errors
+    /// The backend's query failed.
+    pub async fn entity_concept_labels(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        match &self.vector_route {
+            VectorRoute::Pgvector => self.entity_concept_labels_pg(ids).await,
+            VectorRoute::Surreal(client) => client.entity_concept_labels(ids).await,
         }
     }
 
@@ -120,6 +135,19 @@ impl Store {
         }
     }
 
+    async fn entity_concept_labels_pg(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT id, label FROM node WHERE kind = 'concept' AND id = ANY($1);",
+                &[&ids],
+            )
+            .await
+            .context("entity concept labels")?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
     async fn entity_concept_nodes_pg(&self) -> Result<Vec<ConceptNode>> {
         let rows = self
             .db()
@@ -148,7 +176,7 @@ impl Store {
                 "SELECT DISTINCT d.source_path, d.title, d.updated_at FROM edge e
                  JOIN document d ON d.source_path = substr(e.src, 5)
                  WHERE e.dst = $1 AND e.kind = 'about' AND e.src LIKE 'doc:%'
-                   AND NOT (d.origin = ANY($2));",
+                   AND COALESCE(d.origin, '') <> ALL($2);",
                 &[&concept_id, &exclude_origins],
             )
             .await
@@ -175,7 +203,7 @@ impl Store {
                 "SELECT DISTINCT d.source_path, e.dst FROM edge e
                  JOIN document d ON d.source_path = substr(e.src, 5)
                  WHERE e.kind = 'about' AND e.src LIKE 'doc:%' AND e.dst LIKE 'concept:%'
-                   AND NOT (d.origin = ANY($1)) AND d.source_path = ANY($2);",
+                   AND COALESCE(d.origin, '') <> ALL($1) AND d.source_path = ANY($2);",
                 &[&exclude_origins, &paths],
             )
             .await
@@ -194,7 +222,7 @@ impl Store {
             .query(
                 "SELECT avg(c.embedding) FROM document d
                  LEFT JOIN chunk c ON c.source_path = d.source_path AND c.embedding IS NOT NULL
-                 WHERE d.source_path = $1 AND NOT (d.origin = ANY($2)) GROUP BY d.source_path;",
+                 WHERE d.source_path = $1 AND COALESCE(d.origin, '') <> ALL($2) GROUP BY d.source_path;",
                 &[&path, &exclude_origins],
             )
             .await
@@ -236,16 +264,22 @@ impl Store {
 
 #[derive(Deserialize)]
 struct NodeRow {
-    cid: String,
-    label: String,
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct DocRow {
-    source_path: String,
+    #[serde(default)]
+    source_path: Option<String>,
     #[serde(default)]
     title: Option<String>,
-    updated_us: i64,
+    #[serde(default)]
+    updated_us: Option<i64>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -259,11 +293,34 @@ impl SurrealClient {
         let sql = "SELECT cid, label FROM node WHERE kind = 'concept';";
         Ok(first_statement(sql, self.rows::<NodeRow>(sql).await?)?
             .into_iter()
-            .map(|n| ConceptNode {
-                id: n.cid,
-                label: n.label,
+            .filter_map(|n| {
+                Some(ConceptNode {
+                    id: n.cid?,
+                    label: n.label?,
+                })
             })
             .collect())
+    }
+
+    /// `node` has no index on `kind` or `cid`; its record id is the node id, so ask by id.
+    async fn entity_concept_labels(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let mut labels = HashMap::new();
+        for batch in ids.chunks(IN_BATCH) {
+            let records: Vec<String> = batch
+                .iter()
+                .map(|id| format!("type::record('node', {})", text(id)))
+                .collect();
+            let sql = format!(
+                "SELECT cid, label FROM [{}] WHERE kind = 'concept';",
+                records.join(",")
+            );
+            for n in first_statement(&sql, self.rows::<NodeRow>(&sql).await?)? {
+                if let (Some(id), Some(label)) = (n.cid, n.label) {
+                    labels.insert(id, label);
+                }
+            }
+        }
+        Ok(labels)
     }
 
     async fn entity_docs_about(
@@ -283,16 +340,25 @@ impl SurrealClient {
         paths.dedup();
         let mut out = Vec::new();
         for batch in paths.chunks(IN_BATCH) {
+            // `document` has no `source_path` index; its record id is the path, so ask by id
+            let records: Vec<String> = batch
+                .iter()
+                .map(|p| format!("type::record('document', {})", text(p)))
+                .collect();
             let sql = format!(
-                "SELECT source_path, title, updated_us FROM document
-                 WHERE source_path IN {} AND !(origin IN {});",
-                texts(batch),
-                texts(exclude_origins)
+                "SELECT source_path, title, updated_us, origin FROM [{}];",
+                records.join(",")
             );
             for d in first_statement(&sql, self.rows::<DocRow>(&sql).await?)? {
+                let (Some(source_path), Some(updated_us)) = (d.source_path, d.updated_us) else {
+                    continue;
+                };
+                if exclude_origins.contains(&d.origin.unwrap_or_default()) {
+                    continue;
+                }
                 out.push(EntityDoc {
-                    updated_at: micros_to_time(d.updated_us, "document updated_us")?,
-                    source_path: d.source_path,
+                    updated_at: micros_to_time(updated_us, "document updated_us")?,
+                    source_path,
                     title: d.title,
                 });
             }
@@ -342,7 +408,7 @@ impl SurrealClient {
             return Ok(NoteVector::Hidden);
         }
         let sql = format!(
-            "SELECT VALUE embedding FROM chunk WHERE source_path = {};",
+            "SELECT VALUE embedding FROM chunk WHERE source_path = {} AND embedding != NONE;",
             text(path)
         );
         let chunks = first_statement(&sql, self.rows::<Vec<f32>>(&sql).await?)?;
@@ -380,9 +446,9 @@ impl SurrealClient {
         let sql = format!(
             "LET $q = {q};
              RETURN [{groups}].map(|$g| {{
-               LET $rows = (SELECT source_path, embedding FROM chunk WHERE source_path IN $g.docs);
+               LET $rows = (SELECT source_path, embedding FROM chunk WHERE source_path IN $g.docs AND embedding != NONE);
                LET $n = object::from_entries((SELECT source_path, count() AS n FROM chunk
-                 WHERE source_path IN $g.docs GROUP BY source_path).map(|$r| [$r.source_path, $r.n]));
+                 WHERE source_path IN $g.docs AND embedding != NONE GROUP BY source_path).map(|$r| [$r.source_path, $r.n]));
                LET $sum = array::reduce(
                  $rows.map(|$r| vector::scale($r.embedding, 1.0 / $n[$r.source_path])),
                  |$a, $b| vector::add($a, $b));
@@ -407,8 +473,8 @@ impl SurrealClient {
 }
 
 /// The record of an edge's source note — absent when the note is not in `document`.
-const EXISTING_DOC: &str = "type::record('document', string::slice(src, 4)).origin != NONE";
-const EXISTING_ORIGIN: &str = "type::record('document', string::slice(src, 4)).origin";
+const EXISTING_DOC: &str = "type::record('document', string::slice(src, 4)).cid != NONE";
+const EXISTING_ORIGIN: &str = "(type::record('document', string::slice(src, 4)).origin ?? '')";
 
 #[derive(Deserialize)]
 struct ScoreRow {

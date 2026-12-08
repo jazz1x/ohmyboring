@@ -154,8 +154,12 @@ async fn find(
 ) -> Result<Value, EntityError> {
     let slug = slugify(name);
     let id = format!("{CONCEPT_PREFIX}{slug}");
-    let nodes = store.entity_concept_nodes().await?;
-    let Some(node) = nodes.iter().find(|n| n.id == id) else {
+    let mut labels = store
+        .entity_concept_labels(std::slice::from_ref(&id))
+        .await?;
+    let Some(label) = labels.remove(&id) else {
+        // only a miss reads every concept name: the near-name search has to
+        let nodes = store.entity_concept_nodes().await?;
         let mut near = Vec::new();
         for n in near_names(&slug, &nodes) {
             let count = store.entity_docs_about(&n.id, exclude_origins).await?.len();
@@ -174,16 +178,17 @@ async fn find(
     } else {
         store.entity_about_pairs(&paths, exclude_origins).await?
     };
-    let labels: HashMap<&str, &str> = nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.label.as_str()))
-        .collect();
-    let co: Vec<Value> = co_occurring(&pairs, &id)
+    let top: Vec<(String, usize)> = co_occurring(&pairs, &id)
         .into_iter()
         .take(CO_OCCURRING)
+        .collect();
+    let top_ids: Vec<String> = top.iter().map(|(c, _)| c.clone()).collect();
+    let co_labels = store.entity_concept_labels(&top_ids).await?;
+    let co: Vec<Value> = top
+        .into_iter()
         .map(|(cid, shared)| {
             json!({
-                "id": cid, "slug": slug_of(&cid), "label": labels.get(cid.as_str()),
+                "id": cid, "slug": slug_of(&cid), "label": co_labels.get(&cid),
                 "shared_notes": shared,
             })
         })
@@ -195,7 +200,7 @@ async fn find(
         .map(|d| json!({"source_path": d.source_path, "title": d.title, "updated_at": rfc3339(d.updated_at)}))
         .collect();
     Ok(json!({
-        "query": name, "slug": slug, "found": true, "id": id, "label": node.label,
+        "query": name, "slug": slug, "found": true, "id": id, "label": label,
         "note_count": note_count, "recent_notes": recent, "co_occurring": co,
         "limit_applied": limit,
     }))
@@ -299,16 +304,13 @@ async fn propose(
     };
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(CANDIDATES);
-    let nodes = store.entity_concept_nodes().await?;
-    let labels: HashMap<&str, &str> = nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.label.as_str()))
-        .collect();
+    let ids: Vec<String> = scored.iter().map(|(id, _)| id.clone()).collect();
+    let labels = store.entity_concept_labels(&ids).await?;
     let candidates: Vec<Value> = scored
         .into_iter()
         .map(|(id, score)| {
             json!({
-                "slug": slug_of(&id), "label": labels.get(id.as_str()),
+                "slug": slug_of(&id), "label": labels.get(&id),
                 "note_count": sizes.get(&id), "score": (score * 10_000.0).round() / 10_000.0,
                 "id": id,
             })
