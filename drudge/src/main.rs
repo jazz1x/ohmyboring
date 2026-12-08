@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use drudge::{
-    ask, audit, code_index, config, frontmatter, graph, ingest, llm, retention, retrieve, serve,
-    steward, store, vault, vector::VectorIndex,
+    ask, audit, code_index, config, entity_apply, frontmatter, graph, ingest, llm, retention,
+    retrieve, serve, steward, store, vault, vector::VectorIndex,
 };
 use std::path::PathBuf;
 
@@ -111,6 +111,34 @@ enum Cmd {
         /// with --fix: skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+    },
+    /// Add the concepts a model picked (JSONL {source_path, picked:[slug]}) to each note's
+    /// frontmatter `concepts:`, recording them under `concepts_proposed:`. The next sync reads the
+    /// edges; the graph is not written here
+    EntityApply {
+        /// picks JSONL file
+        picks: String,
+        /// only touch notes under this folder
+        #[arg(long)]
+        vault: Option<String>,
+        /// count what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Take back exactly what `concepts_proposed:` lists (a picks file names the notes, or --all
+    /// walks the vault wiki folder)
+    EntityRevert {
+        /// picks JSONL file naming the notes
+        picks: Option<String>,
+        /// vault root (with --all: its wiki folder is walked; otherwise a path guard)
+        #[arg(long)]
+        vault: Option<String>,
+        /// every note in the vault wiki folder
+        #[arg(long)]
+        all: bool,
+        /// count what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Delete orphan semantic nodes (remove edge-unreferenced legacy remnants)
     Gc,
@@ -291,6 +319,50 @@ async fn main() -> Result<()> {
         Cmd::Steward { vault, fix, yes } => {
             let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
             return steward::run(&cfg, &wiki, steward::Mode { fix, yes });
+        }
+        Cmd::EntityApply {
+            picks,
+            vault,
+            dry_run,
+        } => {
+            let text = std::fs::read_to_string(&picks).with_context(|| format!("read {picks}"))?;
+            let parsed = entity_apply::parse_picks(&text)?;
+            let report = entity_apply::run(
+                &parsed,
+                vault.as_deref().map(std::path::Path::new),
+                entity_apply::Mode::Apply,
+                dry_run,
+            )?;
+            println!("entity-apply{}", report.line(dry_run));
+            anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
+            return Ok(());
+        }
+        Cmd::EntityRevert {
+            picks,
+            vault,
+            all,
+            dry_run,
+        } => {
+            let parsed = match (picks.as_deref(), all) {
+                (Some(p), false) => entity_apply::parse_picks(
+                    &std::fs::read_to_string(p).with_context(|| format!("read {p}"))?,
+                )?,
+                (None, true) => {
+                    let wiki =
+                        vault_wiki_dir(vault.as_deref(), std::env::var("HOME").ok().as_deref())?;
+                    entity_apply::notes_in(std::path::Path::new(&wiki))?
+                }
+                _ => anyhow::bail!("pass either a picks file or --all"),
+            };
+            let report = entity_apply::run(
+                &parsed,
+                vault.as_deref().map(std::path::Path::new),
+                entity_apply::Mode::Revert,
+                dry_run,
+            )?;
+            println!("entity-revert{}", report.line(dry_run));
+            anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
+            return Ok(());
         }
         Cmd::Version => {
             // Empty means the build could not resolve a commit (no .git, no BUILD_SHA), which is
@@ -561,6 +633,8 @@ async fn main() -> Result<()> {
         | Cmd::CodeStatus { .. }
         | Cmd::Retention { .. }
         | Cmd::Steward { .. }
+        | Cmd::EntityApply { .. }
+        | Cmd::EntityRevert { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {
             let store = store.as_ref().context(VEC_OFF)?;
