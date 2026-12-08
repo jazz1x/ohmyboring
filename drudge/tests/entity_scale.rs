@@ -23,6 +23,8 @@ const NOTES: usize = 5_000;
 const CONCEPTS: usize = 2_500;
 const TOPICS: usize = 100;
 const CHUNKS: usize = 3;
+/// One propose or find call, on either route, at this shape.
+const BUDGET_MS: u128 = 1_000;
 
 fn env(name: &str) -> String {
     std::env::var(name).expect(name)
@@ -165,5 +167,9 @@ async fn entity_on_five_thousand_notes_both_routes() {
             a == b
         );
         assert_eq!(a, b, "{label}: pg vs Surreal");
+        assert!(
+            pg_ms < BUDGET_MS && sur_ms < BUDGET_MS,
+            "{label} {ask:?} over {BUDGET_MS} ms: pg {pg_ms}, surreal {sur_ms}"
+        );
     }
 }
