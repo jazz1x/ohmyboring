@@ -18,6 +18,9 @@ use crate::vault::split_frontmatter;
 
 const CONCEPTS: &str = "concepts";
 const PROPOSED: &str = "concepts_proposed";
+/// Written when apply had to create `concepts:` itself, so revert can take the key out again.
+const CREATED: &str = "concepts_proposed_created_key";
+const CREATED_HEAD: &str = "concepts_proposed_created_key:";
 
 /// One line of the picks JSONL.
 #[derive(Debug, Deserialize)]
@@ -245,7 +248,11 @@ pub fn apply_yaml(yaml: &str, picked: &[String]) -> Result<Option<String>> {
     if fresh.is_empty() {
         return Ok(None);
     }
+    let created = matches!(shape(&lines, CONCEPTS)?, Shape::Absent);
     push_items(&mut lines, CONCEPTS, &fresh)?;
+    if created {
+        lines.push(format!("{CREATED}: true"));
+    }
     let unrecorded: Vec<String> = fresh
         .iter()
         .filter(|s| !proposed.contains(s))
@@ -267,6 +274,13 @@ pub fn revert_yaml(yaml: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     drop_items(&mut lines, CONCEPTS, &proposed)?;
+    if let Some(at) = lines.iter().position(|l| l.starts_with(CREATED_HEAD)) {
+        lines.remove(at);
+        // the key was ours; it goes only if nothing else was added to it since
+        if items_of(&lines, CONCEPTS)?.is_empty() {
+            drop_key(&mut lines, CONCEPTS)?;
+        }
+    }
     drop_key(&mut lines, PROPOSED)?;
     Ok(Some(lines.join("\n")))
 }
@@ -400,6 +414,11 @@ mod tests {
     #[test]
     fn block_list_round_trips_byte_identical() {
         roundtrip(BLOCK, &["gamma", "delta"]);
+    }
+
+    #[test]
+    fn note_without_concepts_key_round_trips_byte_identical() {
+        roundtrip("---\ntitle: t\ntags:\n- x\n---\nbody\n", &["gamma"]);
     }
 
     #[test]
