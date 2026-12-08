@@ -525,8 +525,19 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("note file name")?;
     let tmp = path.with_file_name(format!(".{name}.concept-variants.tmp"));
-    std::fs::write(&tmp, text).context("write note")?;
-    std::fs::rename(&tmp, path).context("replace note")
+    // O_EXCL: a file or symlink already at the temp path is never followed or overwritten.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("create {} (it must not exist)", tmp.display()))?;
+    let written = std::io::Write::write_all(&mut file, text.as_bytes()).context("write note");
+    drop(file);
+    let done = written.and_then(|()| std::fs::rename(&tmp, path).context("replace note"));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 fn one_note(
@@ -819,6 +830,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), note);
+    }
+
+    #[test]
+    fn a_planted_symlink_at_the_temp_path_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let note = dir.path().join("n.md");
+        std::fs::write(&note, "old").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(".n.md.concept-variants.tmp")).unwrap();
+        assert!(write_atomic(&note, "new").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "old");
+        // with the temp path free the write goes through and leaves no temp behind
+        std::fs::remove_file(dir.path().join(".n.md.concept-variants.tmp")).unwrap();
+        write_atomic(&note, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
