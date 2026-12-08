@@ -142,6 +142,7 @@ uv run --locked --extra memory python scripts/test_anchor_shadow.py
 uv run --locked --extra memory python scripts/test_rework_shadow.py
 uv run --locked --extra memory python scripts/test_uptake_verdict.py
 uv run --locked --extra memory python scripts/test_retention.py
+uv run --locked --extra memory python scripts/test_entity_pick.py
 uv run --locked --extra memory python scripts/test_self_verify_contract.py
 uv run --locked --extra memory python scripts/test_peek.py
 uv run --locked --extra memory python scripts/test_readme_locale_parity.py
