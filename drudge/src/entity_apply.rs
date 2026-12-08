@@ -306,20 +306,34 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
 }
 
-/// Run apply or revert over the picks. `dry_run` writes nothing and only counts. With `vault`,
-/// a pick's `source_path` must sit under it.
+/// Run apply or revert over the picks. `dry_run` writes nothing and only counts. A note must resolve (symlinks
+/// followed) to a path under `vault`.
 ///
 /// # Errors
 /// Unreadable picks file or an escape from `vault`; a note that fails is counted in
 /// `Report::failed` and printed to stderr, not fatal.
-pub fn run(picks: &[Pick], vault: Option<&Path>, mode: Mode, dry_run: bool) -> Result<Report> {
+pub fn run(picks: &[Pick], vault: &Path, mode: Mode, dry_run: bool) -> Result<Report> {
+    let root = vault
+        .canonicalize()
+        .with_context(|| format!("vault folder {}", vault.display()))?;
     let mut report = Report::default();
     for pick in picks {
-        let path = PathBuf::from(pick.file.as_deref().unwrap_or(&pick.source_path));
-        if let Some(root) = vault {
-            let ok = path.starts_with(root) && !path.components().any(|c| c.as_os_str() == "..");
-            anyhow::ensure!(ok, "{} is outside {}", path.display(), root.display());
-        }
+        let named = PathBuf::from(pick.file.as_deref().unwrap_or(&pick.source_path));
+        let path = match named.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[entity] {}: {e}", named.display());
+                report.failed += 1;
+                continue;
+            }
+        };
+        anyhow::ensure!(
+            path.starts_with(&root),
+            "{} resolves to {}, outside {}",
+            named.display(),
+            path.display(),
+            root.display()
+        );
         let outcome = fs::read_to_string(&path)
             .with_context(|| format!("read {}", path.display()))
             .and_then(|text| rewrite(&text, &pick.picked, mode));
@@ -390,7 +404,7 @@ mod tests {
         fs::write(&note, original).unwrap();
         let p = picks_for(&note, picked);
 
-        let r = run(&p, Some(dir.path()), Mode::Apply, false).unwrap();
+        let r = run(&p, dir.path(), Mode::Apply, false).unwrap();
         assert_eq!((r.changed, r.failed), (1, 0));
         let applied = fs::read_to_string(&note).unwrap();
         for slug in picked {
@@ -400,14 +414,14 @@ mod tests {
         assert!(applied.ends_with("---\nbody\n"));
 
         // idempotent: a second apply changes nothing
-        let again = run(&p, Some(dir.path()), Mode::Apply, false).unwrap();
+        let again = run(&p, dir.path(), Mode::Apply, false).unwrap();
         assert_eq!((again.changed, again.unchanged), (0, 1));
         assert_eq!(fs::read_to_string(&note).unwrap(), applied);
 
-        let r = run(&p, Some(dir.path()), Mode::Revert, false).unwrap();
+        let r = run(&p, dir.path(), Mode::Revert, false).unwrap();
         assert_eq!(r.changed, 1);
         assert_eq!(fs::read_to_string(&note).unwrap(), original);
-        let again = run(&p, Some(dir.path()), Mode::Revert, false).unwrap();
+        let again = run(&p, dir.path(), Mode::Revert, false).unwrap();
         assert_eq!((again.changed, again.unchanged), (0, 1));
     }
 
@@ -462,7 +476,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("wiki-1.md");
         fs::write(&note, BLOCK).unwrap();
-        let r = run(&picks_for(&note, &["gamma"]), None, Mode::Apply, true).unwrap();
+        let r = run(&picks_for(&note, &["gamma"]), dir.path(), Mode::Apply, true).unwrap();
         assert_eq!(r.changed, 1);
         assert_eq!(fs::read_to_string(&note).unwrap(), BLOCK);
     }
@@ -476,7 +490,50 @@ mod tests {
         assert!(
             run(
                 &picks_for(&note, &["gamma"]),
-                Some(dir.path()),
+                dir.path(),
+                Mode::Apply,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), BLOCK);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_vault_pointing_outside_is_refused() {
+        let vault = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("secret.md");
+        fs::write(&target, BLOCK).unwrap();
+        let link = vault.path().join("wiki-1.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            run(
+                &picks_for(&link, &["gamma"]),
+                vault.path(),
+                Mode::Apply,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), BLOCK);
+    }
+
+    #[test]
+    fn a_dotdot_path_that_leaves_the_vault_is_refused() {
+        let vault = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("n.md"), BLOCK).unwrap();
+        let sneaky = vault
+            .path()
+            .join("..")
+            .join(other.path().file_name().unwrap())
+            .join("n.md");
+        assert!(
+            run(
+                &picks_for(&sneaky, &["gamma"]),
+                vault.path(),
                 Mode::Apply,
                 false
             )

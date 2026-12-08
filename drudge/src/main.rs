@@ -118,7 +118,8 @@ enum Cmd {
     EntityApply {
         /// picks JSONL file
         picks: String,
-        /// only touch notes under this folder
+        /// vault root (default: $BORING_VAULT_DIR, then $BORING_HOME/vault, then ~/oh-my-boring/vault);
+        /// a note that does not resolve (symlinks followed) under its wiki folder is refused
         #[arg(long)]
         vault: Option<String>,
         /// count what would change, write nothing
@@ -130,7 +131,7 @@ enum Cmd {
     EntityRevert {
         /// picks JSONL file naming the notes
         picks: Option<String>,
-        /// vault root (with --all: its wiki folder is walked; otherwise a path guard)
+        /// vault root, same default as entity-apply; its wiki folder is the guard (and what --all walks)
         #[arg(long)]
         vault: Option<String>,
         /// every note in the vault wiki folder
@@ -327,12 +328,8 @@ async fn main() -> Result<()> {
         } => {
             let text = std::fs::read_to_string(&picks).with_context(|| format!("read {picks}"))?;
             let parsed = entity_apply::parse_picks(&text)?;
-            let report = entity_apply::run(
-                &parsed,
-                vault.as_deref().map(std::path::Path::new),
-                entity_apply::Mode::Apply,
-                dry_run,
-            )?;
+            let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
+            let report = entity_apply::run(&parsed, &wiki, entity_apply::Mode::Apply, dry_run)?;
             println!("entity-apply{}", report.line(dry_run));
             anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
             return Ok(());
@@ -343,23 +340,15 @@ async fn main() -> Result<()> {
             all,
             dry_run,
         } => {
+            let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
             let parsed = match (picks.as_deref(), all) {
                 (Some(p), false) => entity_apply::parse_picks(
                     &std::fs::read_to_string(p).with_context(|| format!("read {p}"))?,
                 )?,
-                (None, true) => {
-                    let wiki =
-                        vault_wiki_dir(vault.as_deref(), std::env::var("HOME").ok().as_deref())?;
-                    entity_apply::notes_in(std::path::Path::new(&wiki))?
-                }
+                (None, true) => entity_apply::notes_in(&wiki)?,
                 _ => anyhow::bail!("pass either a picks file or --all"),
             };
-            let report = entity_apply::run(
-                &parsed,
-                vault.as_deref().map(std::path::Path::new),
-                entity_apply::Mode::Revert,
-                dry_run,
-            )?;
+            let report = entity_apply::run(&parsed, &wiki, entity_apply::Mode::Revert, dry_run)?;
             println!("entity-revert{}", report.line(dry_run));
             anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
             return Ok(());
