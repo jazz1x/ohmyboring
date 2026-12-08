@@ -1622,6 +1622,11 @@ class DryRunWiringTests(unittest.TestCase):
                 card_live, "_live_repairs", side_effect=lambda limit: {"groups": [], "total_groups": 0}
             ),
             mock.patch.object(card_live, "_live_merged_yesterday", side_effect=lambda: None),
+            mock.patch.object(
+                card_live,
+                "_live_concept_repairs",
+                side_effect=lambda limit: {"groups": [], "total_groups": 0},
+            ),
             mock.patch.object(card_live, "_live_repair_judgments", side_effect=lambda: {}),
             mock.patch.object(card_live, "_held_repair_subjects", side_effect=set),
             mock.patch.object(card, "make_propose", return_value=stubs.propose),
@@ -1691,6 +1696,11 @@ class RenderOnlyTests(unittest.TestCase):
                 card_live, "_live_repairs", side_effect=lambda limit: {"groups": [], "total_groups": 0}
             ),
             mock.patch.object(card_live, "_live_merged_yesterday", side_effect=lambda: None),
+            mock.patch.object(
+                card_live,
+                "_live_concept_repairs",
+                side_effect=lambda limit: {"groups": [], "total_groups": 0},
+            ),
             mock.patch.object(card_live, "_live_repair_judgments", side_effect=lambda: {}),
             mock.patch.object(card_live, "_held_repair_subjects", side_effect=set),
             mock.patch.object(card_live, "_live_posted_proposals", side_effect=lambda: posted),

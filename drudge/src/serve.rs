@@ -21,6 +21,8 @@ use crate::store::{LoggedHit, Store};
 use crate::wiki_recall;
 
 #[cfg(test)]
+mod concept_variants_tests;
+#[cfg(test)]
 mod gap_tests;
 mod http;
 mod mcp;
@@ -1973,6 +1975,14 @@ pub(crate) fn build_router(state: AppState) -> axum::Router {
         .route(
             "/repairs/split-subjects/samples",
             get(http::handle_split_samples),
+        )
+        .route(
+            "/repairs/concept-variants",
+            get(http::handle_concept_variants).post(http::handle_concept_merge),
+        )
+        .route(
+            "/repairs/concept-variants/revert",
+            post(http::handle_concept_revert),
         )
         .route("/recall-label-stats", get(http::handle_recall_label_stats))
         .route(

@@ -29,6 +29,7 @@ use tokio_postgres::{Client, Config as PgConfig, NoTls};
 use crate::frontmatter::{Claim, FrontMatter};
 
 mod code_copy_surreal;
+mod concept_variants_reads;
 mod log_copy_surreal;
 mod relates_projection;
 mod vector_pg;

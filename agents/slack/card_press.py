@@ -573,10 +573,11 @@ def effects(press: Press, delegated: card_types.Delegated | None = None) -> list
                         "idx": press.idx,
                         "choice": press.choice,
                         "subject": press.subject,
+                        **({"kind": press.kind} if press.kind != "subject" else {}),
                     },
                 )
             ]
-        return [card_types.ExecuteRepair(subject=press.subject)]
+        return [card_types.ExecuteRepair(subject=press.subject, kind=press.kind)]
     if isinstance(press, AdvicePress):
         out = [
             card_types.Record(

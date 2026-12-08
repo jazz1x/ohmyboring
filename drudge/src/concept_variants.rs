@@ -1,0 +1,829 @@
+//! `/repairs/concept-variants` (C-ENTITY3-RS) — concept names that differ only by a trailing
+//! English suffix (`handoff` / `handoffs`), offered to the owner as merge candidates through the
+//! same repairs lane as `split_subjects`. The claim-subject path folds spellings by
+//! `ingest::canon`; concept nodes are `slugify`'d (separators gone), so `canon` never sees this
+//! class and is left alone.
+//!
+//! The rule is literal concatenation: slug `b` is a variant of slug `a` when `b == a + suffix`,
+//! the suffix is one of [`SUFFIXES`] and the stem `a` is at least [`MIN_STEM`] characters and is
+//! itself a concept. `-ing` and `-ed` join, as the owner listed them:
+//!   joins:   test / tests / testing / tested · deploy / deploys / deploying / deployed
+//!   joins (false friends, the owner's button decides): build / building · meet / meeting
+//!   does not join (no literal stem): handle / handling · plan / planning · run / running
+//!   does not join (stem < 4): log / logs / logging · bug / bugs
+//! A chain (`tests` → `test` ← `testing`) is one group. The merge itself never happens here: the
+//! write rewrites each note's frontmatter `concepts:` and leaves the graph to the next sync.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::ingest::slugify;
+
+pub const SUFFIXES: [&str; 4] = ["ing", "ed", "es", "s"];
+/// A stem shorter than this is a different word (`bug` / `bugs` stays out only because of this
+/// bound; so do `log` / `logging`, `new` / `news`).
+pub const MIN_STEM: usize = 4;
+pub const CONCEPT_PREFIX: &str = "concept:";
+pub const PROVENANCE_KEY: &str = "concepts_merged";
+pub const DEFAULT_LIMIT: usize = 3;
+pub const LIMIT_ERROR: &str = "limit must be an integer 1..50";
+
+fn find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+/// Slugs that share a stem relation, each cluster sorted, clusters sorted. Only clusters of two
+/// or more are returned.
+pub fn variant_clusters(slugs: &[String]) -> Vec<Vec<String>> {
+    let unique: BTreeSet<&str> = slugs.iter().map(String::as_str).collect();
+    let order: Vec<&str> = unique.iter().copied().collect();
+    let index: HashMap<&str, usize> = order.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+    let mut parent: Vec<usize> = (0..order.len()).collect();
+    for (i, slug) in order.iter().enumerate() {
+        for suffix in SUFFIXES {
+            let Some(stem) = slug.strip_suffix(suffix) else {
+                continue;
+            };
+            if stem.chars().count() < MIN_STEM {
+                continue;
+            }
+            if let Some(&j) = index.get(stem) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut clusters: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, slug) in order.iter().enumerate() {
+        let root = find(&mut parent, i);
+        clusters.entry(root).or_default().push((*slug).to_owned());
+    }
+    let mut out: Vec<Vec<String>> = clusters.into_values().filter(|c| c.len() >= 2).collect();
+    out.sort();
+    out
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq, Clone)]
+pub struct Group {
+    /// The canonical's label as the notes wrote it — the card's name for the group.
+    pub subject: String,
+    /// Every member's label, canonical first, then by slug.
+    pub variants: Vec<String>,
+    /// Sum of the members' note counts.
+    pub rows: usize,
+    /// Distinct notes across all members.
+    pub notes: usize,
+    /// The canonical's slug: the key the merge is asked by.
+    pub canonical: String,
+    /// Every member's slug, canonical first.
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Groups {
+    pub groups: Vec<Group>,
+    pub total_groups: usize,
+}
+
+/// Groups with a canonical: the member with the most distinct notes (a tie goes to the smaller
+/// slug). `notes` maps a slug to the notes that carry it; `labels` a slug to its label.
+pub fn build_groups(
+    clusters: &[Vec<String>],
+    labels: &HashMap<String, String>,
+    notes: &HashMap<String, BTreeSet<String>>,
+) -> Vec<Group> {
+    let count = |slug: &String| notes.get(slug).map_or(0, BTreeSet::len);
+    let mut groups: Vec<Group> = clusters
+        .iter()
+        .map(|cluster| {
+            let canonical = cluster
+                .iter()
+                .max_by(|a, b| count(a).cmp(&count(b)).then_with(|| b.cmp(a)))
+                .cloned()
+                .unwrap_or_default();
+            let mut members = vec![canonical.clone()];
+            members.extend(cluster.iter().filter(|s| **s != canonical).cloned());
+            let label = |slug: &String| labels.get(slug).cloned().unwrap_or_else(|| slug.clone());
+            let distinct: BTreeSet<&String> = members
+                .iter()
+                .filter_map(|m| notes.get(m))
+                .flatten()
+                .collect();
+            Group {
+                subject: label(&canonical),
+                variants: members.iter().map(label).collect(),
+                rows: members.iter().map(count).sum(),
+                notes: distinct.len(),
+                canonical,
+                members,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.notes
+            .cmp(&a.notes)
+            .then_with(|| a.canonical.cmp(&b.canonical))
+    });
+    groups
+}
+
+pub fn page(groups: Vec<Group>, limit: usize) -> Groups {
+    let total_groups = groups.len();
+    Groups {
+        groups: groups.into_iter().take(limit).collect(),
+        total_groups,
+    }
+}
+
+/// The group whose canonical is `subject`'s slug (the label and the slug name the same group).
+pub fn find_group<'a>(groups: &'a [Group], subject: &str) -> Option<&'a Group> {
+    let slug = slugify(subject);
+    groups.iter().find(|g| g.canonical == slug)
+}
+
+/// The slug of a `concept:<slug>` node id.
+pub fn slug_of(node_id: &str) -> Option<&str> {
+    node_id.strip_prefix(CONCEPT_PREFIX)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Note rewriting: text in, text out, so a round trip can be compared byte for byte.
+// ---------------------------------------------------------------------------------------------
+
+/// Why a note was left as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteFault {
+    /// The note's `concepts:` or provenance is written in a shape this rewrite does not touch.
+    Unsupported(String),
+    /// An earlier merge's provenance is still on the note: revert it first.
+    AlreadyMerged,
+}
+
+impl std::fmt::Display for NoteFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Self::AlreadyMerged => write!(f, "already carries {PROVENANCE_KEY}: revert it first"),
+        }
+    }
+}
+
+/// One rewritten entry, as it is written under `concepts_merged:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merged {
+    pub from: String,
+    pub to: String,
+    /// Index of the entry in the note's original `concepts:` list.
+    pub at: usize,
+    /// The canonical was already in the list, so the entry was removed, not replaced.
+    #[serde(default)]
+    pub dropped: bool,
+}
+
+#[derive(Deserialize)]
+struct ProvenanceBlock {
+    concepts_merged: Vec<Merged>,
+}
+
+struct Split<'a> {
+    /// `---\n` + yaml lines, each line keeping its newline.
+    lines: Vec<&'a str>,
+    /// Everything from the closing `---\n` on.
+    tail: &'a str,
+}
+
+fn split_note(text: &str) -> Result<Split<'_>, NoteFault> {
+    let unsupported = |why: &str| NoteFault::Unsupported(why.to_owned());
+    let rest = text
+        .strip_prefix("---\n")
+        .ok_or_else(|| unsupported("no frontmatter"))?;
+    let end = rest
+        .find("\n---\n")
+        .ok_or_else(|| unsupported("frontmatter is not closed"))?;
+    let (yaml, tail) = rest.split_at(end + 1);
+    Ok(Split {
+        lines: yaml.split_inclusive('\n').collect(),
+        tail,
+    })
+}
+
+fn join_note(lines: &[String], tail: &str) -> String {
+    format!("---\n{}{tail}", lines.concat())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Item {
+    raw: String,
+    value: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Style {
+    /// `- x` lines at this indent.
+    Block(String),
+    /// `concepts: [a, b]` on one line.
+    Flow,
+}
+
+struct Concepts {
+    style: Style,
+    /// Line range `start..end` of the key and its items.
+    range: (usize, usize),
+    items: Vec<Item>,
+}
+
+fn unquote(raw: &str) -> Result<String, NoteFault> {
+    let unsupported = |why: String| NoteFault::Unsupported(why);
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('"') {
+        let inner = inner
+            .strip_suffix('"')
+            .ok_or_else(|| unsupported(format!("unclosed quote: {raw}")))?;
+        if inner.contains('\\') || inner.contains('"') {
+            return Err(unsupported(format!("escaped string: {raw}")));
+        }
+        return Ok(inner.to_owned());
+    }
+    if let Some(inner) = raw.strip_prefix('\'') {
+        let inner = inner
+            .strip_suffix('\'')
+            .ok_or_else(|| unsupported(format!("unclosed quote: {raw}")))?;
+        return Ok(inner.replace("''", "'"));
+    }
+    let special = raw.starts_with(['|', '>', '&', '*', '!', '[', '{', '#', '%', '@', '`']);
+    if raw.is_empty() || special || raw.contains(": ") || raw.contains(" #") || raw.ends_with(':') {
+        return Err(unsupported(format!("not a plain scalar: {raw}")));
+    }
+    Ok(raw.to_owned())
+}
+
+fn scalar(value: &str) -> Result<String, NoteFault> {
+    if value.contains('\n') {
+        return Err(NoteFault::Unsupported("multi-line name".to_owned()));
+    }
+    serde_yaml::to_string(value)
+        .map(|s| s.trim_end().to_owned())
+        .map_err(|e| NoteFault::Unsupported(format!("cannot write {value:?}: {e}")))
+}
+
+fn is_item_line(line: &str) -> bool {
+    let body = line.trim_start_matches(' ');
+    body.starts_with("- ") || body.trim_end() == "-"
+}
+
+fn find_key(lines: &[&str], key: &str) -> Option<usize> {
+    lines.iter().position(|l| {
+        l.strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+fn read_concepts(lines: &[&str]) -> Result<Option<Concepts>, NoteFault> {
+    let Some(at) = find_key(lines, "concepts") else {
+        return Ok(None);
+    };
+    let after = lines[at]["concepts:".len()..].trim();
+    if after.is_empty() {
+        let mut end = at + 1;
+        let mut items = Vec::new();
+        let mut indent: Option<String> = None;
+        while end < lines.len() && is_item_line(lines[end]) {
+            let line = lines[end].trim_end_matches('\n');
+            let this = line.len() - line.trim_start_matches(' ').len();
+            let this = line[..this].to_owned();
+            if indent.get_or_insert_with(|| this.clone()) != &this {
+                return Err(NoteFault::Unsupported("uneven list indent".to_owned()));
+            }
+            let raw = line.trim_start_matches(' ')[1..].trim().to_owned();
+            items.push(Item {
+                value: unquote(&raw)?,
+                raw,
+            });
+            end += 1;
+        }
+        return Ok(Some(Concepts {
+            style: Style::Block(indent.unwrap_or_default()),
+            range: (at, end),
+            items,
+        }));
+    }
+    let inner = after
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| NoteFault::Unsupported(format!("concepts: {after}")))?;
+    if inner.contains(['"', '\'', '#']) {
+        return Err(NoteFault::Unsupported("quoted flow list".to_owned()));
+    }
+    let items = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            Ok(Item {
+                raw: raw.to_owned(),
+                value: unquote(raw)?,
+            })
+        })
+        .collect::<Result<Vec<_>, NoteFault>>()?;
+    Ok(Some(Concepts {
+        style: Style::Flow,
+        range: (at, at + 1),
+        items,
+    }))
+}
+
+fn write_concepts(concepts: &Concepts, items: &[Item]) -> Vec<String> {
+    match &concepts.style {
+        Style::Flow => {
+            let raws: Vec<&str> = items.iter().map(|i| i.raw.as_str()).collect();
+            vec![format!("concepts: [{}]\n", raws.join(", "))]
+        }
+        Style::Block(indent) => std::iter::once("concepts:\n".to_owned())
+            .chain(items.iter().map(|i| format!("{indent}- {}\n", i.raw)))
+            .collect(),
+    }
+}
+
+fn provenance_lines(indent: &str, entries: &[Merged]) -> Result<Vec<String>, NoteFault> {
+    let mut out = vec![format!("{PROVENANCE_KEY}:\n")];
+    for e in entries {
+        out.push(format!("{indent}- from: {}\n", scalar(&e.from)?));
+        out.push(format!("{indent}  to: {}\n", scalar(&e.to)?));
+        out.push(format!("{indent}  at: {}\n", e.at));
+        if e.dropped {
+            out.push(format!("{indent}  dropped: true\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrite the note's `concepts:` so every name whose slug is in `members` becomes
+/// `canonical_label` (once; a repeat is dropped) and append `concepts_merged:`. `Ok(None)`: the
+/// note names none of the members.
+pub fn merge_note(
+    text: &str,
+    members: &HashSet<String>,
+    canonical_slug: &str,
+    canonical_label: &str,
+) -> Result<Option<String>, NoteFault> {
+    let split = split_note(text)?;
+    let Some(concepts) = read_concepts(&split.lines)? else {
+        return Ok(None);
+    };
+    if !concepts
+        .items
+        .iter()
+        .any(|i| members.contains(&slugify(&i.value)))
+    {
+        return Ok(None);
+    }
+    if find_key(&split.lines, PROVENANCE_KEY).is_some() {
+        return Err(NoteFault::AlreadyMerged);
+    }
+    let mut placed = concepts
+        .items
+        .iter()
+        .any(|i| slugify(&i.value) == canonical_slug);
+    let mut items = Vec::new();
+    let mut entries = Vec::new();
+    for (at, item) in concepts.items.iter().enumerate() {
+        if !members.contains(&slugify(&item.value)) {
+            items.push(item.clone());
+            continue;
+        }
+        entries.push(Merged {
+            from: item.value.clone(),
+            to: canonical_label.to_owned(),
+            at,
+            dropped: placed,
+        });
+        if !placed {
+            items.push(Item {
+                raw: scalar(canonical_label)?,
+                value: canonical_label.to_owned(),
+            });
+            placed = true;
+        }
+    }
+    let indent = match &concepts.style {
+        Style::Block(indent) => indent.clone(),
+        Style::Flow => String::new(),
+    };
+    let mut out: Vec<String> = split.lines[..concepts.range.0]
+        .iter()
+        .map(|l| (*l).to_owned())
+        .collect();
+    out.extend(write_concepts(&concepts, &items));
+    out.extend(provenance_lines(&indent, &entries)?);
+    out.extend(
+        split.lines[concepts.range.1..]
+            .iter()
+            .map(|l| (*l).to_owned()),
+    );
+    Ok(Some(join_note(&out, split.tail)))
+}
+
+/// Undo [`merge_note`]: put every recorded name back at its original place and drop the
+/// provenance. `Ok(None)`: the note carries no provenance that names `canonical_slug`.
+pub fn revert_note(text: &str, canonical_slug: &str) -> Result<Option<String>, NoteFault> {
+    let split = split_note(text)?;
+    let Some(key) = find_key(&split.lines, PROVENANCE_KEY) else {
+        return Ok(None);
+    };
+    let mut end = key + 1;
+    while end < split.lines.len()
+        && (split.lines[end].starts_with(' ') || is_item_line(split.lines[end]))
+    {
+        end += 1;
+    }
+    let block: String = split.lines[key..end].concat();
+    let parsed: ProvenanceBlock = serde_yaml::from_str(&block)
+        .map_err(|e| NoteFault::Unsupported(format!("{PROVENANCE_KEY}: {e}")))?;
+    let mut entries = parsed.concepts_merged;
+    if !entries.iter().any(|e| slugify(&e.to) == canonical_slug) {
+        return Ok(None);
+    }
+    entries.sort_by_key(|e| e.at);
+    let Some(concepts) = read_concepts(&split.lines)? else {
+        return Err(NoteFault::Unsupported(
+            "provenance without concepts".to_owned(),
+        ));
+    };
+    let mut items = concepts.items.clone();
+    for e in &entries {
+        let restored = Item {
+            raw: scalar(&e.from)?,
+            value: e.from.clone(),
+        };
+        if e.dropped || e.at >= items.len() {
+            items.insert(e.at.min(items.len()), restored);
+        } else {
+            items[e.at] = restored;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (i, line) in split.lines.iter().enumerate() {
+        if i == concepts.range.0 {
+            out.extend(write_concepts(&concepts, &items));
+        }
+        let inside_concepts = (concepts.range.0..concepts.range.1).contains(&i);
+        let inside_provenance = (key..end).contains(&i);
+        if !inside_concepts && !inside_provenance {
+            out.push((*line).to_owned());
+        }
+    }
+    Ok(Some(join_note(&out, split.tail)))
+}
+
+/// `author: owner` in the note's frontmatter.
+pub fn is_owner_authored(text: &str) -> bool {
+    split_note(text).is_ok_and(|s| {
+        s.lines
+            .iter()
+            .any(|l| l.trim_end() == "author: owner" || l.trim_end() == "author: 'owner'")
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The vault: the only place a note is written.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct FileReport {
+    pub rewritten: Vec<String>,
+    pub owner_held: Vec<String>,
+    pub skipped: Vec<Skipped>,
+}
+
+fn inside(vault: &Path, path: &str) -> Result<std::path::PathBuf> {
+    let vault = vault.canonicalize().context("vault directory")?;
+    let real = Path::new(path)
+        .canonicalize()
+        .with_context(|| format!("note {path}"))?;
+    anyhow::ensure!(real.starts_with(&vault), "outside the vault");
+    Ok(real)
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("note file name")?;
+    let tmp = path.with_file_name(format!(".{name}.concept-variants.tmp"));
+    std::fs::write(&tmp, text).context("write note")?;
+    std::fs::rename(&tmp, path).context("replace note")
+}
+
+fn one_note(
+    vault: &Path,
+    path: &str,
+    owner: bool,
+    edit: impl Fn(&str) -> Result<Option<String>, NoteFault>,
+    report: &mut FileReport,
+) {
+    let skip = |report: &mut FileReport, reason: String| {
+        report.skipped.push(Skipped {
+            path: path.to_owned(),
+            reason,
+        });
+    };
+    let real = match inside(vault, path) {
+        Ok(real) => real,
+        Err(e) => return skip(report, format!("{e:#}")),
+    };
+    let text = match std::fs::read_to_string(&real) {
+        Ok(text) => text,
+        Err(e) => return skip(report, format!("read: {e}")),
+    };
+    match edit(&text) {
+        Ok(None) => {}
+        Err(fault) => skip(report, fault.to_string()),
+        Ok(Some(_)) if !owner && is_owner_authored(&text) => {
+            report.owner_held.push(path.to_owned());
+        }
+        Ok(Some(new)) => match write_atomic(&real, &new) {
+            Ok(()) => report.rewritten.push(path.to_owned()),
+            Err(e) => skip(report, format!("{e:#}")),
+        },
+    }
+}
+
+/// Rewrite the given notes (paths as the store knows them) for one group's merge.
+pub fn merge_files(
+    vault: &Path,
+    paths: &[String],
+    group: &Group,
+    canonical_label: &str,
+    owner: bool,
+) -> FileReport {
+    let members: HashSet<String> = group.members.iter().skip(1).cloned().collect();
+    let mut report = FileReport::default();
+    for path in paths {
+        one_note(
+            vault,
+            path,
+            owner,
+            |text| merge_note(text, &members, &group.canonical, canonical_label),
+            &mut report,
+        );
+    }
+    report
+}
+
+/// Every note under `vault` that still carries provenance naming `canonical_slug`, reverted.
+pub fn revert_files(vault: &Path, canonical_slug: &str, owner: bool) -> FileReport {
+    let mut report = FileReport::default();
+    for entry in walkdir::WalkDir::new(vault)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md"))
+    {
+        let Some(path) = entry.path().to_str() else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if !text.contains(PROVENANCE_KEY) {
+            continue;
+        }
+        one_note(
+            vault,
+            path,
+            owner,
+            |text| revert_note(text, canonical_slug),
+            &mut report,
+        );
+    }
+    report.rewritten.sort();
+    report
+}
+
+/// Every group in the store, read through whichever route the store is on.
+pub async fn read_groups(store: &crate::store::Store) -> Result<Vec<Group>> {
+    let labels: HashMap<String, String> =
+        store.concept_variant_nodes().await?.into_iter().collect();
+    let slugs: Vec<String> = labels.keys().cloned().collect();
+    let clusters = variant_clusters(&slugs);
+    let flat: Vec<String> = clusters.iter().flatten().cloned().collect();
+    let mut notes: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (slug, path) in store.concept_variant_about(&flat).await? {
+        notes.entry(slug).or_default().insert(path);
+    }
+    Ok(build_groups(&clusters, &labels, &notes))
+}
+
+/// The notes that carry any non-canonical member of `group`, sorted.
+pub async fn notes_to_rewrite(store: &crate::store::Store, group: &Group) -> Result<Vec<String>> {
+    let members: Vec<String> = group.members.iter().skip(1).cloned().collect();
+    let paths: BTreeSet<String> = store
+        .concept_variant_about(&members)
+        .await?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    Ok(paths.into_iter().collect())
+}
+
+pub fn parse_limit(raw_query: Option<&str>) -> Result<usize, &'static str> {
+    crate::split_subjects::parse_limit(raw_query)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn slugs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn handoff_and_handoffs_are_one_group() {
+        let c = variant_clusters(&slugs(&["handoff", "handoffs", "unrelated"]));
+        assert_eq!(c, vec![vec!["handoff", "handoffs"]]);
+    }
+
+    #[test]
+    fn a_chain_through_the_stem_is_one_group_ing_and_ed_join() {
+        let c = variant_clusters(&slugs(&["test", "tests", "testing", "tested", "testimony"]));
+        assert_eq!(c, vec![vec!["test", "tested", "testing", "tests"]]);
+        let c = variant_clusters(&slugs(&["deploy", "deploying", "deployed"]));
+        assert_eq!(c, vec![vec!["deploy", "deployed", "deploying"]]);
+    }
+
+    #[test]
+    fn es_and_s_both_find_their_stem() {
+        let c = variant_clusters(&slugs(&["class", "classes", "handle", "handles"]));
+        assert_eq!(c, vec![vec!["class", "classes"], vec!["handle", "handles"]]);
+    }
+
+    #[test]
+    fn no_literal_stem_no_group() {
+        for pair in [
+            ["handle", "handling"],
+            ["plan", "planning"],
+            ["run", "running"],
+        ] {
+            assert!(variant_clusters(&slugs(&pair)).is_empty(), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_stem_under_four_characters_is_a_different_word() {
+        // `log` is 3 chars: out. `logs`/`logging` share no 4+ stem. `bug`, `new` likewise.
+        for set in [
+            &["log", "logs", "logging"][..],
+            &["bug", "bugs"],
+            &["new", "news"],
+        ] {
+            assert!(variant_clusters(&slugs(set)).is_empty(), "{set:?}");
+        }
+        // exactly four characters is enough
+        assert_eq!(
+            variant_clusters(&slugs(&["sync", "syncs"])),
+            vec![vec!["sync", "syncs"]]
+        );
+    }
+
+    fn notes(pairs: &[(&str, &[&str])]) -> HashMap<String, BTreeSet<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (*k).to_owned(),
+                    v.iter().map(|p| (*p).to_owned()).collect::<BTreeSet<_>>(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_member_with_most_notes_is_canonical_and_notes_are_distinct() {
+        let clusters = vec![slugs(&["handoff", "handoffs"])];
+        let labels: HashMap<String, String> = [
+            ("handoff".to_owned(), "Handoff".to_owned()),
+            ("handoffs".to_owned(), "handoffs".to_owned()),
+        ]
+        .into();
+        let n = notes(&[("handoff", &["a"]), ("handoffs", &["a", "b", "c"])]);
+        let g = build_groups(&clusters, &labels, &n);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].canonical, "handoffs");
+        assert_eq!(g[0].subject, "handoffs");
+        assert_eq!(g[0].variants, ["handoffs", "Handoff"]);
+        assert_eq!((g[0].rows, g[0].notes), (4, 3));
+        // a tie goes to the smaller slug
+        let n = notes(&[("handoff", &["a"]), ("handoffs", &["b"])]);
+        assert_eq!(build_groups(&clusters, &labels, &n)[0].canonical, "handoff");
+    }
+
+    #[test]
+    fn a_group_is_found_by_label_or_slug() {
+        let clusters = vec![slugs(&["handoff", "handoffs"])];
+        let labels = HashMap::new();
+        let n = notes(&[("handoff", &["a", "b"]), ("handoffs", &["a"])]);
+        let g = build_groups(&clusters, &labels, &n);
+        assert!(find_group(&g, "Handoff").is_some());
+        assert!(find_group(&g, "handoffs").is_none());
+    }
+
+    fn members(of: &[&str]) -> HashSet<String> {
+        of.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    const NOTE: &str =
+        "---\ntitle: t\nconcepts:\n- Handoffs\n- rust\n- handoffing\ntags:\n- x\n---\nbody\n";
+
+    #[test]
+    fn merge_replaces_in_place_drops_the_repeat_and_records_provenance() {
+        let out = merge_note(
+            NOTE,
+            &members(&["handoffs", "handoffing"]),
+            "handoff",
+            "Handoff",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            out,
+            "---\ntitle: t\nconcepts:\n- Handoff\n- rust\nconcepts_merged:\n- from: Handoffs\n  to: Handoff\n  at: 0\n- from: handoffing\n  to: Handoff\n  at: 2\n  dropped: true\ntags:\n- x\n---\nbody\n"
+        );
+        assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), NOTE);
+    }
+
+    #[test]
+    fn a_note_that_already_has_the_canonical_only_loses_the_member() {
+        let note = "---\nconcepts:\n  - handoffs\n  - handoff\n---\nb\n";
+        let out = merge_note(note, &members(&["handoffs"]), "handoff", "handoff")
+            .unwrap()
+            .unwrap();
+        assert!(out.starts_with("---\nconcepts:\n  - handoff\nconcepts_merged:\n  - from: handoffs\n    to: handoff\n    at: 0\n    dropped: true\n---\n"));
+        assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), note);
+    }
+
+    #[test]
+    fn flow_lists_round_trip_and_untouched_notes_are_left_alone() {
+        let note = "---\nconcepts: [handoffs, rust]\n---\nb\n";
+        let out = merge_note(note, &members(&["handoffs"]), "handoff", "handoff")
+            .unwrap()
+            .unwrap();
+        assert!(out.starts_with("---\nconcepts: [handoff, rust]\nconcepts_merged:\n"));
+        assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), note);
+        assert_eq!(
+            merge_note(
+                "---\nconcepts: [rust]\n---\nb\n",
+                &members(&["handoffs"]),
+                "handoff",
+                "handoff"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            merge_note("no frontmatter", &members(&["x"]), "y", "y").unwrap_err(),
+            NoteFault::Unsupported("no frontmatter".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_second_merge_waits_for_the_revert_and_a_revert_of_another_name_is_a_no_op() {
+        let out = merge_note(NOTE, &members(&["handoffs"]), "handoff", "Handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            merge_note(&out, &members(&["handoffing"]), "handoff", "Handoff"),
+            Err(NoteFault::AlreadyMerged)
+        );
+        assert_eq!(revert_note(&out, "other").unwrap(), None);
+    }
+
+    #[test]
+    fn a_name_that_needs_quotes_survives_the_round_trip() {
+        let note = "---\nconcepts:\n- 'yes: handoffs'\n- handoffs\n---\nb\n";
+        let out = merge_note(note, &members(&["handoffs"]), "handoff", "handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), note);
+    }
+
+    #[test]
+    fn owner_authorship_is_read_from_the_frontmatter() {
+        assert!(is_owner_authored("---\nauthor: owner\n---\nb\n"));
+        assert!(!is_owner_authored("---\nauthor: inferred\n---\nb\n"));
+    }
+}
