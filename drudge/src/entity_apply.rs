@@ -8,6 +8,7 @@
 //! `vault::set_relates_to` does it, so every other byte of the note stays as it was.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -302,8 +303,23 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".entity-tmp");
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+    // create_new = O_EXCL: a file or symlink already at the temp path is an error, never followed
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))
+        .and_then(|()| {
+            fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Run apply or revert over the picks. `dry_run` writes nothing and only counts. A note must resolve (symlinks
@@ -518,6 +534,29 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), BLOCK);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_planted_at_the_temp_path_is_not_followed() {
+        let vault = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let victim = other.path().join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let note = vault.path().join("wiki-1.md");
+        fs::write(&note, BLOCK).unwrap();
+        let tmp = vault.path().join("wiki-1.md.entity-tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let r = run(
+            &picks_for(&note, &["gamma"]),
+            vault.path(),
+            Mode::Apply,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.changed, r.failed), (0, 1));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&note).unwrap(), BLOCK);
     }
 
     #[test]
