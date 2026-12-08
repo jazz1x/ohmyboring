@@ -154,6 +154,7 @@ uv run --locked --extra memory python src/ohmyboring/search/test_retriever.py
 uv run --locked --extra memory python src/ohmyboring/search/test_pg.py
 uv run --locked --extra memory python src/ohmyboring/registers/test_pg.py
 uv run --locked --extra memory python src/ohmyboring/verdict/test_verdict.py
+uv run --locked --extra memory python src/ohmyboring/entities/test_propose.py
 uv run --locked --extra memory python scripts/test_verdict_parity.py
 uv run --locked --extra memory python src/ohmyboring/events/test_events.py
 uv run --locked --extra memory python scripts/test_events_parity.py
