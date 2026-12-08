@@ -538,7 +538,7 @@ pub(super) fn texts(items: &[String]) -> String {
 
 /// A SurrealQL array literal of floats. `f32` Display is the shortest text that reads back to the
 /// same value, which keeps a 1024-float vector near 11 KB.
-fn floats(v: &[f32]) -> String {
+pub(super) fn floats(v: &[f32]) -> String {
     let inner: Vec<String> = v.iter().map(ToString::to_string).collect();
     format!("[{}]", inner.join(","))
 }

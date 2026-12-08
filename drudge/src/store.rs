@@ -30,6 +30,7 @@ use crate::frontmatter::{Claim, FrontMatter};
 
 mod code_copy_surreal;
 mod concept_variants_reads;
+mod entity_reads;
 mod log_copy_surreal;
 mod relates_projection;
 mod vector_pg;
@@ -37,6 +38,7 @@ mod vector_route;
 mod vector_surreal;
 
 pub use code_copy_surreal::{CODE_TX_BYTES, CodeFileRow, code_upsert_stmt};
+pub use entity_reads::{ConceptNode, EntityDoc, NoteVector};
 pub use log_copy_surreal::{LogCheck, LogCopy};
 pub use relates_projection::{FullReason, ProjectionBound, ProjectionScope, ProjectionVia};
 pub use vector_route::VectorRoute;

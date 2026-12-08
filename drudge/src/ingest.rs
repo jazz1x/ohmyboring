@@ -595,7 +595,7 @@ fn has_han(s: &str) -> bool {
 
 /// Slug: lowercase + keep only `[a-z0-9]` (remove all separators) → prevents variant-spelling collisions.
 /// Alias map: `c++`→`cpp`, `c#`→`csharp`, `.net`→`dotnet` (left as-is they would collapse and collide).
-pub(crate) fn slugify(s: &str) -> String {
+pub fn slugify(s: &str) -> String {
     let lower = s.to_lowercase();
     let normalized = lower
         .replace("c++", "cpp")
