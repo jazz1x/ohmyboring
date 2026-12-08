@@ -434,8 +434,8 @@ class DoorTest(unittest.TestCase):
         names = [t["name"] for t in json.loads(body)["result"]["tools"]]
         self.assertEqual(
             names,
-            ["alpha", "beta", "gamma", "slice_history"],
-            "스위치 기본 engine — 엔진 도구는 그대로, 문 전용 도구(slice_history)만 덧붙는다",
+            ["alpha", "beta", "gamma", "slice_history", "entity"],
+            "스위치 기본 engine — 엔진 도구는 그대로, 문 전용 도구(slice_history·entity)만 덧붙는다",
         )
 
     def test_tools_list_non_2xx_and_non_list_answers_pass_through_untouched(self):
@@ -447,6 +447,30 @@ class DoorTest(unittest.TestCase):
         )
         self.assertEqual((status, content_type), (200, "text/plain"))
         self.assertEqual(body, TOOLS_LIST_BODY, "JSON 아닌 답은 gap 을 안 덧붙이고 바이트 그대로")
+
+    def test_entity_is_answered_by_the_door_not_proxied(self):
+        seen_before = len(StubHandler.seen_bodies)
+        with mock.patch.dict(os.environ, {"DOOR_PG_DSN": f"postgresql://127.0.0.1:{_free_port()}/boring"}):
+            payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "entity", "arguments": {"name": "a", "text": "b"}},
+                }
+            ).encode()
+            status, body, _ = _req(
+                self.door_port, "POST", "/mcp", body=payload, headers={"content-type": "application/json"}
+            )
+            self.assertEqual(status, 200)
+            error = json.loads(body)["error"]
+            self.assertEqual(
+                (error["code"], error["message"]), (-32602, "exactly one of name or text is required")
+            )
+            status, body, _ = _req(self.door_port, "GET", "/entity?name=a&text=b")
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(body), {"error": "exactly one of name or text is required"})
+        self.assertEqual(len(StubHandler.seen_bodies), seen_before, "엔진에는 한 번도 안 넘어간다")
 
     def test_engine_down_returns_502_json(self):
         dead_port = _free_port()

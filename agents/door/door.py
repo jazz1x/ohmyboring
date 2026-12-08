@@ -140,8 +140,8 @@ from ohmyboring.recall import answer as recall_answer
 from ohmyboring.recall import named as recall_named
 from ohmyboring.recall import shadow as recall_shadow
 from ohmyboring.recall import wiki as recall_wiki
+from ohmyboring.registers import entity, slice_history
 from ohmyboring.registers import pg as registers_pg
-from ohmyboring.registers import slice_history
 from ohmyboring.remember import dedup as remember_dedup
 from ohmyboring.remember import index as remember_index
 from ohmyboring.remember import pii as remember_pii
@@ -368,6 +368,11 @@ async def _proxy(request: Request, background_tasks: BackgroundTasks) -> Respons
         if (call := _mcp_tools_call(body)) is not None and call[0] == slice_history.TOOL["name"]:
             rpc = _http_json_object(body) or {}
             return await _slice_history_python(rpc.get("id"), call[1])
+    # entity 도 문 전용 읽기 도구다 — MCP tools/call 과 GET /entity 를 스위치와 상관없이 문이 답한다.
+    if request.method == "POST" and request.url.path == "/mcp":
+        if (call := _mcp_tools_call(body)) is not None and call[0] == entity.TOOL["name"]:
+            rpc = _http_json_object(body) or {}
+            return await _entity_python(rpc.get("id"), call[1], "mcp")
     # 읽기 주인 스위치(E4-1): python 이면 일곱 레지스터 읽기를 엔진에 넘기지 않고 문 안에서 답한다.
     if request.method == "POST" and _register_reader() == _READER_PYTHON:
         if request.url.path in _REGISTER_HTTP_PATHS:
@@ -402,6 +407,7 @@ async def _proxy(request: Request, background_tasks: BackgroundTasks) -> Respons
         door_tools = [
             *([gap_parse.TOOL] if _link_writer() == _WRITER_PYTHON else []),
             slice_history.TOOL,
+            entity.TOOL,
         ]
         response = _augment_tools_list(body, response, door_tools)
     return response
@@ -1220,6 +1226,44 @@ async def _slice_history_python(request_id: Any, arguments: dict) -> Response:
             return _register_failure(request_id, "mcp", message)
         case Ok(payload):
             return _mcp_result(payload, request_id)
+
+
+def _entity_answer(args: entity.EntityArgs) -> Either[dict, str]:
+    """엔티티 조회 한 바퀴 — 읽기 전용 연결. Surreal 쪽 길은 아직 없어 Err 로 답한다(pg 로 되돌아가지 않음)."""
+    match _backend():
+        case Err(error):
+            return Err(error.message)
+        case Ok(surreal_store.OnSurreal()):
+            return Err("entity is not on the Surreal copy yet")
+        case Ok(surreal_store.OnPg()):
+            pass
+    try:
+        conn = psycopg.connect(os.environ["DOOR_PG_DSN"], options="-c default_transaction_read_only=on")
+    except psycopg.Error as e:
+        return Err(f"pg connect: {e}")
+    with conn:
+        return entity.answer(conn, args, _policy_origins())
+
+
+async def _entity_python(request_id: Any, arguments: dict, transport: str) -> Response:
+    """엔티티 조회 — 엔진에 없는 문 전용 읽기 도구(MCP entity, GET /entity)."""
+    if (unconfigured := _store_unconfigured()) is not None:
+        return unconfigured
+    match entity.parse_args(arguments):
+        case Err(rejected):
+            return _register_rejection(request_id, transport, rejected.message)
+        case Ok(args):
+            pass
+    try:
+        result = await asyncio.to_thread(_entity_answer, args)
+    except Exception as e:  # noqa: BLE001 — _register_python 과 같이 예상 못한 고장도 -32603/500 으로
+        print(f"[door] entity failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        result = Err(f"{type(e).__name__}: {e}")
+    match result:
+        case Err(message):
+            return _register_failure(request_id, transport, message)
+        case Ok(payload):
+            return _mcp_result(payload, request_id) if transport == "mcp" else JSONResponse(payload)
 
 
 _RECALL_WIKI_INDEX = recall_wiki.WikiIndex(vault_note.split_frontmatter)
@@ -2423,9 +2467,14 @@ for _path, _methods in _load_routes().items():
     else:
         app.add_api_route(_path, _proxy, methods=_methods)
 
+
 # The door's own routes, driven by the snapshot's door_routes key. A snapshot
 # entry without a native handler here is a KeyError at startup, not a proxy hole.
-_DOOR_HANDLERS: dict[str, Any] = {}
+async def _entity_get(request: Request) -> Response:
+    return await _entity_python(None, entity.args_from_query(dict(request.query_params)), "http")
+
+
+_DOOR_HANDLERS: dict[str, Any] = {"GET /entity": _entity_get}
 for _method, _path in _load_door_routes():
     app.add_api_route(_path, _DOOR_HANDLERS[f"{_method} {_path}"], methods=[_method])
 

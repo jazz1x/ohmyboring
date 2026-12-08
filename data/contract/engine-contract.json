@@ -1,5 +1,7 @@
 {
-  "door_routes": [],
+  "door_routes": [
+    "GET /entity"
+  ],
   "get_shapes": {
     "/audit": {
       "optional": [],

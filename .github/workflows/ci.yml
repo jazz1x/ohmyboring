@@ -216,6 +216,10 @@ jobs:
             echo "FAILED: registers/test_pg.py"
             fail=1
           fi
+          if ! uv run --locked --extra memory python src/ohmyboring/registers/test_entity.py; then
+            echo "FAILED: registers/test_entity.py"
+            fail=1
+          fi
           echo "::endgroup::"
           exit "$fail"
       - name: reset DB (DB gate suites leave rows behind; drudge/eval-gate need a clean corpus)
