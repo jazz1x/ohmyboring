@@ -3,7 +3,7 @@
 //! of the same tables. Both hand back plain rows — the ranking and counting live in
 //! `crate::entity`, so the two routes cannot drift apart in what they compute.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -12,14 +12,11 @@ use serde::Deserialize;
 
 use super::Store;
 use super::vector_route::VectorRoute;
-use super::vector_surreal::{SurrealClient, first_statement, micros_to_time, texts};
+use super::vector_surreal::{SurrealClient, first_statement, floats, micros_to_time, text, texts};
 
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
-/// Notes per chunk-embedding read on Surreal (a chunk is ~11 KB of JSON).
-const EMBED_BATCH: usize = 100;
 const DOC_PREFIX: &str = "doc:";
-const CONCEPT_PREFIX: &str = "concept:";
 
 /// One note linked to a concept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +31,15 @@ pub struct EntityDoc {
 pub struct ConceptNode {
     pub id: String,
     pub label: String,
+}
+
+/// What `entity_note_vector` found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoteVector {
+    Hidden,
+    /// The note exists but has no embedded chunk.
+    Bare,
+    Mean(Vec<f32>),
 }
 
 impl Store {
@@ -65,14 +71,14 @@ impl Store {
         }
     }
 
-    /// Distinct `(source_path, concept id)` `about` pairs, minus the excluded origins. `paths`
-    /// narrows to those notes; `None` reads every note.
+    /// Distinct `(source_path, concept id)` `about` pairs of the given notes that exist and are
+    /// not of an excluded origin.
     ///
     /// # Errors
     /// The backend's query failed.
     pub async fn entity_about_pairs(
         &self,
-        paths: Option<&[String]>,
+        paths: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<(String, String)>> {
         match &self.vector_route {
@@ -81,14 +87,36 @@ impl Store {
         }
     }
 
-    /// Per-note mean of its chunk embeddings; a note with no embedded chunk is absent.
+    /// The note's mean chunk embedding. A note that does not exist, or is of an excluded origin,
+    /// is `Hidden` — the two look the same to the caller.
     ///
     /// # Errors
     /// The backend's query failed.
-    pub async fn entity_doc_means(&self, paths: &[String]) -> Result<HashMap<String, Vec<f32>>> {
+    pub async fn entity_note_vector(
+        &self,
+        path: &str,
+        exclude_origins: &[String],
+    ) -> Result<NoteVector> {
         match &self.vector_route {
-            VectorRoute::Pgvector => self.entity_doc_means_pg(paths).await,
-            VectorRoute::Surreal(client) => client.entity_doc_means(paths).await,
+            VectorRoute::Pgvector => self.entity_note_vector_pg(path, exclude_origins).await,
+            VectorRoute::Surreal(client) => client.entity_note_vector(path, exclude_origins).await,
+        }
+    }
+
+    /// Cosine between `note` and each group's centroid — the mean of the mean chunk embeddings of
+    /// the group's notes — computed inside the store, so only one score per group comes back. A
+    /// group none of whose notes has an embedded chunk is absent. The caller bounds the groups.
+    ///
+    /// # Errors
+    /// The backend's query failed.
+    pub async fn entity_centroid_scores(
+        &self,
+        note: &[f32],
+        groups: &[(String, Vec<String>)],
+    ) -> Result<Vec<(String, f64)>> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => self.entity_centroid_scores_pg(note, groups).await,
+            VectorRoute::Surreal(client) => client.entity_centroid_scores(note, groups).await,
         }
     }
 
@@ -137,43 +165,72 @@ impl Store {
 
     async fn entity_about_pairs_pg(
         &self,
-        paths: Option<&[String]>,
+        paths: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<(String, String)>> {
-        let sql = "SELECT DISTINCT d.source_path, e.dst FROM edge e
-                   JOIN document d ON d.source_path = substr(e.src, 5)
-                   WHERE e.kind = 'about' AND e.src LIKE 'doc:%' AND e.dst LIKE 'concept:%'
-                     AND NOT (d.origin = ANY($1))";
-        let db = self.db().await?;
-        let rows = match paths {
-            None => db.query(&format!("{sql};"), &[&exclude_origins]).await,
-            Some(paths) => {
-                db.query(
-                    &format!("{sql} AND d.source_path = ANY($2);"),
-                    &[&exclude_origins, &paths],
-                )
-                .await
-            }
-        }
-        .context("entity about pairs")?;
-        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
-    }
-
-    async fn entity_doc_means_pg(&self, paths: &[String]) -> Result<HashMap<String, Vec<f32>>> {
         let rows = self
             .db()
             .await?
             .query(
-                "SELECT source_path, avg(embedding) FROM chunk
-                 WHERE source_path = ANY($1) AND embedding IS NOT NULL GROUP BY source_path;",
-                &[&paths],
+                "SELECT DISTINCT d.source_path, e.dst FROM edge e
+                 JOIN document d ON d.source_path = substr(e.src, 5)
+                 WHERE e.kind = 'about' AND e.src LIKE 'doc:%' AND e.dst LIKE 'concept:%'
+                   AND NOT (d.origin = ANY($1)) AND d.source_path = ANY($2);",
+                &[&exclude_origins, &paths],
             )
             .await
-            .context("entity doc means")?;
-        Ok(rows
+            .context("entity about pairs")?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    async fn entity_note_vector_pg(
+        &self,
+        path: &str,
+        exclude_origins: &[String],
+    ) -> Result<NoteVector> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT avg(c.embedding) FROM document d
+                 LEFT JOIN chunk c ON c.source_path = d.source_path AND c.embedding IS NOT NULL
+                 WHERE d.source_path = $1 AND NOT (d.origin = ANY($2)) GROUP BY d.source_path;",
+                &[&path, &exclude_origins],
+            )
+            .await
+            .context("entity note vector")?;
+        Ok(match rows.first() {
+            None => NoteVector::Hidden,
+            Some(row) => row
+                .get::<_, Option<Vector>>(0)
+                .map_or(NoteVector::Bare, |v| NoteVector::Mean(v.to_vec())),
+        })
+    }
+
+    async fn entity_centroid_scores_pg(
+        &self,
+        note: &[f32],
+        groups: &[(String, Vec<String>)],
+    ) -> Result<Vec<(String, f64)>> {
+        let (concepts, paths): (Vec<&str>, Vec<&str>) = groups
             .iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, Vector>(1).to_vec()))
-            .collect())
+            .flat_map(|(c, ps)| ps.iter().map(move |p| (c.as_str(), p.as_str())))
+            .unzip();
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT g.concept, 1 - (avg(dm.v) <=> $1)
+                 FROM unnest($2::text[], $3::text[]) AS g(concept, path)
+                 JOIN (SELECT source_path, avg(embedding) AS v FROM chunk
+                       WHERE source_path = ANY($3::text[]) AND embedding IS NOT NULL
+                       GROUP BY source_path) dm ON dm.source_path = g.path
+                 GROUP BY g.concept;",
+                &[&Vector::from(note.to_vec()), &concepts, &paths],
+            )
+            .await
+            .context("entity centroid scores")?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 }
 
@@ -195,12 +252,6 @@ struct DocRow {
 struct PairRow {
     src: String,
     dst: String,
-}
-
-#[derive(Deserialize)]
-struct ChunkVec {
-    source_path: String,
-    embedding: Vec<f32>,
 }
 
 impl SurrealClient {
@@ -249,85 +300,119 @@ impl SurrealClient {
         Ok(out)
     }
 
-    async fn excluded_paths(&self, exclude_origins: &[String]) -> Result<HashSet<String>> {
-        if exclude_origins.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let sql = format!(
-            "SELECT VALUE source_path FROM document WHERE origin IN {};",
-            texts(exclude_origins)
-        );
-        Ok(first_statement(&sql, self.rows::<String>(&sql).await?)?
-            .into_iter()
-            .collect())
-    }
-
     async fn entity_about_pairs(
         &self,
-        paths: Option<&[String]>,
+        paths: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<(String, String)>> {
-        let excluded = self.excluded_paths(exclude_origins).await?;
-        let base = "kind = 'about' AND string::starts_with(dst, 'concept:')";
-        let mut edges: Vec<PairRow> = Vec::new();
-        match paths {
-            None => {
-                let sql = format!("SELECT src, dst FROM edge WHERE {base};");
-                edges = first_statement(&sql, self.rows::<PairRow>(&sql).await?)?;
-            }
-            Some(paths) => {
-                let srcs: Vec<String> = paths.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
-                for batch in srcs.chunks(IN_BATCH) {
-                    let sql = format!(
-                        "SELECT src, dst FROM edge WHERE {base} AND src IN {};",
-                        texts(batch)
-                    );
-                    edges.extend(first_statement(&sql, self.rows::<PairRow>(&sql).await?)?);
+        let hidden = texts(exclude_origins);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for batch in paths.chunks(IN_BATCH) {
+            let srcs: Vec<String> = batch.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
+            let sql = format!(
+                "SELECT src, dst FROM edge
+                 WHERE kind = 'about' AND string::starts_with(dst, 'concept:') AND src IN {}
+                   AND {EXISTING_DOC} AND !({EXISTING_ORIGIN} IN {hidden});",
+                texts(&srcs)
+            );
+            for e in first_statement(&sql, self.rows::<PairRow>(&sql).await?)? {
+                if let Some(path) = e.src.strip_prefix(DOC_PREFIX) {
+                    let pair = (path.to_owned(), e.dst);
+                    if seen.insert(pair.clone()) {
+                        out.push(pair);
+                    }
                 }
             }
         }
-        let mut seen = HashSet::new();
-        Ok(edges
-            .into_iter()
-            .filter(|e| e.dst.starts_with(CONCEPT_PREFIX))
-            .filter_map(|e| {
-                let path = e.src.strip_prefix(DOC_PREFIX)?.to_owned();
-                (!excluded.contains(&path)).then_some((path, e.dst))
-            })
-            .filter(|pair| seen.insert(pair.clone()))
-            .collect())
+        Ok(out)
     }
 
-    async fn entity_doc_means(&self, paths: &[String]) -> Result<HashMap<String, Vec<f32>>> {
-        let mut sums: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
-        for batch in paths.chunks(EMBED_BATCH) {
-            let sql = format!(
-                "SELECT source_path, embedding FROM chunk WHERE source_path IN {};",
-                texts(batch)
-            );
-            for c in first_statement(&sql, self.rows::<ChunkVec>(&sql).await?)? {
-                let (sum, n) = sums
-                    .entry(c.source_path)
-                    .or_insert_with(|| (vec![0.0; c.embedding.len()], 0));
-                if sum.len() == c.embedding.len() {
-                    for (s, v) in sum.iter_mut().zip(&c.embedding) {
-                        *s += v;
-                    }
-                    *n += 1;
-                }
-            }
+    async fn entity_note_vector(
+        &self,
+        path: &str,
+        exclude_origins: &[String],
+    ) -> Result<NoteVector> {
+        let sql = format!(
+            "SELECT VALUE origin FROM [type::record('document', {})];",
+            text(path)
+        );
+        let origins = first_statement(&sql, self.rows::<String>(&sql).await?)?;
+        if origins.iter().all(|o| exclude_origins.contains(o)) {
+            return Ok(NoteVector::Hidden);
         }
-        Ok(sums
+        let sql = format!(
+            "SELECT VALUE embedding FROM chunk WHERE source_path = {};",
+            text(path)
+        );
+        let chunks = first_statement(&sql, self.rows::<Vec<f32>>(&sql).await?)?;
+        let Some(first) = chunks.first() else {
+            return Ok(NoteVector::Bare);
+        };
+        let dim = first.len();
+        let mut sum = vec![0.0_f32; dim];
+        let mut used = 0_usize;
+        for chunk in chunks.iter().filter(|c| c.len() == dim) {
+            for (s, v) in sum.iter_mut().zip(chunk) {
+                *s += v;
+            }
+            used += 1;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let used = used as f32;
+        for s in &mut sum {
+            *s /= used;
+        }
+        Ok(NoteVector::Mean(sum))
+    }
+
+    async fn entity_centroid_scores(
+        &self,
+        note: &[f32],
+        groups: &[(String, Vec<String>)],
+    ) -> Result<Vec<(String, f64)>> {
+        // A group's centroid direction is the sum of its notes' mean embeddings (each chunk
+        // weighted 1 / the note's chunk count); cosine does not care about the scale.
+        let literal: Vec<String> = groups
+            .iter()
+            .map(|(id, docs)| format!("{{id: {}, docs: {}}}", text(id), texts(docs)))
+            .collect();
+        let sql = format!(
+            "LET $q = {q};
+             RETURN [{groups}].map(|$g| {{
+               LET $rows = (SELECT source_path, embedding FROM chunk WHERE source_path IN $g.docs);
+               LET $n = object::from_entries((SELECT source_path, count() AS n FROM chunk
+                 WHERE source_path IN $g.docs GROUP BY source_path).map(|$r| [$r.source_path, $r.n]));
+               LET $sum = array::reduce(
+                 $rows.map(|$r| vector::scale($r.embedding, 1.0 / $n[$r.source_path])),
+                 |$a, $b| vector::add($a, $b));
+               RETURN {{ id: $g.id, score: IF $sum = NONE {{ NONE }} ELSE {{
+                 vector::similarity::cosine($sum, $q) }} }};
+             }});",
+            q = floats(note),
+            groups = literal.join(",")
+        );
+        let last = self
+            .run(&sql)
+            .await?
+            .pop()
+            .context("surreal answered no statement to the centroid scores")?;
+        let rows: Vec<ScoreRow> =
+            serde_json::from_value(last).context("surreal centroid scores shape")?;
+        Ok(rows
             .into_iter()
-            .filter(|(_, (_, n))| *n > 0)
-            .map(|(path, (mut sum, n))| {
-                #[allow(clippy::cast_precision_loss)]
-                let n = n as f32;
-                for s in &mut sum {
-                    *s /= n;
-                }
-                (path, sum)
-            })
+            .filter_map(|r| r.score.map(|s| (r.id, s)))
             .collect())
     }
+}
+
+/// The record of an edge's source note — absent when the note is not in `document`.
+const EXISTING_DOC: &str = "type::record('document', string::slice(src, 4)).origin != NONE";
+const EXISTING_ORIGIN: &str = "type::record('document', string::slice(src, 4)).origin";
+
+#[derive(Deserialize)]
+struct ScoreRow {
+    id: String,
+    #[serde(default)]
+    score: Option<f64>,
 }

@@ -330,10 +330,12 @@ fn mcp_tools_list() -> Value {
                             node with `note_count` (distinct notes about it), `recent_notes` (source_path, title, updated_at, newest first, up to `limit`) \
                             and `co_occurring` concepts (other concepts on the same notes, by shared notes). An unknown name is not an error: \
                             `found:false` with up to 5 `near` names by prefix/containment. `source_path`: up to 10 `candidates` — concepts used \
-                            by >=2 notes that the note is not on yet — ranked by cosine between the note's mean chunk embedding and the concept's \
+                            by >=2 notes that the note is not on yet, taken from the notes nearest to it (at most 30 concepts \
+                            scored, each over its 20 newest notes) — ranked by cosine between the note's mean chunk embedding and the concept's \
                             centroid (mean of its notes' mean embeddings), each with `score` and `note_count`. \
                             CALL THIS before you write `concepts` for a `remember` (reuse an established name instead of coining a variant), \
                             and when a note has no concept in common with the rest of the corpus. Origins the policy hides are not counted. \
+                            A `source_path` hidden by the origin policy is refused like a missing one. \
                             Requires the vector backend; reads the same on pgvector and Surreal.",
             "inputSchema": {
                 "type": "object",

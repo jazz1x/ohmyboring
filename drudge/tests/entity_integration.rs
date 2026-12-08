@@ -134,6 +134,13 @@ async fn seed(pg: &Store, db: &tokio_postgres::Client) {
         ("a2", "delta"),
         ("g0", "cpp"),
     ];
+    // an edge whose note is not in `document`: it must count toward nothing, on either route
+    db.execute(
+        "INSERT INTO edge (src, dst, kind) VALUES ($1, 'concept:delta', 'about') ON CONFLICT DO NOTHING",
+        &[&format!("doc:{}", path("ghost"))],
+    )
+    .await
+    .unwrap();
     for (n, c) in about {
         db.execute(
             "INSERT INTO edge (src, dst, kind) VALUES ($1, $2, 'about') ON CONFLICT DO NOTHING",
@@ -274,7 +281,7 @@ async fn propose_ranks_established_concepts_by_embedding_closeness_on_both_route
         ["concept:gamma", "concept:alpha", "concept:beta"],
         "closest first; delta and cpp have one note and are not established"
     );
-    assert_eq!(hit["established_concepts"], json!(3));
+    assert_eq!(hit["considered_concepts"], json!(3));
     let scores: Vec<f64> = hit["candidates"]
         .as_array()
         .unwrap()
@@ -295,6 +302,28 @@ async fn propose_ranks_established_concepts_by_embedding_closeness_on_both_route
     let company = vec!["company".to_owned()];
     let hidden = both(&pg, &sur, &Ask::Propose(path("t")), 10, &company).await;
     assert_eq!(hidden["candidates"][1]["note_count"], json!(3));
+
+    // delta has one real note (a2) and one orphan edge: not established, so never a candidate
+    assert!(
+        !hit["candidates"].to_string().contains("concept:delta"),
+        "an orphan edge made delta established"
+    );
+    let delta = both(&pg, &sur, &find("delta"), 10, &[]).await;
+    assert_eq!(
+        delta["note_count"],
+        json!(1),
+        "an orphan edge is not a note"
+    );
+
+    // a note the policy hides cannot be proposed for: its own concepts would be offered back
+    for store in [&pg, &sur] {
+        let hidden = answer(store, &Ask::Propose(path("a3")), 10, &company)
+            .await
+            .unwrap_err();
+        assert!(hidden.to_string().contains("no note"), "{hidden}");
+    }
+    let shown = both(&pg, &sur, &Ask::Propose(path("a3")), 10, &[]).await;
+    assert!(!shown["candidates"].to_string().contains("concept:alpha"));
 
     let bare = both(&pg, &sur, &Ask::Propose(path("bare")), 10, &[]).await;
     assert_eq!(bare["candidates"], json!([]));

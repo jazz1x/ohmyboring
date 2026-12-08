@@ -9,7 +9,8 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::ingest::slugify;
-use crate::store::{ConceptNode, EntityDoc, Store};
+use crate::store::{ConceptNode, EntityDoc, NoteVector, Store};
+use crate::vector::VectorIndex;
 
 pub const DEFAULT_LIMIT: usize = 10;
 pub const MAX_LIMIT: usize = 50;
@@ -19,8 +20,6 @@ const SUGGESTIONS: usize = 5;
 const CO_OCCURRING: usize = 8;
 /// Candidates returned by `propose`.
 pub const CANDIDATES: usize = 10;
-/// A concept is "established" once this many notes use it.
-const ESTABLISHED_MIN_NOTES: usize = 2;
 const CONCEPT_PREFIX: &str = "concept:";
 
 #[derive(Debug, thiserror::Error)]
@@ -173,9 +172,7 @@ async fn find(
     let pairs = if paths.is_empty() {
         Vec::new()
     } else {
-        store
-            .entity_about_pairs(Some(&paths), exclude_origins)
-            .await?
+        store.entity_about_pairs(&paths, exclude_origins).await?
     };
     let labels: HashMap<&str, &str> = nodes
         .iter()
@@ -204,128 +201,121 @@ async fn find(
     }))
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
-    if a.len() != b.len() || a.is_empty() {
-        return None;
-    }
-    let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (x, y) in a.iter().zip(b) {
-        let (x, y) = (f64::from(*x), f64::from(*y));
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = na.sqrt() * nb.sqrt();
-    (denom > 0.0).then(|| dot / denom)
+/// Notes of the other notes' chunks nearest to the note: the pool the candidates come from.
+const POOL_CHUNKS: usize = 40;
+/// Concepts scored per call, taken in order of how many pool notes carry them.
+const MAX_CANDIDATES: usize = 30;
+/// A concept's centroid is taken over its newest notes, at most this many.
+const CENTROID_NOTES: usize = 20;
+/// A concept is established once this many visible notes carry it.
+const ESTABLISHED_MIN_NOTES: usize = 2;
+
+/// The notes nearest to the note's own chunks, deduplicated in nearness order, minus the note
+/// itself and the origins the policy hides.
+fn pool_paths(hits: &[crate::store::Hit], own: &str, exclude_origins: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    hits.iter()
+        .filter(|h| h.source_path != own && !exclude_origins.contains(&h.origin))
+        .filter(|h| seen.insert(h.source_path.as_str()))
+        .map(|h| h.source_path.clone())
+        .collect()
 }
 
-fn mean(vectors: &[&Vec<f32>]) -> Option<Vec<f32>> {
-    let first = vectors.first()?;
-    let dim = first.len();
-    let mut sum = vec![0.0_f32; dim];
-    let mut used = 0_usize;
-    for v in vectors.iter().filter(|v| v.len() == dim) {
-        sum.iter_mut().zip(v.iter()).for_each(|(s, x)| *s += x);
-        used += 1;
+/// Concepts the pool notes carry that the note is not on, most-carried first (ties by id).
+fn candidate_concepts(
+    pool_pairs: &[(String, String)],
+    own: &HashSet<&str>,
+    take: usize,
+) -> Vec<String> {
+    let mut support: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (path, concept) in pool_pairs {
+        if !own.contains(concept.as_str()) {
+            support.entry(concept).or_default().insert(path);
+        }
     }
-    #[allow(clippy::cast_precision_loss)]
-    let used = used as f32;
-    for s in &mut sum {
-        *s /= used;
-    }
-    Some(sum)
+    let mut counted: Vec<(&str, usize)> = support.into_iter().map(|(c, s)| (c, s.len())).collect();
+    counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    counted
+        .into_iter()
+        .take(take)
+        .map(|(c, _)| c.to_owned())
+        .collect()
 }
 
-/// One ranked candidate.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Candidate {
-    pub id: String,
-    pub notes: usize,
-    pub score: f64,
-}
-
-/// Established concepts (>= 2 notes) the note is not on yet, ranked by cosine between the note's
-/// mean chunk embedding and the concept's centroid — the mean of its notes' mean embeddings.
-/// Best first; ties by id.
-#[must_use]
-pub fn rank_candidates(
-    note: &str,
-    note_vec: &[f32],
-    pairs: &[(String, String)],
-    means: &HashMap<String, Vec<f32>>,
-) -> (usize, Vec<Candidate>) {
-    let mut by_concept: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (path, concept) in pairs {
-        by_concept.entry(concept).or_default().insert(path);
-    }
-    let own: HashSet<&str> = by_concept
-        .iter()
-        .filter(|(_, set)| set.contains(note))
-        .map(|(c, _)| *c)
-        .collect();
-    let established: Vec<(&str, &HashSet<&str>)> = by_concept
-        .iter()
-        .filter(|(_, set)| set.len() >= ESTABLISHED_MIN_NOTES)
-        .map(|(c, set)| (*c, set))
-        .collect();
-    let mut ranked: Vec<Candidate> = established
-        .iter()
-        .filter(|(c, _)| !own.contains(c))
-        .filter_map(|(c, set)| {
-            let vecs: Vec<&Vec<f32>> = set.iter().filter_map(|p| means.get(*p)).collect();
-            let centroid = mean(&vecs)?;
-            Some(Candidate {
-                id: (*c).to_owned(),
-                notes: set.len(),
-                score: cosine(note_vec, &centroid)?,
-            })
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-    ranked.truncate(CANDIDATES);
-    (established.len(), ranked)
-}
-
+/// Per call: one nearest-chunk search of `POOL_CHUNKS` rows, the pool notes' `about` edges, at
+/// most `MAX_CANDIDATES` concepts each read for its notes (paths only), and one scoring request
+/// over at most `MAX_CANDIDATES * CENTROID_NOTES` notes that returns one score per concept.
+/// Nothing grows with the size of the corpus except the concept's own note list.
 async fn propose(
     store: &Store,
     source_path: &str,
     exclude_origins: &[String],
 ) -> Result<Value, EntityError> {
-    if store.get_doc_sha(source_path).await?.is_none() {
-        return Err(EntityError::BadInput(format!(
-            "no note with source_path {source_path:?}"
-        )));
-    }
-    let note = [source_path.to_owned()];
-    let own_means = store.entity_doc_means(&note).await?;
-    let Some(note_vec) = own_means.get(source_path) else {
-        return Ok(json!({
-            "source_path": source_path, "candidates": [], "established_concepts": 0,
-            "reason": "the note has no chunk embedding",
-        }));
+    let note_vec = match store
+        .entity_note_vector(source_path, exclude_origins)
+        .await?
+    {
+        // a missing note and one the policy hides read the same: the caller learns nothing extra
+        NoteVector::Hidden => {
+            return Err(EntityError::BadInput(format!(
+                "no note with source_path {source_path:?}"
+            )));
+        }
+        NoteVector::Bare => {
+            return Ok(json!({
+                "source_path": source_path, "candidates": [], "considered_concepts": 0,
+                "reason": "the note has no chunk embedding",
+            }));
+        }
+        NoteVector::Mean(v) => v,
     };
-    let pairs = store.entity_about_pairs(None, exclude_origins).await?;
-    let mut paths: Vec<String> = pairs.iter().map(|(p, _)| p.clone()).collect();
-    paths.sort();
-    paths.dedup();
-    let means = store.entity_doc_means(&paths).await?;
-    let (established, ranked) = rank_candidates(source_path, note_vec, &pairs, &means);
+    let hits = store.vector_search(&note_vec, POOL_CHUNKS).await?;
+    let pool = pool_paths(&hits, source_path, exclude_origins);
+    let pool_pairs = store.entity_about_pairs(&pool, exclude_origins).await?;
+    let own_pairs = store
+        .entity_about_pairs(&[source_path.to_owned()], exclude_origins)
+        .await?;
+    let own: HashSet<&str> = own_pairs.iter().map(|(_, c)| c.as_str()).collect();
+    let mut sizes: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for concept in candidate_concepts(&pool_pairs, &own, MAX_CANDIDATES) {
+        let docs = store.entity_docs_about(&concept, exclude_origins).await?;
+        if docs.len() < ESTABLISHED_MIN_NOTES {
+            continue;
+        }
+        sizes.insert(concept.clone(), docs.len());
+        let newest = newest_first(docs)
+            .into_iter()
+            .take(CENTROID_NOTES)
+            .map(|d| d.source_path)
+            .collect();
+        groups.push((concept, newest));
+    }
+    let considered = groups.len();
+    let mut scored = if groups.is_empty() {
+        Vec::new()
+    } else {
+        store.entity_centroid_scores(&note_vec, &groups).await?
+    };
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(CANDIDATES);
     let nodes = store.entity_concept_nodes().await?;
     let labels: HashMap<&str, &str> = nodes
         .iter()
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
-    let candidates: Vec<Value> = ranked
+    let candidates: Vec<Value> = scored
         .into_iter()
-        .map(|c| {
+        .map(|(id, score)| {
             json!({
-                "slug": slug_of(&c.id), "id": c.id, "label": labels.get(c.id.as_str()),
-                "note_count": c.notes, "score": (c.score * 10_000.0).round() / 10_000.0,
+                "slug": slug_of(&id), "label": labels.get(id.as_str()),
+                "note_count": sizes.get(&id), "score": (score * 10_000.0).round() / 10_000.0,
+                "id": id,
             })
         })
         .collect();
     Ok(json!({
-        "source_path": source_path, "candidates": candidates, "established_concepts": established,
+        "source_path": source_path, "candidates": candidates, "considered_concepts": considered,
     }))
 }
 
@@ -405,32 +395,5 @@ mod tests {
             co_occurring(&pairs, "concept:x"),
             [("concept:y".to_owned(), 2), ("concept:z".to_owned(), 1)]
         );
-    }
-
-    #[test]
-    fn candidates_are_established_unowned_and_ranked_by_centroid_cosine() {
-        let pairs = [
-            pair("n1", "near"),
-            pair("n2", "near"),
-            pair("n1", "far"),
-            pair("n3", "far"),
-            pair("n2", "single"),
-            pair("me", "mine"),
-            pair("n1", "mine"),
-        ];
-        let means: HashMap<String, Vec<f32>> = [
-            ("me", vec![1.0, 0.0]),
-            ("n1", vec![0.9, 0.1]),
-            ("n2", vec![0.8, 0.0]),
-            ("n3", vec![0.0, 1.0]),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect();
-        let (established, ranked) = rank_candidates("me", &[1.0, 0.0], &pairs, &means);
-        assert_eq!(established, 3);
-        let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["concept:near", "concept:far"]);
-        assert!(ranked[0].score > ranked[1].score);
     }
 }
