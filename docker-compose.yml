@@ -94,6 +94,10 @@ services:
       # hermes button plugin, which has it; DOOR_*/DOOR_PG_DSN/OLLAMA_HOST served only door code).
       SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       BORING_SPLIT_SETTLE: "on"
+      # The door carried these two; with vector.backend=surreal the engine now does the Surreal
+      # reads the door used to route (slice_history, claims, rules). No password = settings() fails.
+      BORING_SURREAL_URL: ${BORING_SURREAL_URL:-http://boring-surreal:8000}
+      BORING_SURREAL_PASSWORD: ${BORING_SURREAL_PASSWORD:-boring}
       BORING_CONFIG: /config/boring.json  # policy: note language, repo rules, source dirs
       BORING_VAULT_DIR: /vault                # remember target + sync corpus (/vault/wiki)
       BORING_VECTOR: ${BORING_VECTOR:-off} # off = wiki-first direct read. on = vector+graph (boring-postgres alongside via --profile vector)

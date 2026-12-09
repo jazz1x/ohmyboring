@@ -1233,7 +1233,8 @@ fi
 echo
 if [ "$STRICT" -eq 1 ]; then
     failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}"
-    if [ "$failures" = "0000000000000000" ]; then
+    # Pass = every flag is 0. Counting zeros by hand broke when a flag was removed (C-PORT-S4).
+    if [ -n "$failures" ] && [ -z "$(printf '%s' "$failures" | tr -d 0)" ]; then
         ok "readiness: all doctor checks passed — briefing/write-door dependencies are ready."
         log_doctor_event ok
         exit 0
