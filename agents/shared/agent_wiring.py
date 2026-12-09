@@ -127,8 +127,18 @@ _DRUDGE_HOOK = re.compile(r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|
 _DRUDGE_HOOK_ROLES = {"recall": "hooks/recall.py", "rules": "hooks/rules.py"}
 
 
+def _drudge_bin() -> str:
+    return f"{BORING_HOME}/drudge/target/release/drudge"
+
+
+def _drudge_bin_runs(binary: str | None = None) -> bool:
+    """True when the host binary exists and is executable (`~` in a registered path expanded)."""
+    path = os.path.expanduser(binary or _drudge_bin())
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _drudge_hook_command(name: str) -> str:
-    return f"{BORING_HOME}/drudge/target/release/drudge hook {name}"
+    return f"{_drudge_bin()} hook {name}"
 
 
 def _drudge_hooks(command: str) -> list[tuple[Path, str]]:
@@ -339,15 +349,27 @@ def wire_claude_code(path: Path | None = None) -> dict:
     settings.setdefault("hooks", {})
 
     distill = _hook_command("hooks/distill-session.py")
-    recall = _drudge_hook_command("recall")
-    rules = _drudge_hook_command("rules")
     start_recall = _hook_command("agents/claude-code/session-start-recall.py")
 
+    # A registered `drudge hook` whose binary is not there dies with exit 127 on every prompt, so
+    # the drudge command is registered only when the host binary can run; without it the Python
+    # registrations stay as they are (and as they are installed on a fresh machine).
     changed = False
-    migrated = _migrate_python_hooks(settings, {"hooks/recall.py": recall, "hooks/rules.py": rules})
-    if migrated:
-        print(f"[omb-wire] moved {migrated} recall/rules hook registration(s) to `drudge hook`")
-        changed = True
+    if _drudge_bin_runs():
+        recall = _drudge_hook_command("recall")
+        rules = _drudge_hook_command("rules")
+        migrated = _migrate_python_hooks(settings, {"hooks/recall.py": recall, "hooks/rules.py": rules})
+        if migrated:
+            print(f"[omb-wire] moved {migrated} recall/rules hook registration(s) to `drudge hook`")
+            changed = True
+    else:
+        recall = _hook_command("hooks/recall.py")
+        rules = _hook_command("hooks/rules.py")
+        print(
+            f"[omb-wire] WARNING: {_drudge_bin()} is missing, so recall/rules stay on the Python hooks. "
+            f"Build it: cargo build --release --manifest-path {BORING_HOME}/drudge/Cargo.toml",
+            file=sys.stderr,
+        )
     dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall))
     if dropped:
         print(f"[omb-wire] removed {dropped} duplicate hook registration(s)")
@@ -1303,10 +1325,20 @@ def _report_duplicate_registrations():
         #: no script file), and cannot see the old and new form of one role side by side.
         drudge_counts: dict[tuple[Path, str], int] = {}
         python_counts: dict[tuple[Path, str], int] = {}
+        missing_binaries: set[str] = set()
         for command in _registered_commands(path):
             for root, name in _drudge_hooks(command):
                 key = (root.resolve(), name)
                 drudge_counts[key] = drudge_counts.get(key, 0) + 1
+                binary = f"{root}/drudge/target/release/drudge"
+                if binary not in missing_binaries and not _drudge_bin_runs(binary):
+                    # Registered and not runnable: the hook exits 127 on every prompt.
+                    missing_binaries.add(binary)
+                    duplicates += 1
+                    print(
+                        f"hook_binary_missing agent={agent_id} hook={name} binary={binary}",
+                        file=sys.stderr,
+                    )
             if not _drudge_hooks(command):
                 for root, role in _command_roles(command, tuple(_DRUDGE_HOOK_ROLES.values())):
                     name = role.removeprefix("hooks/").removesuffix(".py")

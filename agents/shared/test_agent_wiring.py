@@ -969,7 +969,10 @@ def test_sync_hermes_cron_jobs_repairs_blocked_absolute_worker_path():
 
 def test_claude_code_hook_commands_pin_the_installing_interpreter():
     """The hook shell's PATH may front /usr/bin, where bare `python3` is Xcode's 3.9."""
-    with tempfile.TemporaryDirectory() as d:
+    with (
+        tempfile.TemporaryDirectory() as d,
+        mock.patch.object(agent_wiring, "BORING_HOME", str(_with_binary(Path(d) / "home"))),
+    ):
         settings = Path(d) / "settings.json"
         agent_wiring.wire_claude_code(settings)
         data = json.loads(settings.read_text(encoding="utf-8"))
@@ -988,7 +991,10 @@ def test_claude_code_hook_commands_pin_the_installing_interpreter():
 
 def test_wire_claude_code_adds_the_rules_hook_beside_recall():
     """The rules hook rides UserPromptSubmit in its own entry, idempotently."""
-    with tempfile.TemporaryDirectory() as d:
+    with (
+        tempfile.TemporaryDirectory() as d,
+        mock.patch.object(agent_wiring, "BORING_HOME", str(_with_binary(Path(d) / "home"))),
+    ):
         settings = Path(d) / "settings.json"
         result = agent_wiring.wire_claude_code(settings)
         assert result["changed"] is True
@@ -1004,11 +1010,98 @@ def test_wire_claude_code_adds_the_rules_hook_beside_recall():
         assert len(commands) == 2
 
 
+def test_without_the_host_binary_recall_and_rules_stay_python_and_install_warns():
+    """No `drudge` binary → a registered `drudge hook` would exit 127 on every prompt. The install
+    registers the Python hooks instead (and leaves an existing Python registration alone), says how
+    to build the binary on stderr, and registers the drudge command only once the binary runs."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        (home / "drudge" / "target" / "release" / "drudge").unlink()
+        settings = Path(d) / "settings.json"
+        existing = f"python3 {home}/hooks/rules.py"
+        settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {
+                                "matcher": "",
+                                "hooks": [{"type": "command", "command": existing, "timeout": 10}],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        err = io.StringIO()
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)), redirect_stderr(err):
+            agent_wiring.wire_claude_code(settings)
+        commands = [
+            h["command"]
+            for g in json.loads(settings.read_text())["hooks"]["UserPromptSubmit"]
+            for h in g["hooks"]
+        ]
+        assert not any("drudge hook" in c for c in commands), commands
+        assert existing in commands
+        assert any(c.endswith("/hooks/recall.py") for c in commands), commands
+        assert "cargo build --release --manifest-path" in err.getvalue(), err.getvalue()
+
+        # The binary appears: the next install moves both registrations to it.
+        _with_binary(home)
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)):
+            agent_wiring.wire_claude_code(settings)
+        commands = [
+            h["command"]
+            for g in json.loads(settings.read_text())["hooks"]["UserPromptSubmit"]
+            for h in g["hooks"]
+        ]
+        assert sorted(c.rsplit(" ", 1)[-1] for c in commands) == ["recall", "rules"], commands
+        assert all("drudge hook" in c for c in commands), commands
+
+
+def test_registration_check_flags_a_drudge_hook_whose_binary_is_missing():
+    """Wired on paper, exit 127 in practice: --check-registrations must not be green."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        settings = Path(d) / "settings.json"
+        command = f"{home}/drudge/target/release/drudge hook recall"
+        settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {"matcher": "", "hooks": [{"type": "command", "command": command}]}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def check() -> tuple[int, str]:
+            err = io.StringIO()
+            with (
+                mock.patch.object(agent_wiring, "BORING_HOME", str(home)),
+                mock.patch.object(agent_wiring, "_REGISTRATION_FILES", (("claude-code", str(settings)),)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err),
+            ):
+                return agent_wiring._report_duplicate_registrations(), err.getvalue()
+
+        assert check() == (0, "")
+        (home / "drudge" / "target" / "release" / "drudge").unlink()
+        rc, err = check()
+        assert rc != 0
+        assert "hook_binary_missing" in err, err
+
+
 def test_pinning_does_not_re_register_a_hook_already_wired_with_bare_python3():
     with tempfile.TemporaryDirectory() as d:
         home = Path(d) / "oh-my-boring"
         (home / "hooks").mkdir(parents=True)
         (home / "hooks" / "recall.py").write_text("# recall\n", encoding="utf-8")
+        _with_binary(home)
 
         settings = Path(d) / "settings.json"
         original = f"python3 {home}/hooks/recall.py"
@@ -1064,6 +1157,15 @@ def _fake_checkout(root: Path) -> Path:
     marker = root / "agents" / "shared" / "agent_wiring.py"
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("# stub\n", encoding="utf-8")
+    return _with_binary(root)
+
+
+def _with_binary(root: Path) -> Path:
+    """The host `drudge` binary the recall/rules hooks run, as an executable stub."""
+    binary = root / "drudge" / "target" / "release" / "drudge"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
     return root
 
 
@@ -1438,6 +1540,8 @@ if __name__ == "__main__":
     test_wire_claude_code_repoints_roles_registered_from_another_checkout()
     test_wire_claude_code_leaves_a_strangers_recall_hook_untouched()
     test_install_moves_this_checkouts_python_recall_and_rules_to_drudge_hook()
+    test_without_the_host_binary_recall_and_rules_stay_python_and_install_warns()
+    test_registration_check_flags_a_drudge_hook_whose_binary_is_missing()
     test_duplicate_check_sees_the_python_and_drudge_form_of_one_hook_side_by_side()
     test_duplicate_registrations_count_the_same_role_from_two_checkouts()
     test_duplicate_registrations_pass_when_every_role_is_registered_once()

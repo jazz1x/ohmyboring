@@ -39,11 +39,15 @@ pub fn has(env: &Env, cwd: &str) -> bool {
 pub fn write(env: &Env, cwd: &str, origin: &str, repo: &str) -> std::io::Result<()> {
     let dir = mark_dir(env);
     std::fs::create_dir_all(&dir)?;
-    let tmp = Path::new(&dir).join(format!(
-        ".repo-{}-{}.tmp",
+    // `tempfile.mkstemp(prefix=".repo-", suffix=".tmp")` names it `.repo-<8 random chars>.tmp`;
+    // same shape here (pid and clock only feed the randomness, they are not in the name).
+    let seed = format!(
+        "{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
+    );
+    let random = &hex::encode(Sha256::digest(seed.as_bytes()))[..8];
+    let tmp = Path::new(&dir).join(format!(".repo-{random}.tmp"));
     let body = pyfmt::dumps(
         &pyfmt::J::obj([
             ("cwd", pyfmt::J::str(cwd)),

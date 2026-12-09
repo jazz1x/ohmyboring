@@ -115,7 +115,15 @@ impl Env {
 
     #[must_use]
     pub fn home(&self) -> String {
-        self.nonempty("HOME").unwrap_or_default().to_owned()
+        // `os.path.expanduser("~")`: $HOME, else the password database's entry for this user.
+        self.nonempty("HOME").map_or_else(
+            || {
+                std::env::home_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+            str::to_owned,
+        )
     }
 
     /// `os.path.expanduser("~/…")`.
