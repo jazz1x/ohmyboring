@@ -131,28 +131,28 @@
     },
     "runs": [
      {
-      "a": 1,
-      "b": 0,
-      "closed": false,
-      "ledger": 8,
-      "n": 1,
-      "source_path": "/vault/wiki/s-y.md",
-      "superseded": false,
-      "total": 3,
-      "valid_from": "2023-11-14T22:13:20+00:00",
-      "value": "end=1/3 ledger=8"
-     },
-     {
       "a": 0,
-      "b": "아직",
+      "b": 1,
       "closed": false,
       "ledger": 7,
-      "n": 2,
+      "n": 1,
       "source_path": "/vault/wiki/s-z.md",
       "superseded": false,
       "total": 3,
       "valid_from": "2023-11-14T22:13:20+00:00",
       "value": "end=0/3 ledger=7"
+     },
+     {
+      "a": 1,
+      "b": "아직",
+      "closed": false,
+      "ledger": 8,
+      "n": 2,
+      "source_path": "/vault/wiki/s-y.md",
+      "superseded": false,
+      "total": 3,
+      "valid_from": "2023-11-14T22:13:20.000001+00:00",
+      "value": "end=1/3 ledger=8"
      }
     ],
     "single_run_keys": [
@@ -397,7 +397,7 @@
    "source_path": "/vault/wiki/s-y.md",
    "subject": "slice/tie",
    "superseded": false,
-   "valid_from_us": 1700000000000000,
+   "valid_from_us": 1700000000000001,
    "value": "end=1/3 ledger=8"
   },
   {

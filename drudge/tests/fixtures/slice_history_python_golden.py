@@ -45,7 +45,9 @@ ROWS = [
     ("slice/hidden", "run", "end=1/2", T0, False, "/vault/wiki/s-e.md", "company"),
     ("slice/hidden", "run", "end=2/2 closed", T0 + 1_000_000, False, "/vault/wiki/s-e.md", "company"),
     ("slice/tie", "run", "end=0/3 ledger=7", T0, False, "/vault/wiki/s-z.md", "personal"),
-    ("slice/tie", "run", "end=1/3 ledger=8", T0, False, "/vault/wiki/s-y.md", "personal"),
+    # one microsecond later but an earlier path: valid_from must order before source_path (the
+    # claim key (subject, predicate, valid_from) rules out an exact tie).
+    ("slice/tie", "run", "end=1/3 ledger=8", T0 + 1, False, "/vault/wiki/s-y.md", "personal"),
     ("slice/nodoc", "run", "end=1/1", T0, False, "/vault/wiki/gone.md", None),
     ("notslice/x", "run", "end=1/1", T0, False, "/vault/wiki/s-f.md", "personal"),
 ]
