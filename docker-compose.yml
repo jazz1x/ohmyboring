@@ -88,6 +88,12 @@ services:
       BORING_HTTP_ADDR: 0.0.0.0:7700,0.0.0.0:7710  # 7700 = engine, 7710 = the client port the retired Python door used to answer
       PG_DSN: postgresql://boring:boring@boring-postgres:5432/boring  # host = the boring-postgres service (compose DNS)
       BORING_OWNER_TOKEN: ${BORING_OWNER_TOKEN:-}  # unset = no caller can write as the owner
+      # The split-subjects card-row settlement the Python door used to do (C-PORT-S3): the engine
+      # rewrites the Slack card row after a merge with the bot token, from .env like the secretary.
+      # Of the door's other env only these two reach engine code (SECRETARY_OWNER_ID is read by the
+      # hermes button plugin, which has it; DOOR_*/DOOR_PG_DSN/OLLAMA_HOST served only door code).
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+      BORING_SPLIT_SETTLE: "on"
       BORING_CONFIG: /config/boring.json  # policy: note language, repo rules, source dirs
       BORING_VAULT_DIR: /vault                # remember target + sync corpus (/vault/wiki)
       BORING_VECTOR: ${BORING_VECTOR:-off} # off = wiki-first direct read. on = vector+graph (boring-postgres alongside via --profile vector)
