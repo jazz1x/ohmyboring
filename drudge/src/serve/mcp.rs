@@ -799,7 +799,7 @@ async fn mcp_call(s: &AppState, caller: Caller, req: &Value) -> Result<Value, Rp
         tool_outcome_snippet(&out),
         started.elapsed(),
     );
-    match out {
+    match with_named_notes(s, name, args, out) {
         Ok(out) => Ok(out.into_result()),
         Err(ToolCallError::UnknownTool(other)) => {
             Err((-32602, format!("unknown tool: {other}")).into())
@@ -938,7 +938,36 @@ fn recall_widths(max_results: usize) -> RecallWidths {
     }
 }
 
-async fn mcp_recall(s: &AppState, args: Option<&Value>) -> Result<String, (i32, String)> {
+/// The recall the door used to answer: notes named by number (`wiki-NNNN`) in the query come first,
+/// read from the vault, then the search answer (C-PORT-S2). A failed recall has nothing to prefix.
+/// Applied after the query log is written: the door prefixed the engine's answer, so the logged
+/// answer never held the block.
+fn with_named_notes(
+    s: &AppState,
+    name: Option<&str>,
+    args: Option<&Value>,
+    out: Result<ToolOut, ToolCallError>,
+) -> Result<ToolOut, ToolCallError> {
+    match (name, out) {
+        (Some("recall"), Ok(ToolOut::Text(answer))) => {
+            let query = args
+                .and_then(|a| a.get("query"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Ok(ToolOut::Text(crate::named_recall::augment(
+                query,
+                (*s.vault_dir).as_deref(),
+                answer,
+            )))
+        }
+        (_, out) => out,
+    }
+}
+
+pub(super) async fn mcp_recall(
+    s: &AppState,
+    args: Option<&Value>,
+) -> Result<String, (i32, String)> {
     let query = args
         .and_then(|a| a.get("query"))
         .and_then(Value::as_str)

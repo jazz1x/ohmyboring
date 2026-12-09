@@ -26,6 +26,8 @@ mod concept_variants_tests;
 mod gap_tests;
 mod http;
 mod mcp;
+#[cfg(test)]
+mod named_recall_tests;
 mod note_index;
 pub(crate) mod owner;
 #[cfg(test)]
