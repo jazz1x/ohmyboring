@@ -33,6 +33,7 @@ mod concept_variants_reads;
 mod entity_reads;
 mod log_copy_surreal;
 mod relates_projection;
+mod slice_reads;
 mod vector_pg;
 mod vector_route;
 mod vector_surreal;

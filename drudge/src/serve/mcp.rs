@@ -347,6 +347,26 @@ fn mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "slice_history",
+            "description": "Slice run history for one key (subject slice/<contract name lowercase>, predicate run): every run \
+                            claim in valid_from order, superseded values included, with n (1-based position), a, b (= next \
+                            run's a; the last run is '아직'), closed and ledger line. 'unmeasured' stays unmeasured, never 0. \
+                            Also returns (가) ledger lines without any slice claim / ledger lines in range, from the range \
+                            you count on the host (ledger_from, ledger_to; both or neither - missing range is 'unmeasured'), \
+                            and (나) slice/* keys with exactly one run (typo detector). \
+                            CALL THIS before you write the next run claim of a slice key, to read n and the previous a. \
+                            Reads the same on pgvector and Surreal; requires the vector backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Subject, e.g. slice/c-514b."},
+                    "ledger_from": {"type": "integer", "description": "First ledger line you count (host file)."},
+                    "ledger_to": {"type": "integer", "description": "Last ledger line you count (host file)."}
+                },
+                "required": ["key"]
+            }
+        },
+        {
             "name": "corpus_status",
             "description": "Introspect KB health: total files/chunks, counts by origin/kind/project, company_contamination, missing_origin/project, \
                             a clean flag, graph/semantic node+edge counts, and current claims by anchor era (claims_anchored/unanchored/pre_anchor) \
@@ -635,7 +655,7 @@ impl ToolOut {
     }
 }
 
-const MCP_TOOL_NAMES: [&str; 26] = [
+const MCP_TOOL_NAMES: [&str; 27] = [
     "ask",
     "brief",
     "claims",
@@ -658,6 +678,7 @@ const MCP_TOOL_NAMES: [&str; 26] = [
     "recurrences",
     "remember",
     "risks",
+    "slice_history",
     "stalled",
     "sync",
     "verdict",
@@ -824,6 +845,7 @@ async fn dispatch(
         "stalled" => ToolOut::Structured(mcp_stalled(s, args).await?),
         "recurrences" => ToolOut::Structured(mcp_recurrences(s, args).await?),
         "verdict" => ToolOut::Structured(mcp_verdict(s, args).await?),
+        "slice_history" => ToolOut::Structured(mcp_slice_history(s, args).await?),
         "gap" => mcp_gap(s, args).await?,
         other => return Err(ToolCallError::UnknownTool(other.to_owned())),
     })
@@ -1384,6 +1406,17 @@ async fn mcp_entity(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, S
         .map_err(|e| match e {
             crate::entity::EntityError::BadInput(m) => (-32602_i32, format!("entity: {m}")),
             crate::entity::EntityError::Store(_) => (-32603_i32, format!("entity: {e}")),
+        })
+}
+
+async fn mcp_slice_history(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, String)> {
+    let parsed = crate::slice_history::parse_args(args).map_err(|e| (-32602_i32, e.to_string()))?;
+    let store = s.store.as_ref().ok_or_else(vec_off_rpc)?;
+    crate::slice_history::answer(store, &parsed, &s.cfg.origins_excluded_by_policy())
+        .await
+        .map_err(|e| match e {
+            crate::slice_history::SliceError::BadInput(m) => (-32602_i32, m),
+            crate::slice_history::SliceError::Store(_) => (-32603_i32, e.to_string()),
         })
 }
 
@@ -3379,9 +3412,10 @@ mod tests {
     use crate::serve::remember_defer::DeferredNotes;
     use serde_json::{Value, json};
 
-    const VECTOR_REQUIRED_TOOLS: [&str; 14] = [
+    const VECTOR_REQUIRED_TOOLS: [&str; 15] = [
         "neighbors",
         "entity",
+        "slice_history",
         "claims",
         "corpus_status",
         "events",
