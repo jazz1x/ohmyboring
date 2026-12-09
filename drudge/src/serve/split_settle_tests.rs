@@ -312,6 +312,12 @@ async fn run_case(
         _ => panic!("{label}: chat.update differs from the record"),
     }
 
+    if fault == Fault::Stalls {
+        // The merge outlived its deadline and runs on: wait for it to end (it logs one line).
+        tokio::time::timeout(CASE_WAIT, super::split_settle::late_merge_ended())
+            .await
+            .expect("the late merge never ended");
+    }
     super::http::reread_idle().await;
     if backend == Backend::Pg {
         let merged = want_status == 202;
@@ -330,6 +336,9 @@ async fn run_case(
             // merge's own deletes are certain, and they are the golden's deleted_rows.
             let deleted = case["reread"]["deleted_rows"].as_i64().unwrap();
             assert!(claims <= 18 - deleted, "{label}: {claims} claim rows left");
+        } else if fault == Fault::Stalls {
+            // The door's engine merge committed after its client hung up; so does this one.
+            assert!(claims < 18, "{label}: the late merge did not commit");
         } else {
             assert_eq!(
                 (claims, blanked),
