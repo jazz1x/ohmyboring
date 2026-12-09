@@ -77,8 +77,11 @@ fi
 if [ "${1:-}" = compose ] && [ "${2:-}" = exec ] && [ "${4:-}" = boring-postgres ]; then
     cat >/dev/null
     if [ "${DOCTOR_FAKE_GRAPH_AB:-}" = fail ]; then
-        echo 'psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed' >&2
-        exit 2
+        # The shape psql prints under ON_ERROR_STOP: reason first, then LINE n: and a caret.
+        echo 'ERROR:  relation "edge" does not exist' >&2
+        echo 'LINE 9:     select e.src, e.dst from edge e join notes n on n.id = e.src' >&2
+        echo '                                     ^' >&2
+        exit 3
     fi
     printf '%s\n' "${DOCTOR_FAKE_GRAPH_AB:-100|80|50|20}"
     exit 0
@@ -1653,10 +1656,23 @@ graph_cannot_measure() {
           exit 1
       } ) || exit 1
 }
-graph_cannot_measure psql-down fail "query failed: psql: error"
+graph_cannot_measure psql-error fail 'query failed: ERROR:  relation "edge" does not exist'
 graph_cannot_measure not-counts garbage "answer was not notes|linked|concepts|single: garbage"
 graph_cannot_measure no-notes "0|0|0|0" "denominator 0 (notes 0, concepts 0)"
 graph_cannot_measure no-concepts "100|0|0|0" "denominator 0 (notes 100, concepts 0)"
+
+# Control: the worst values (A 0%, B 100%) are still a reading, not a failure.
+( make_case "$TMP/graph-worst" yes
+  if ! ( DOCTOR_FAKE_GRAPH_AB="100|0|50|50" run_strict "$TMP/graph-worst" "$TMP/graph-worst.out" ); then
+      cat "$TMP/graph-worst.out"
+      echo "FAIL: graph values alone must never fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF "✓ graph A linked by a shared concept 0/100 notes (0.0%) · B concepts on one note 50/50 concepts (100.0%, lower is better)" "$TMP/graph-worst.out" || {
+      cat "$TMP/graph-worst.out"
+      echo "FAIL: the worst graph values must still print as a reading" >&2
+      exit 1
+  } ) || exit 1
 
 ( make_case "$TMP/graph-surreal" yes
   printf '{"vector":{"backend":"surreal"}}\n' >"$TMP/graph-surreal/boring/boring.json"

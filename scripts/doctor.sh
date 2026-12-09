@@ -184,6 +184,7 @@ log_doctor_event() {
             --field "failed_maintenance=$failed_maintenance" \
             --field "failed_card=$failed_card" \
             --field "failed_eventlog=$failed_eventlog" \
+            --field "failed_graph=$failed_graph" \
             --field "drudge_down=$drudge_down"; then
             echo "⚠ doctor event log write failed" >&2
         fi
@@ -1244,12 +1245,14 @@ elif [ ! -f "$graph_ab_sql" ]; then
     graph_ab_why="$graph_ab_sql missing"
 elif ! graph_ab_out="$(cd "$BORING_HOME" && "$graph_docker" compose exec -T boring-postgres \
         psql -U boring -d boring -qAt -v ON_ERROR_STOP=1 -f - <"$graph_ab_sql" 2>&1)"; then
-    graph_ab_why="query failed: $(printf '%s' "$graph_ab_out" | tail -n 1)"
-elif ! printf '%s\n' "$graph_ab_out" | grep -Eq '^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$'; then
+    # psql puts the reason on the ERROR line; LINE n: and the caret come after it.
+    graph_ab_err="$(printf '%s\n' "$graph_ab_out" | grep -m1 -E 'ERROR|FATAL|error' || true)"
+    graph_ab_why="query failed: ${graph_ab_err:-$(printf '%s' "$graph_ab_out" | tail -n 1)}"
+elif ! graph_ab_line="$(printf '%s\n' "$graph_ab_out" | grep -E '^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$' | tail -n 1)" \
+     || [ -z "$graph_ab_line" ]; then
     graph_ab_why="answer was not notes|linked|concepts|single: $(printf '%s' "$graph_ab_out" | tail -n 1)"
 fi
 if [ -z "$graph_ab_why" ]; then
-    graph_ab_line="$(printf '%s\n' "$graph_ab_out" | grep -E '^[0-9]+\|' | tail -n 1)"
     graph_notes="$(printf '%s' "$graph_ab_line" | cut -d'|' -f1)"
     graph_linked="$(printf '%s' "$graph_ab_line" | cut -d'|' -f2)"
     graph_concepts="$(printf '%s' "$graph_ab_line" | cut -d'|' -f3)"

@@ -59,7 +59,8 @@ cat > "$tmp/fakebin/docker" <<'SH'
 case "${1:-} ${2:-}" in
   "compose version") echo "Docker Compose version v2.27.0"; exit 0 ;;
   "compose ps") echo "boring-drudge Up"; exit 0 ;;
-  "compose exec") exit 0 ;;
+  # (d5f) graph A·B query: one row notes|linked|concepts|single, so only the card line can flip readiness.
+  "compose exec") [ "${4:-}" = boring-postgres ] && { cat >/dev/null; echo "100|80|50|20"; }; exit 0 ;;
 esac
 [ "${1:-}" = logs ] && { echo "INFO ready"; exit 0; }
 exit 0
