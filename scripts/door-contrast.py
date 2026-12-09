@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -229,7 +230,9 @@ class Side:
     def surreal_url(self) -> str:
         return f"http://127.0.0.1:{self.surreal_port}"
 
-    def write_config(self) -> None:
+    def write_config(self, *, final: bool = True) -> None:
+        """씨앗을 심는 동안(final=False)은 pg 설정 — 엔진이 Surreal 로 넘어가는 길(운영과 같다)은
+        pg 로 sync 한 뒤 `vector-fill` 로 한 번 채우는 것이고, 빈 Surreal 에 바로 sync 하면 네임스페이스가 없다고 거절한다."""
         cfg = {
             "schema_version": 2,
             "note_lang": "auto",
@@ -243,7 +246,7 @@ class Side:
             "repos": [],
             "code_index": {"sources": []},
         }
-        if self.mode == "surreal":
+        if self.mode == "surreal" and final:
             cfg["vector"] = {
                 "backend": "surreal",
                 "surreal": {
@@ -270,7 +273,9 @@ class Side:
                 "BORING_SYNC_DISABLED": "1",
                 "BORING_COMPACT_DISABLED": "1",
                 "BORING_BRIEF_HOUR": "off",
+                "BORING_SPLIT_SETTLE": "on",  # compose 가 새 엔진에 주는 값 — 문이 하던 카드 행 정산을 엔진이 맡는다 (옛 엔진은 모르는 변수)
                 "BORING_SURREAL_PASSWORD": "root",
+                "BORING_SURREAL_URL": self.surreal_url,
                 "TZ": "Asia/Seoul",
             }
         )
@@ -325,46 +330,35 @@ class Side:
         rows = [
             ("Door_Retire Plan", "decided", "대조용 옛 철자 하나"),
             ("door retire plan", "next", "대조용 옛 철자 둘"),
+            ("Contrast_Second Plan", "decided", "두 번째 묶음 하나"),
+            ("contrast second plan", "next", "두 번째 묶음 둘"),
         ]
-        if self.mode == "pg":
-            values = ", ".join(
-                f"('{s}', '{p}', '{v}', '{path}', timestamp with time zone '2026-12-02 00:00:00+00', 'decision', 'certain')"
-                for s, p, v in rows
-            )
-            sql = f"insert into claim (subject, predicate, value, source_path, valid_from, kind, confidence) values {values}"
-            run = subprocess.run(
-                ["docker", "exec", self.pg_container, "psql", "-U", "boring", "-d", self.pg_db, "-c", sql],
-                capture_output=True,
-                text=True,
-            )
-            if run.returncode != 0:
-                fail(f"{self.name} 철자 변이 행 넣기 실패: {run.stderr.strip()}")
-            return run.stdout.strip()
-        import base64
+        values = ", ".join(
+            f"('{s}', '{p}', '{v}', '{path}', timestamp with time zone '2026-12-02 00:00:00+00', 'decision', 'certain')"
+            for s, p, v in rows
+        )
+        sql = f"insert into claim (subject, predicate, value, source_path, valid_from, kind, confidence) values {values}"
+        run = subprocess.run(
+            ["docker", "exec", self.pg_container, "psql", "-U", "boring", "-d", self.pg_db, "-c", sql],
+            capture_output=True,
+            text=True,
+        )
+        if run.returncode != 0:
+            fail(f"{self.name} 철자 변이 행 넣기 실패: {run.stderr.strip()}")
+        return run.stdout.strip()
 
-        auth = base64.b64encode(b"root:root").decode()
-        statements = "".join(
-            f"CREATE claim_row CONTENT {{ cid: 'contrast-split-{i}', subject: '{s}', predicate: '{p}', value: '{v}', "
-            f"source_path: '{path}', valid_from_us: 1764633600000000, kind: 'decision', confidence: 'certain', era: 'pre-anchor' }};"
-            for i, (s, p, v) in enumerate(rows)
+    def vector_fill(self) -> str:
+        """Surreal 길: pg 에 심은 씨앗(변이 행 포함)을 Surreal 로 한 번 채운다 — 운영의 전환 절차와 같다."""
+        run = subprocess.run(
+            [str(self.engine_bin), "vector-fill"],
+            env=self.engine_env(),
+            capture_output=True,
+            text=True,
+            timeout=1800,
         )
-        conn = http.client.HTTPConnection("127.0.0.1", self.surreal_port, timeout=30)
-        conn.request(
-            "POST",
-            "/sql",
-            body=statements,
-            headers={
-                "accept": "application/json",
-                "authorization": f"Basic {auth}",
-                "surreal-ns": "boring",
-                "surreal-db": "boring",
-            },
-        )
-        resp = conn.getresponse()
-        data = resp.read()
-        if resp.status != 200 or b'"ERR"' in data:
-            fail(f"{self.name} surreal 철자 변이 행 넣기 실패: {resp.status} {data[:300]!r}")
-        return "surreal claim_row +2"
+        if run.returncode != 0:
+            fail(f"{self.name} vector-fill 실패 (rc={run.returncode}): {(run.stdout + run.stderr)[-600:]}")
+        return " | ".join(line for line in run.stdout.strip().splitlines()[:3])
 
     def start_engine(self, logdir: Path) -> None:
         logfile = open(logdir / f"engine-{self.name}-{self.mode}.log", "w", encoding="utf-8")
@@ -1021,6 +1015,17 @@ def build_requests(ctx: Ctx) -> list[Req]:
         OWNER,
     )
     add(
+        "POST /repairs/split-subjects",
+        "row 달린 합침 202 (정산)",
+        "POST",
+        "/repairs/split-subjects",
+        {
+            "subject": "contrast-second-plan",
+            "row": {"channel": "C0CONTRAST", "card_ts": "1765000000.000100", "idx": 0},
+        },
+        OWNER,
+    )
+    add(
         "POST /repairs/split-subjects/reread",
         "다시 읽기",
         "POST",
@@ -1153,11 +1158,22 @@ def run_mode(
         for side in (old, new):
             log(f"[{mode}] {side.name}: DB 비우기 · 볼트 복사 · 설정")
             copy_vault(seed, side.vault)
-            side.write_config()
+            side.write_config(final=False)
             side.reset_stores({})
+
+        def seed(side: Side) -> list[str]:
+            lines = [f"[{mode}] {side.name}: 씨앗 sync → {side.seed_sync()}"]
+            lines.append(f"[{mode}] {side.name}: 철자 변이 행 → {side.add_split_variants()}")
+            if mode == "surreal":
+                lines.append(f"[{mode}] {side.name}: vector-fill → {side.vector_fill()}")
+            return lines
+
+        with ThreadPoolExecutor(max_workers=2) as pool:  # 두 쪽 씨앗은 서로 무관해서 같이 심는다
+            for lines in pool.map(seed, (old, new)):
+                for line in lines:
+                    log(line)
         for side in (old, new):
-            log(f"[{mode}] {side.name}: 씨앗 sync → {side.seed_sync()}")
-            log(f"[{mode}] {side.name}: 철자 변이 행 → {side.add_split_variants()}")
+            side.write_config(final=True)
         old.start_engine(logdir)
         new.start_engine(logdir)
         door = start_old_door(old_src, old, logdir)
@@ -1252,17 +1268,18 @@ def main() -> int:
     results: dict[str, list[Verdict]] = {}
     try:
         for mode in modes:
-            results[mode] = run_mode(args, mode, old_bin, new_bin, old_src, seed)
+            verdicts = run_mode(args, mode, old_bin, new_bin, old_src, seed)
+            results[mode] = verdicts
+            print(f"\n== {mode} 길 ==")  # 길 하나가 끝나는 대로 찍는다 — 다음 길이 실패해도 이 줄은 남는다
+            for v in verdicts:
+                print(f"{v.kind:6} {v.route:38} [{v.label}] {v.detail}", flush=True)
+            tally = {k: sum(1 for v in verdicts if v.kind == k) for k in ("PASS", "DIFF", "CANNOT")}
+            print(
+                f"-- {mode}: PASS {tally['PASS']} · DIFF {tally['DIFF']} · CANNOT {tally['CANNOT']} (요청 {len(verdicts)})",
+                flush=True,
+            )
     finally:
         llm.shutdown()
-    for mode, verdicts in results.items():
-        print(f"\n== {mode} 길 ==")
-        for v in verdicts:
-            print(f"{v.kind:6} {v.route:38} [{v.label}] {v.detail}")
-        tally = {k: sum(1 for v in verdicts if v.kind == k) for k in ("PASS", "DIFF", "CANNOT")}
-        print(
-            f"-- {mode}: PASS {tally['PASS']} · DIFF {tally['DIFF']} · CANNOT {tally['CANNOT']} (요청 {len(verdicts)})"
-        )
     print("\n== 정규화 (이 목록 밖의 값은 하나도 건드리지 않았다) ==")
     for key, count in sorted(USED_NORMALIZATIONS.items()):
         print(f"  {key}: {count}곳" + (f" — {NORMALIZED_KEYS[key]}" if key in NORMALIZED_KEYS else ""))
