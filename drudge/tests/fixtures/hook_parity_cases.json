@@ -300,6 +300,13 @@
     "stdin": {"prompt": "hi", "session_id": "s13", "cwd": "$CWD"}
   },
   {
+    "name": "recall_repo_table_rules_from_the_checkout_boring_json_without_config_env",
+    "hook": "recall",
+    "checkout_config": true,
+    "git_remote": "git@github.com:acme/widget.git",
+    "stdin": {"prompt": "hi", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
     "name": "recall_repo_table_personal_remote_from_a_subfolder",
     "hook": "recall",
     "git_remote": "https://github.com/me/thing.git",

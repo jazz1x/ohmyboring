@@ -122,8 +122,7 @@ fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
 }
 
 /// `boring_config.discover_path()`: `$BORING_CONFIG`, then `$BORING_HOME/boring.json`, then the
-/// checkout's own. The binary does not know which checkout built it, so the last step is the
-/// default install dir (`~/oh-my-boring`) — the same place when the checkout is the install.
+/// boring.json of the checkout the binary sits in.
 fn discover_config(env: &Env) -> Option<PathBuf> {
     let expand = |raw: &str| match raw.strip_prefix("~/") {
         Some(rest) => PathBuf::from(env.under_home(rest)),
@@ -142,7 +141,14 @@ fn discover_config(env: &Env) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let p = PathBuf::from(env.under_home("oh-my-boring/boring.json"));
+    // Python's `_repo_root()` is the checkout the code sits in. The binary's own path says the
+    // same (`<root>/drudge/target/<profile>/drudge`); a binary elsewhere falls back to the
+    // default install dir.
+    let root = env.checkout_root().map_or_else(
+        || PathBuf::from(env.under_home("oh-my-boring")),
+        Path::to_path_buf,
+    );
+    let p = root.join("boring.json");
     p.is_file().then_some(p)
 }
 

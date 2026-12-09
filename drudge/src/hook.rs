@@ -55,14 +55,39 @@ pub struct Crash(pub String);
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     vars: HashMap<String, String>,
+    /// The checkout this binary sits in (`<root>/drudge/target/<profile>/drudge`), the place
+    /// Python's `_repo_root()` names. `None` when the binary is somewhere else.
+    checkout_root: Option<std::path::PathBuf>,
+}
+
+/// `<root>` of an executable path shaped `<root>/drudge/target/<profile>/drudge`.
+fn checkout_root_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let profile_dir = exe.parent()?;
+    let target = profile_dir.parent()?;
+    let drudge = target.parent()?;
+    let named = |p: &std::path::Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    (named(target, "target") && named(drudge, "drudge"))
+        .then(|| drudge.parent().map(std::path::Path::to_path_buf))
+        .flatten()
 }
 
 impl Env {
     #[must_use]
     pub fn from_process() -> Self {
+        let checkout_root = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .and_then(|exe| checkout_root_of(&exe));
         Self {
             vars: std::env::vars().collect(),
+            checkout_root,
         }
+    }
+
+    /// The checkout root derived from the executable path, if it has that shape.
+    #[must_use]
+    pub fn checkout_root(&self) -> Option<&std::path::Path> {
+        self.checkout_root.as_deref()
     }
 
     #[must_use]
@@ -72,6 +97,7 @@ impl Env {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            checkout_root: None,
         }
     }
 

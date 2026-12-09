@@ -186,7 +186,6 @@ fn run_one(
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("BORING_DOOR_URL", door)
-        .env("BORING_CONFIG", &config)
         .env("BORING_INJECTION_LEDGER", &ledger)
         .env("BORING_EVENT_LOG", &spool)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -194,6 +193,15 @@ fn run_one(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The third place boring.json is looked for is the checkout's own, so a case about that place
+    // must leave BORING_CONFIG and BORING_HOME unset.
+    if !case
+        .get("checkout_config")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        cmd.env("BORING_CONFIG", &config);
+    }
     if let Some(env) = case.get("env").and_then(Value::as_object) {
         for (k, v) in env {
             cmd.env(k, expand_str(v.as_str().unwrap(), cwd));
@@ -338,6 +346,26 @@ async fn rust_hooks_answer_like_the_python_hooks() {
             door.clone()
         };
         *engine.script.lock().unwrap() = case.as_object().unwrap().clone();
+        // A boring.json at the checkout root (gitignored) for the cases that read it from there;
+        // removed again when the case is done, and never over a file that was already there.
+        let checkout_config = case
+            .get("checkout_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            .then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../boring.json"));
+        if let Some(path) = &checkout_config {
+            assert!(
+                !path.exists(),
+                "{} exists; refusing to overwrite it",
+                path.display()
+            );
+            std::fs::write(
+                path,
+                json!({"repos": [{"match": "acme", "origin": "Company", "name": "acme-tool"}]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
 
         let py = {
             let (case, engine, url, wp, cwd, which) = (
@@ -369,6 +397,10 @@ async fn rust_hooks_answer_like_the_python_hooks() {
             .await
             .unwrap()
         };
+
+        if let Some(path) = &checkout_config {
+            let _ = std::fs::remove_file(path);
+        }
 
         let mut diffs = Vec::new();
         if py.stdout != rs.stdout {
