@@ -1,0 +1,141 @@
+{
+ "engine_text": "(no experience recalled)",
+ "vault_files": {
+  "wiki-1111.md": "---\ntitle: 첫 노트\ndate: 2026-01-02\n---\n본문 첫 줄\n\n둘째   줄\t끝\n",
+  "wiki-2222.md": "---\ntitle: 'quoted: title'\ndate: \"2026-02-03\"\n---\nbody\n",
+  "wiki-3333.md": "그냥 본문, 머리말 없음.\n두 번째 줄\n",
+  "wiki-4444.md": "﻿---  \r\ntitle: crlf note\r\ndate: 2026-04-04\r\n---\t\r\nline one\r\nline two\r\n",
+  "wiki-5555.md": "---\nproject: p\n---\n",
+  "wiki-00000007777.md": "---\ntitle: eleven digit name\n---\nbody 7777\n",
+  "wiki-12345.md": "---\ntitle: five digits\n---\nfive\n",
+  "wiki-6666.md": "---\rtitle: bare cr\r---\rcr body\rsecond\r",
+  "wiki-8888.md": "---\ntitle: never closed\nno closing fence\n",
+  "wiki-0042.md": "---\nTitle: wrong case\ntitle:\ndate:   \ntitle: later title\n---\nx y　z\u001fw\n",
+  "wiki-0043.md": "---\ntitle: \"unbalanced'\ntags: [a, b]\n  title: indented wins\n---\n  "
+ },
+ "vault_dirs": [
+  "wiki-9999.md"
+ ],
+ "cases": [
+  {
+   "query": "no ids here at all",
+   "expect": "(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "what is wiki-1111 about?",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-3334 does not exist",
+   "expect": "- wiki-3334 은 볼트에 없음\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111 and wiki-2222 and wiki-3333",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n- 노트 wiki-3333 — (제목 없음)\n  그냥 본문, 머리말 없음. 두 번째 줄\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-2222, wiki-1111, wiki-2222 again",
+   "expect": "- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111 vs wiki-00000001111 same number twice",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "(wiki-2222), then 'wiki-3333'; x_wiki-1111y",
+   "expect": "- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n- 노트 wiki-3333 — (제목 없음)\n  그냥 본문, 머리말 없음. 두 번째 줄\n\n- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "WIKI-1111 Wiki-1111 wiki-111 wiki-12 are all not ids",
+   "expect": "(no experience recalled)"
+  },
+  {
+   "query": "wiki-111111 is six digits and absent, wiki-1111 is present",
+   "expect": "- wiki-111111 은 볼트에 없음\n\n- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111111 seven",
+   "expect": "- wiki-1111111 은 볼트에 없음\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-12345 five digit",
+   "expect": "- 노트 wiki-12345 — five digits\n  five\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-123456 six digit near a five digit note",
+   "expect": "- wiki-123456 은 볼트에 없음\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-7777 asked by four digits, stored with eleven",
+   "expect": "- 노트 wiki-7777 — eleven digit name\n  body 7777\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-07777 asked with five digits",
+   "expect": "- 노트 wiki-07777 — eleven digit name\n  body 7777\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-00000007777 asked with eleven",
+   "expect": "- 노트 wiki-00000007777 — eleven digit name\n  body 7777\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-4444 has BOM and CRLF",
+   "expect": "- 노트 wiki-4444 — crlf note\n  날짜: 2026-04-04\n  line one line two\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-5555 no title no body",
+   "expect": "- 노트 wiki-5555 — (제목 없음)\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-6666 bare carriage returns",
+   "expect": "- 노트 wiki-6666 — bare cr\n  cr body second\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-8888 never closed",
+   "expect": "- 노트 wiki-8888 — (제목 없음)\n  --- title: never closed no closing fence\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-0042 odd fields",
+   "expect": "- 노트 wiki-0042 — (제목 없음)\n  x y z w\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-0042 wiki-42 wiki-000042",
+   "expect": "- 노트 wiki-0042 — (제목 없음)\n  x y z w\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-0043 odd quotes",
+   "expect": "- 노트 wiki-0043 — \"unbalanced'\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111 wiki-9999 one of them is a directory",
+   "expect": "(no experience recalled)"
+  },
+  {
+   "query": "wiki-9999",
+   "expect": "(no experience recalled)"
+  },
+  {
+   "query": "wiki-0000 zero",
+   "expect": "- wiki-0000 은 볼트에 없음\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-00000 more zero and wiki-0000",
+   "expect": "- wiki-00000 은 볼트에 없음\n\n(no experience recalled)"
+  },
+  {
+   "query": "first line\nwiki-2222\nlast line wiki-3333",
+   "expect": "- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n- 노트 wiki-3333 — (제목 없음)\n  그냥 본문, 머리말 없음. 두 번째 줄\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111wiki-2222",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n(no experience recalled)"
+  },
+  {
+   "query": "wiki-1111-wiki-2222",
+   "expect": "- 노트 wiki-1111 — 첫 노트\n  날짜: 2026-01-02\n  본문 첫 줄 둘째 줄 끝\n\n- 노트 wiki-2222 — quoted: title\n  날짜: 2026-02-03\n  body\n\n(no experience recalled)"
+  }
+ ]
+}

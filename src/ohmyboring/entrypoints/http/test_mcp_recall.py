@@ -56,6 +56,12 @@ def test_a_numbered_recall_gets_the_blocks_prepended():
     assert RECALL_RESPONSE["result"]["content"][0]["text"] == "- [wiki-2229.md] 회상 본문"
 
 
+def test_an_answer_the_engine_already_prefixed_passes_unchanged():
+    # C-PORT-S2: the engine prefixes the block itself; a door or plugin in front must not add it twice.
+    once = mcp_recall.augment(RECALL_REQUEST, RECALL_RESPONSE, _block_for)
+    assert mcp_recall.augment(RECALL_REQUEST, once, _block_for) is once
+
+
 def test_a_missing_number_is_said_and_the_engine_answer_follows():
     request = {
         "jsonrpc": "2.0",
@@ -126,6 +132,7 @@ def test_a_malformed_pair_passes_through_unchanged():
 
 if __name__ == "__main__":
     test_a_numbered_recall_gets_the_blocks_prepended()
+    test_an_answer_the_engine_already_prefixed_passes_unchanged()
     test_a_missing_number_is_said_and_the_engine_answer_follows()
     test_several_numbers_join_with_blank_lines_in_order()
     test_a_recall_without_numbers_passes_through_unchanged()

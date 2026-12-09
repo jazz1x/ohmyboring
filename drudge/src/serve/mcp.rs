@@ -347,6 +347,26 @@ fn mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "slice_history",
+            "description": "Slice run history for one key (subject slice/<contract name lowercase>, predicate run): every run \
+                            claim in valid_from order, superseded values included, with n (1-based position), a, b (= next \
+                            run's a; the last run is '아직'), closed and ledger line. 'unmeasured' stays unmeasured, never 0. \
+                            Also returns (가) ledger lines without any slice claim / ledger lines in range, from the range \
+                            you count on the host (ledger_from, ledger_to; both or neither - missing range is 'unmeasured'), \
+                            and (나) slice/* keys with exactly one run (typo detector). \
+                            CALL THIS before you write the next run claim of a slice key, to read n and the previous a. \
+                            Reads the same on pgvector and Surreal; requires the vector backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Subject, e.g. slice/c-514b."},
+                    "ledger_from": {"type": "integer", "description": "First ledger line you count (host file)."},
+                    "ledger_to": {"type": "integer", "description": "Last ledger line you count (host file)."}
+                },
+                "required": ["key"]
+            }
+        },
+        {
             "name": "corpus_status",
             "description": "Introspect KB health: total files/chunks, counts by origin/kind/project, company_contamination, missing_origin/project, \
                             a clean flag, graph/semantic node+edge counts, and current claims by anchor era (claims_anchored/unanchored/pre_anchor) \
@@ -635,7 +655,7 @@ impl ToolOut {
     }
 }
 
-const MCP_TOOL_NAMES: [&str; 26] = [
+const MCP_TOOL_NAMES: [&str; 27] = [
     "ask",
     "brief",
     "claims",
@@ -658,6 +678,7 @@ const MCP_TOOL_NAMES: [&str; 26] = [
     "recurrences",
     "remember",
     "risks",
+    "slice_history",
     "stalled",
     "sync",
     "verdict",
@@ -778,7 +799,7 @@ async fn mcp_call(s: &AppState, caller: Caller, req: &Value) -> Result<Value, Rp
         tool_outcome_snippet(&out),
         started.elapsed(),
     );
-    match out {
+    match with_named_notes(s, name, args, out) {
         Ok(out) => Ok(out.into_result()),
         Err(ToolCallError::UnknownTool(other)) => {
             Err((-32602, format!("unknown tool: {other}")).into())
@@ -824,6 +845,7 @@ async fn dispatch(
         "stalled" => ToolOut::Structured(mcp_stalled(s, args).await?),
         "recurrences" => ToolOut::Structured(mcp_recurrences(s, args).await?),
         "verdict" => ToolOut::Structured(mcp_verdict(s, args).await?),
+        "slice_history" => mcp_slice_history(s, args).await?,
         "gap" => mcp_gap(s, args).await?,
         other => return Err(ToolCallError::UnknownTool(other.to_owned())),
     })
@@ -916,7 +938,36 @@ fn recall_widths(max_results: usize) -> RecallWidths {
     }
 }
 
-async fn mcp_recall(s: &AppState, args: Option<&Value>) -> Result<String, (i32, String)> {
+/// The recall the door used to answer: notes named by number (`wiki-NNNN`) in the query come first,
+/// read from the vault, then the search answer (C-PORT-S2). A failed recall has nothing to prefix.
+/// Applied after the query log is written: the door prefixed the engine's answer, so the logged
+/// answer never held the block.
+fn with_named_notes(
+    s: &AppState,
+    name: Option<&str>,
+    args: Option<&Value>,
+    out: Result<ToolOut, ToolCallError>,
+) -> Result<ToolOut, ToolCallError> {
+    match (name, out) {
+        (Some("recall"), Ok(ToolOut::Text(answer))) => {
+            let query = args
+                .and_then(|a| a.get("query"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Ok(ToolOut::Text(crate::named_recall::augment(
+                query,
+                (*s.vault_dir).as_deref(),
+                answer,
+            )))
+        }
+        (_, out) => out,
+    }
+}
+
+pub(super) async fn mcp_recall(
+    s: &AppState,
+    args: Option<&Value>,
+) -> Result<String, (i32, String)> {
     let query = args
         .and_then(|a| a.get("query"))
         .and_then(Value::as_str)
@@ -1385,6 +1436,23 @@ async fn mcp_entity(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, S
             crate::entity::EntityError::BadInput(m) => (-32602_i32, format!("entity: {m}")),
             crate::entity::EntityError::Store(_) => (-32603_i32, format!("entity: {e}")),
         })
+}
+
+/// `Ordered`: the door wrote this text in the Python dict's key order.
+async fn mcp_slice_history(s: &AppState, args: Option<&Value>) -> Result<ToolOut, (i32, String)> {
+    let parsed = crate::slice_history::parse_args(args).map_err(|e| (-32602_i32, e.to_string()))?;
+    let store = s.store.as_ref().ok_or_else(vec_off_rpc)?;
+    let payload = crate::slice_history::answer(store, &parsed, &s.cfg.origins_excluded_by_policy())
+        .await
+        .map_err(|e| match e {
+            crate::slice_history::SliceError::BadInput(m) => (-32602_i32, m),
+            crate::slice_history::SliceError::Store(_) => (-32603_i32, e.to_string()),
+        })?;
+    let text =
+        serde_json::to_string(&payload).map_err(|e| (-32603_i32, format!("slice_history: {e}")))?;
+    let value =
+        serde_json::to_value(&payload).map_err(|e| (-32603_i32, format!("slice_history: {e}")))?;
+    Ok(ToolOut::Ordered(text, value))
 }
 
 async fn mcp_corpus_status(s: &AppState) -> Result<Value, (i32, String)> {
@@ -3379,9 +3447,10 @@ mod tests {
     use crate::serve::remember_defer::DeferredNotes;
     use serde_json::{Value, json};
 
-    const VECTOR_REQUIRED_TOOLS: [&str; 14] = [
+    const VECTOR_REQUIRED_TOOLS: [&str; 15] = [
         "neighbors",
         "entity",
+        "slice_history",
         "claims",
         "corpus_status",
         "events",
