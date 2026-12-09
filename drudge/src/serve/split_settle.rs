@@ -7,7 +7,9 @@
 //! "The engine did not answer" (a timeout or a 502 from the engine) has no second process to
 //! blame here, so it is the merge not finishing in `merge_timeout` (the door's `DOOR_TIMEOUT`,
 //! 130 s) or the store refusing it. Either way the merge may have committed, so the reread is
-//! queued without counts and the row says so, as the door's did.
+//! queued without counts and the row says so, as the door's did. Only the wait has the deadline:
+//! the merge keeps running on its own task and may still commit, as the engine's did once the
+//! door's client had hung up; its end is one log line (`log_late_merge`).
 
 use std::time::Duration;
 
@@ -22,7 +24,7 @@ const SLACK_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SLACK_API: &str = "https://slack.com/api";
 
 /// Process-wide settings of the settle step, read once at start.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SplitSettle {
     /// This process queues the reread and settles the card row.
     pub(crate) enabled: bool,
@@ -30,6 +32,18 @@ pub(crate) struct SplitSettle {
     pub(crate) slack_token: Option<String>,
     pub(crate) slack_api: String,
     pub(crate) merge_timeout: Duration,
+}
+
+/// Hand-written: `slack_token` is a secret.
+impl std::fmt::Debug for SplitSettle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitSettle")
+            .field("enabled", &self.enabled)
+            .field("slack_token", &self.slack_token.as_ref().map(|_| "***"))
+            .field("slack_api", &self.slack_api)
+            .field("merge_timeout", &self.merge_timeout)
+            .finish()
+    }
 }
 
 impl Default for SplitSettle {
@@ -102,6 +116,38 @@ pub(crate) fn after_merge(s: &AppState, merge: Merge, row: Option<RowRef>) {
         )
         .await;
     });
+}
+
+/// A merge that outlived its deadline keeps running; when it ends nobody is waiting, as nobody was
+/// waiting on the engine once the door's client had hung up. Its end is one line on stderr — the
+/// reread without counts is already queued, so no `subject_merged` states counts nobody saw.
+pub(crate) fn log_late_merge(
+    subject: String,
+    merging: tokio::task::JoinHandle<anyhow::Result<Option<crate::split_subjects::Merged>>>,
+) {
+    tokio::spawn(async move {
+        let end = match merging.await {
+            Ok(Ok(Some(merged))) => format!(
+                "committed ({} rows deleted, {} notes reread)",
+                merged.deleted_rows, merged.reread_notes
+            ),
+            Ok(Ok(None)) => "found no group".to_owned(),
+            Ok(Err(e)) => format!("failed: {e:#}"),
+            Err(e) => format!("task ended: {e}"),
+        };
+        eprintln!("[door] merge of {subject:?} ended after its answer was given up on — {end}");
+        #[cfg(test)]
+        LATE_MERGE_ENDED.notify_one();
+    });
+}
+
+/// Tests wait on it for the late merge's end; a permit is kept if it ended first.
+#[cfg(test)]
+static LATE_MERGE_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(test)]
+pub(super) async fn late_merge_ended() {
+    LATE_MERGE_ENDED.notified().await;
 }
 
 /// A merge nobody saw the end of: reread all the same, without counts, and say 응답 없음 on the row.

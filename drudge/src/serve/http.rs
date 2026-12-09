@@ -1347,8 +1347,16 @@ pub(crate) async fn handle_split_merge(
             Err(e) => store_unreachable(&e),
         };
     }
-    let merging = store.merge_split_subject(&subject, standing);
-    match tokio::time::timeout(s.split_settle.merge_timeout, merging).await {
+    // The merge runs on its own task and only the wait has a deadline: the door's client hung up
+    // at `DOOR_TIMEOUT` while the engine's merge ran on and committed, and so does this one.
+    let mut merging = tokio::spawn({
+        let (store, subject) = (std::sync::Arc::clone(store), subject.clone());
+        async move { store.merge_split_subject(&subject, standing).await }
+    });
+    let finished = tokio::time::timeout(s.split_settle.merge_timeout, &mut merging)
+        .await
+        .map(|joined| joined.unwrap_or_else(|e| Err(anyhow::anyhow!("merge task ended: {e}"))));
+    match finished {
         Ok(Ok(Some(merged))) => {
             let answer = crate::split_subjects::Settled::of(&merged);
             let merge = Merge {
@@ -1372,6 +1380,7 @@ pub(crate) async fn handle_split_merge(
         }
         Err(_) => {
             split_settle::after_unanswered(&s, &subject, row, &split_settle::Unanswered::TimedOut);
+            split_settle::log_late_merge(subject, merging);
             json_response(
                 StatusCode::BAD_GATEWAY,
                 json!({
