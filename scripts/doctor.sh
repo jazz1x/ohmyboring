@@ -153,6 +153,7 @@ failed_freshness=0
 failed_maintenance=0
 failed_card=0
 failed_eventlog=0
+failed_graph=0
 
 ok()   { echo "✓ $1"; }
 bad()  { echo "✗ $1"; }
@@ -1226,6 +1227,44 @@ else
     ok "vector index parity: backend=pgvector — 해당 없음 (boring.json does not ask for surreal)"
 fi
 
+# (d5f) Graph yardsticks A and B, the owner's quality measure for the knowledge graph (2026-12-09):
+# A = notes linked to another note by a shared concept, B = concepts on one note only. The numbers
+# are read daily (schedule-maintenance runs --strict), not judged: nothing here goes red on a value.
+# Red is "cannot measure" — docker or the query failed, the answer was not four counts, or a
+# denominator was 0. The query reads pg; with backend=surreal edges are not written there, so a
+# pg answer would be stale and is not asked.
+graph_ab_sql="$DOCTOR_LIB_DIR/graph-ab.sql"
+graph_ab_why=""
+if [ -f "$BORING_HOME/boring.json" ] \
+   && grep -Eq '"backend"[[:space:]]*:[[:space:]]*"surreal"' "$BORING_HOME/boring.json"; then
+    graph_ab_why="backend=surreal — the query reads pg, where edges are no longer written"
+elif ! graph_docker="$(resolve_docker)"; then
+    graph_ab_why="docker not found"
+elif [ ! -f "$graph_ab_sql" ]; then
+    graph_ab_why="$graph_ab_sql missing"
+elif ! graph_ab_out="$(cd "$BORING_HOME" && "$graph_docker" compose exec -T boring-postgres \
+        psql -U boring -d boring -qAt -v ON_ERROR_STOP=1 -f - <"$graph_ab_sql" 2>&1)"; then
+    graph_ab_why="query failed: $(printf '%s' "$graph_ab_out" | tail -n 1)"
+elif ! printf '%s\n' "$graph_ab_out" | grep -Eq '^[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$'; then
+    graph_ab_why="answer was not notes|linked|concepts|single: $(printf '%s' "$graph_ab_out" | tail -n 1)"
+fi
+if [ -z "$graph_ab_why" ]; then
+    graph_ab_line="$(printf '%s\n' "$graph_ab_out" | grep -E '^[0-9]+\|' | tail -n 1)"
+    graph_notes="$(printf '%s' "$graph_ab_line" | cut -d'|' -f1)"
+    graph_linked="$(printf '%s' "$graph_ab_line" | cut -d'|' -f2)"
+    graph_concepts="$(printf '%s' "$graph_ab_line" | cut -d'|' -f3)"
+    graph_single="$(printf '%s' "$graph_ab_line" | cut -d'|' -f4)"
+    if [ "$graph_notes" -eq 0 ] || [ "$graph_concepts" -eq 0 ]; then
+        graph_ab_why="denominator 0 (notes $graph_notes, concepts $graph_concepts)"
+    fi
+fi
+if [ -z "$graph_ab_why" ]; then
+    ok "graph A linked by a shared concept $graph_linked/$graph_notes notes ($(awk -v a="$graph_linked" -v b="$graph_notes" 'BEGIN{printf "%.1f", 100*a/b}')%) · B concepts on one note $graph_single/$graph_concepts concepts ($(awk -v a="$graph_single" -v b="$graph_concepts" 'BEGIN{printf "%.1f", 100*a/b}')%, lower is better)"
+else
+    bad "cannot measure graph A·B — $graph_ab_why"
+    failed_graph=1
+fi
+
 if [ "$FIX" -eq 1 ]; then
     echo
     echo "Applying fixes..."
@@ -1244,7 +1283,7 @@ fi
 
 echo
 if [ "$STRICT" -eq 1 ]; then
-    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}"
+    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}${failed_graph}"
     # Pass = every flag is 0. Counting zeros by hand broke when a flag was removed (C-PORT-S4).
     if [ -n "$failures" ] && [ -z "$(printf '%s' "$failures" | tr -d 0)" ]; then
         ok "readiness: all doctor checks passed — briefing/write-door dependencies are ready."
