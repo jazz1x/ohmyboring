@@ -119,6 +119,32 @@ _CLAUDE_CODE_ROLE_SCRIPTS = (
 
 _CHECKOUT_MARKER = ("agents", "shared", "agent_wiring.py")
 
+#: The recall and rules hooks are `drudge hook recall|rules` (the engine binary built into
+#: `<checkout>/drudge/target/release/drudge`), not Python scripts. A registration of either form
+#: is the same role, so the old script path and the new command are recognised as one hook and
+#: the old one is rewritten to the new rather than left beside it (both would fire every prompt).
+_DRUDGE_HOOK = re.compile(r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules)\b")
+_DRUDGE_HOOK_ROLES = {"recall": "hooks/recall.py", "rules": "hooks/rules.py"}
+
+
+def _drudge_bin() -> str:
+    return f"{BORING_HOME}/drudge/target/release/drudge"
+
+
+def _drudge_bin_runs(binary: str | None = None) -> bool:
+    """True when the host binary exists and is executable (`~` in a registered path expanded)."""
+    path = os.path.expanduser(binary or _drudge_bin())
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _drudge_hook_command(name: str) -> str:
+    return f"{_drudge_bin()} hook {name}"
+
+
+def _drudge_hooks(command: str) -> list[tuple[Path, str]]:
+    """(root as written, hook name) for every `<root>/drudge/target/release/drudge hook <name>`."""
+    return [(Path(m.group(1)).expanduser(), m.group(2)) for m in _DRUDGE_HOOK.finditer(command or "")]
+
 
 def _command_roles(command: str, roles) -> set[tuple[Path, str]]:
     """(resolved checkout root, owned role) pairs for a command's raw script tokens.
@@ -149,6 +175,10 @@ def _command_roles(command: str, roles) -> set[tuple[Path, str]]:
                 root = Path(*parts[: -len(role_parts)])
                 if (root / Path(*_CHECKOUT_MARKER)).exists() or not root.exists():
                     out.add((root.resolve(), role))
+    for root, name in _drudge_hooks(command):
+        role = _DRUDGE_HOOK_ROLES[name]
+        if role in roles and ((root / Path(*_CHECKOUT_MARKER)).exists() or not root.exists()):
+            out.add((root.resolve(), role))
     return out
 
 
@@ -170,7 +200,57 @@ def _hook_scripts(command: str) -> set:
             out.add(Path(token).expanduser().resolve())
         except OSError:
             continue
+    # A drudge hook has no script file; "<binary> hook <name>" stands in for it, so two
+    # registrations of the same hook still compare equal here.
+    for root, name in _drudge_hooks(command):
+        out.add(Path(f"{root.resolve()}/drudge/target/release/drudge hook {name}"))
     return out
+
+
+def _role_rooted_at(command: str, root: Path, roles) -> str | None:
+    """The role whose script this command runs from `root` itself, marker or not.
+
+    Unlike `_command_roles` this asks about one known root — the checkout being installed — so it
+    does not need the checkout marker to tell ours from a stranger's.
+    """
+    for token in _SCRIPT_TOKEN.findall(command or ""):
+        parts = Path(token).expanduser().parts
+        for role in roles:
+            role_parts = Path(role).parts
+            if len(parts) > len(role_parts) and parts[-len(role_parts) :] == role_parts:
+                if Path(*parts[: -len(role_parts)]).resolve() == root:
+                    return role
+    return None
+
+
+def _migrate_python_hooks(settings: dict, replacements: dict[str, str]) -> int:
+    """Rewrite this checkout's `python3 …/hooks/<role>.py` registrations to their drudge command.
+
+    `replacements` maps a role ("hooks/recall.py") to the command that now owns it. Only a
+    registration that names the script file is rewritten, and only when it is rooted at this
+    checkout; its timeout and place in settings stay. Without this, an install over an existing
+    settings.json would add the drudge hook beside the Python one and every prompt would recall
+    twice.
+    """
+    current = Path(BORING_HOME).resolve()
+    migrated = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                existing = h.get("command") or ""
+                if _drudge_hooks(existing) or not _SCRIPT_TOKEN.search(existing):
+                    continue
+                role = _role_rooted_at(existing, current, tuple(replacements))
+                if role:
+                    h["command"] = replacements[role]
+                    migrated += 1
+    return migrated
 
 
 def _already_wired(settings: dict, command: str) -> bool:
@@ -269,11 +349,27 @@ def wire_claude_code(path: Path | None = None) -> dict:
     settings.setdefault("hooks", {})
 
     distill = _hook_command("hooks/distill-session.py")
-    recall = _hook_command("hooks/recall.py")
-    rules = _hook_command("hooks/rules.py")
     start_recall = _hook_command("agents/claude-code/session-start-recall.py")
 
+    # A registered `drudge hook` whose binary is not there dies with exit 127 on every prompt, so
+    # the drudge command is registered only when the host binary can run; without it the Python
+    # registrations stay as they are (and as they are installed on a fresh machine).
     changed = False
+    if _drudge_bin_runs():
+        recall = _drudge_hook_command("recall")
+        rules = _drudge_hook_command("rules")
+        migrated = _migrate_python_hooks(settings, {"hooks/recall.py": recall, "hooks/rules.py": rules})
+        if migrated:
+            print(f"[omb-wire] moved {migrated} recall/rules hook registration(s) to `drudge hook`")
+            changed = True
+    else:
+        recall = _hook_command("hooks/recall.py")
+        rules = _hook_command("hooks/rules.py")
+        print(
+            f"[omb-wire] WARNING: {_drudge_bin()} is missing, so recall/rules stay on the Python hooks. "
+            f"Build it: cargo build --release --manifest-path {BORING_HOME}/drudge/Cargo.toml",
+            file=sys.stderr,
+        )
     dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall))
     if dropped:
         print(f"[omb-wire] removed {dropped} duplicate hook registration(s)")
@@ -1224,7 +1320,29 @@ def _report_duplicate_registrations():
         checked += 1
         counts = {}
         role_roots = {}
+        #: (root, hook name) -> how many `drudge hook` registrations, and how many python-script
+        #: registrations of the same role. The script count below cannot see a drudge hook (it has
+        #: no script file), and cannot see the old and new form of one role side by side.
+        drudge_counts: dict[tuple[Path, str], int] = {}
+        python_counts: dict[tuple[Path, str], int] = {}
+        missing_binaries: set[str] = set()
         for command in _registered_commands(path):
+            for root, name in _drudge_hooks(command):
+                key = (root.resolve(), name)
+                drudge_counts[key] = drudge_counts.get(key, 0) + 1
+                binary = f"{root}/drudge/target/release/drudge"
+                if binary not in missing_binaries and not _drudge_bin_runs(binary):
+                    # Registered and not runnable: the hook exits 127 on every prompt.
+                    missing_binaries.add(binary)
+                    duplicates += 1
+                    print(
+                        f"hook_binary_missing agent={agent_id} hook={name} binary={binary}",
+                        file=sys.stderr,
+                    )
+            if not _drudge_hooks(command):
+                for root, role in _command_roles(command, tuple(_DRUDGE_HOOK_ROLES.values())):
+                    name = role.removeprefix("hooks/").removesuffix(".py")
+                    python_counts[(root, name)] = python_counts.get((root, name), 0) + 1
             # The script count below only sees files under this checkout; the same role
             # registered from two checkouts is two different files and walks past it, so count
             # roles across checkout roots on their own.
@@ -1253,6 +1371,14 @@ def _report_duplicate_registrations():
                 duplicates += 1
                 print(
                     f"hook_registered_twice agent={agent_id} count={count} script={script}",
+                    file=sys.stderr,
+                )
+        for (root, name), count in sorted(drudge_counts.items()):
+            total = count + python_counts.get((root, name), 0)
+            if total > 1:
+                duplicates += 1
+                print(
+                    f"hook_registered_twice agent={agent_id} count={total} script={root}/drudge/target/release/drudge hook {name}",
                     file=sys.stderr,
                 )
         for role in sorted(role_roots):

@@ -331,8 +331,20 @@ if [ -f "$settings" ]; then
     # doctor, and this one shipped that way while both hooks were working.
     # Deliberately not anchored on the install directory name either: it is `oh-my-boring`
     # on this host, a symlink target elsewhere, and `boring` in the doctor test fixture.
-    if grep -q "hooks/distill-session.py" "$settings" && grep -q "hooks/recall.py" "$settings"; then
+    # recall is registered as `<home>/drudge/target/release/drudge hook recall`; the Python script
+    # form is what installs made before the port left behind, and it still runs.
+    if grep -q "hooks/distill-session.py" "$settings" && grep -qE "hooks/recall\.py|drudge hook recall" "$settings"; then
         ok "Claude Code hooks wired in $settings"
+        # A registered `drudge hook` whose binary is missing exits 127 on every prompt while the
+        # registration still reads as wired — so the registered binary itself has to run.
+        for registered in $(grep -oE '[^" ]*/drudge hook (recall|rules)' "$settings" | sed 's/ hook .*//' | sort -u); do
+            drudge_hook_bin="$registered"
+            case "$drudge_hook_bin" in "~/"*) drudge_hook_bin="$HOME/${drudge_hook_bin#\~/}" ;; esac
+            if [ ! -x "$drudge_hook_bin" ]; then
+                bad "registered hook binary $registered is missing or not executable — every prompt runs it and gets exit 127 (build: cargo build --release --manifest-path \"$BORING_HOME/drudge/Cargo.toml\")"
+                failed_hooks=1
+            fi
+        done
     else
         bad "Claude Code hooks missing in $settings — run install.sh"; failed_hooks=1
     fi
@@ -1052,7 +1064,7 @@ if [ -f "$wiring" ]; then
     if reg_out="$(uv run --locked --project "$BORING_HOME" python "$wiring" --check-registrations --boring-home "$BORING_HOME" 2>&1)"; then
         ok "no hook of ours is registered twice (${reg_out##*checked_configs=})"
     else
-        bad "HOOK REGISTERED TWICE — $reg_out. Every prompt fires it twice, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2)."
+        bad "HOOK REGISTRATION PROBLEM — $reg_out. A hook registered twice fires twice on every prompt, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2); a drudge hook with no binary exits 127 on every prompt."
         failed_hooks=1
     fi
 fi

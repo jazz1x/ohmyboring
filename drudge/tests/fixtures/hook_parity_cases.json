@@ -1,0 +1,446 @@
+[
+  {
+    "name": "recall_two_hits_claims_and_related",
+    "hook": "recall",
+    "stdin": {"prompt": "how did I fix the docker cache issue", "session_id": "s-basic", "cwd": "$CWD"},
+    "search": {"body": {"hits": [
+      {"source_path": "/vault/wiki/wiki-0007.md", "snippet": "fixed   the\ncache by pinning", "dist": 0.31, "dist_kind": "vector_cosine",
+       "used_count": 2, "contested_count": 1, "superseded_by": ["/vault/wiki/wiki-0099.md"],
+       "claims": [{"kind": "decision", "subject": "docker cache", "predicate": "pinned", "value": "to  the  digest"},
+                  {"kind": "next", "subject": "ci", "predicate": "todo", "value": "re-run"}],
+       "claims_total": 4,
+       "related": [{"source_path": "/vault/wiki/wiki-0008.md", "snippet": "older note about layers"},
+                   {"source_path": "/vault/wiki/wiki-0009.md", "snippet": "  "},
+                   {"source_path": "/vault/wiki/wiki-0007.md", "snippet": "self"}]},
+      {"source_path": "vault/wiki/wiki-0010.md", "snippet": "second note", "related": [{"source_path": "x/rel2.md", "snippet": "rel two"}, {"source_path": "x/rel3.md", "snippet": "rel three over budget"}]},
+      {"source_path": "vault/wiki/wiki-0011.md", "snippet": "third note body"},
+      {"source_path": "vault/wiki/wiki-0012.md", "snippet": "control one"},
+      {"source_path": "vault/wiki/wiki-0013.md", "snippet": "control two"}
+    ]}},
+    "handover": {"body": {"handed": 3, "unknown": 0}}
+  },
+  {
+    "name": "recall_no_hits",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s1", "cwd": "$CWD"},
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_short_prompt",
+    "hook": "recall",
+    "stdin": {"prompt": "hi", "session_id": "s1", "cwd": "$CWD"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "y"}]}}
+  },
+  {
+    "name": "recall_exactly_eight_chars_korean",
+    "hook": "recall",
+    "stdin": {"prompt": "어드바이저 불러", "session_id": "s2"},
+    "search": {"body": {"hits": [{"source_path": "vault/wiki/wiki-0007.md", "snippet": "advisor"}]}}
+  },
+  {
+    "name": "recall_seven_chars_is_too_short",
+    "hook": "recall",
+    "stdin": {"prompt": "  seven7  ", "session_id": "s2"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "y"}]}}
+  },
+  {
+    "name": "recall_task_notification_skipped",
+    "hook": "recall",
+    "stdin": {"prompt": "<task-notification>\n<task-id>abc</task-id>", "session_id": "s3", "cwd": "$CWD"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "must not be asked"}]}}
+  },
+  {
+    "name": "recall_peer_session_message_skipped",
+    "hook": "recall",
+    "stdin": {"prompt": "Another Claude session sent a message to you", "session_id": "s3"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "must not be asked"}]}}
+  },
+  {
+    "name": "recall_cross_session_tag_skipped",
+    "hook": "recall",
+    "stdin": {"prompt": "  <cross-session-message from=x>hello there</cross-session-message>", "session_id": "s3"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "must not be asked"}]}}
+  },
+  {
+    "name": "recall_agent_message_skipped",
+    "hook": "recall",
+    "stdin": {"prompt": "<agent-message from=sub>done</agent-message>", "session_id": "s3"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "must not be asked"}]}}
+  },
+  {
+    "name": "recall_image_only_skipped",
+    "hook": "recall",
+    "stdin": {"prompt": "[Image #1] [Image #22]", "session_id": "s3"},
+    "search": {"body": {"hits": [{"source_path": "x/a.md", "snippet": "must not be asked"}]}}
+  },
+  {
+    "name": "recall_image_with_a_question_fires",
+    "hook": "recall",
+    "stdin": {"prompt": "[Image #1] 이 그래프가 왜 이래?", "session_id": "s4"},
+    "search": {"body": {"hits": [{"source_path": "vault/wiki/wiki-0007.md", "snippet": "graph"}]}}
+  },
+  {
+    "name": "recall_invalid_stdin_json",
+    "hook": "recall",
+    "stdin": "{not json",
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_stdin_json_list_crashes",
+    "hook": "recall",
+    "stdin": "[1, 2]",
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_prompt_number_crashes",
+    "hook": "recall",
+    "stdin": {"prompt": 5},
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_prompt_null_is_empty",
+    "hook": "recall",
+    "stdin": {"prompt": null, "cwd": "$CWD"},
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_engine_down",
+    "hook": "recall",
+    "door": "dead",
+    "env": {"RECALL_RETRIES": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5", "cwd": "$CWD"}
+  },
+  {
+    "name": "recall_engine_500_retries_once",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"status": 500, "body": "boom"}
+  },
+  {
+    "name": "recall_engine_400_not_retried",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"status": 400, "body": "bad"}
+  },
+  {
+    "name": "recall_search_non_json",
+    "hook": "recall",
+    "env": {"RECALL_RETRIES": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"body": "<html>bad gateway</html>"}
+  },
+  {
+    "name": "recall_search_reply_is_a_list",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"body": "[]"}
+  },
+  {
+    "name": "recall_search_hits_null",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"body": {"hits": null}}
+  },
+  {
+    "name": "recall_search_times_out",
+    "hook": "recall",
+    "env": {"RECALL_TIMEOUT": "0.3", "RECALL_RETRIES": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s5"},
+    "search": {"delay_ms": 1500, "body": {"hits": [{"source_path": "x/a.md", "snippet": "late"}]}}
+  },
+  {
+    "name": "recall_engine_flags_over_ceiling_hit_is_kept_and_reported",
+    "hook": "recall",
+    "stdin": {"prompt": "something far from the vault", "session_id": "s6"},
+    "search": {"body": {"hits": [
+      {"source_path": "x/near.md", "snippet": "close", "dist": 0.3, "dist_kind": "vector_cosine"},
+      {"source_path": "x/far.md", "snippet": "irrelevant", "dist": 0.9, "dist_kind": "vector_cosine", "over_ceiling": true}
+    ]}}
+  },
+  {
+    "name": "recall_python_ceiling_switch_judges_client_side",
+    "hook": "recall",
+    "env": {"BORING_RECALL_CEILING": "python"},
+    "stdin": {"prompt": "something far from the vault", "session_id": "s6"},
+    "search": {"body": {"hits": [
+      {"source_path": "x/near.md", "snippet": "close", "dist": 0.3, "dist_kind": "vector_cosine"},
+      {"source_path": "x/far.md", "snippet": "irrelevant", "dist": 0.9, "dist_kind": "vector_cosine"},
+      {"source_path": "x/rank.md", "snippet": "keyword", "dist": 9.9, "dist_kind": "text_rank"},
+      {"source_path": "x/none.md", "snippet": "no dist"}
+    ]}}
+  },
+  {
+    "name": "recall_custom_ceiling_value_travels_to_the_engine",
+    "hook": "recall",
+    "env": {"RECALL_RELEVANCE_MAX_DIST": "1"},
+    "stdin": {"prompt": "something far from the vault", "session_id": "s6"},
+    "search": {"body": {"hits": [{"source_path": "x/far.md", "snippet": "irrelevant", "dist": 0.9, "dist_kind": "vector_cosine", "over_ceiling": true}]}}
+  },
+  {
+    "name": "recall_already_injected_sources_are_filtered_out",
+    "hook": "recall",
+    "ledger_seed": [
+      {"session_id": "s-seen", "ts": 1.0, "prompt_words": [], "hits": [{"src": "wiki-0001.md", "path": "/p", "phrases": []}], "controls": []},
+      {"session_id": "other", "ts": 1.0, "prompt_words": [], "hits": [{"src": "wiki-0002.md", "path": "/p", "phrases": []}], "controls": []},
+      "not json at all"
+    ],
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s-seen"},
+    "search": {"body": {"hits": [
+      {"source_path": "/v/wiki-0001.md", "snippet": "already handed"},
+      {"source_path": "/v/wiki-0002.md", "snippet": "seen by someone else only"},
+      {"source_path": "/v/wiki-0003.md", "snippet": "fresh"}
+    ]}}
+  },
+  {
+    "name": "recall_ledger_row_that_is_json_but_not_an_object_crashes",
+    "hook": "recall",
+    "ledger_seed": ["123"],
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s-seen"},
+    "search": {"body": {"hits": [{"source_path": "/v/wiki-0001.md", "snippet": "x"}]}}
+  },
+  {
+    "name": "recall_everything_already_injected_prints_nothing",
+    "hook": "recall",
+    "ledger_seed": [
+      {"session_id": "s-seen", "ts": 1.0, "prompt_words": [], "hits": [{"src": "wiki-0001.md", "path": "/p", "phrases": []}], "controls": []}
+    ],
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s-seen"},
+    "search": {"body": {"hits": [{"source_path": "/v/wiki-0001.md", "snippet": "already handed"}]}}
+  },
+  {
+    "name": "recall_long_snippet_carries_its_decision",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s7"},
+    "search": {"body": {"hits": [
+      {"source_path": "/v/a.md", "snippet": "{rep:가:200} ## 결정 {rep:나:200}"},
+      {"source_path": "/v/b.md", "snippet": "{rep:x :200} ## 남은 일 later ## 결과 earlier"},
+      {"source_path": "/v/c.md", "snippet": "short ## 결정 early so no splice {rep:z:400}"},
+      {"source_path": "/v/d.md", "snippet": "{rep:q:400}"},
+      {"source_path": "/v/e.md", "snippet": "{rep:w:150} ## Decision {rep:v:100} ## 교훈 more"}
+    ]}}
+  },
+  {
+    "name": "recall_claims_cap_skip_and_declared_tail",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s8"},
+    "search": {"body": {"hits": [
+      {"source_path": "/v/a.md", "snippet": "body", "claims_total": 5,
+       "claims": [{"subject": "s", "predicate": "p", "value": "{rep:v:260}"},
+                  {"kind": "risk", "subject": "empty", "predicate": "p", "value": "   "},
+                  {"kind": "", "subject": "  a   b ", "predicate": "", "value": "no predicate"}]},
+      {"source_path": "/v/b.md", "snippet": "body b", "claims_total": 1, "claims": [{"kind": "decision", "subject": "s", "predicate": "p", "value": "v"}]},
+      {"source_path": "/v/c.md", "snippet": "body c", "claims": [{"kind": "decision", "subject": "s", "predicate": "p", "value": "ends with space {rep: :250}tail"}]}
+    ]}}
+  },
+  {
+    "name": "recall_unicode_emoji_and_control_chars_escape_like_python",
+    "hook": "recall",
+    "stdin": {"prompt": "한국어 질문입니다 😀 with emoji", "session_id": "s9"},
+    "search": {"body": {"hits": [{"source_path": "/v/한글.md", "snippet": "tab\there \u007f del é 😀 \"quoted\" back\\slash <tag> & more"}]}}
+  },
+  {
+    "name": "recall_no_session_id_means_no_ledger_and_no_handover",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt"},
+    "search": {"body": {"hits": [{"source_path": "/v/a.md", "snippet": "one two three four five six seven eight nine ten"}]}}
+  },
+  {
+    "name": "recall_handover_failure_keeps_the_context",
+    "hook": "recall",
+    "env": {"RECALL_RETRIES": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s10"},
+    "search": {"body": {"hits": [{"source_path": "/v/a.md", "snippet": "one two three four five six seven eight nine ten eleven"}]}},
+    "handover": {"status": 500, "body": "nope"}
+  },
+  {
+    "name": "recall_handover_non_json_keeps_the_context",
+    "hook": "recall",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s10"},
+    "search": {"body": {"hits": [{"source_path": "/v/a.md", "snippet": "alpha beta gamma delta epsilon zeta eta theta iota kappa"}]}},
+    "handover": {"body": "<html>bad gateway</html>"}
+  },
+  {
+    "name": "recall_ledger_fingerprints_phrases_claim_counts_and_controls",
+    "hook": "recall",
+    "stdin": {"prompt": "How did I fix Docker.cache: layers, again?", "session_id": "s11"},
+    "search": {"body": {"hits": [
+      {"source_path": "/v/a.md", "snippet": "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen", "claims_total": 3, "claims": [{"kind": "decision", "subject": "s", "predicate": "p", "value": "v"}],
+       "related": [{"source_path": "/v/rel.md", "snippet": "related note with enough words to make a phrase window here"}]},
+      {"source_path": "/v/b.md", "snippet": "b"},
+      {"source_path": "/v/c.md", "snippet": "c"},
+      {"source_path": "/v/ctl1.md", "snippet": "control words one two three four five six seven eight nine", "claims_total": 2},
+      {"source_path": "/v/ctl2.md", "snippet": ""}
+    ]}}
+  },
+  {
+    "name": "recall_knobs_max_results_one_no_controls_no_claims",
+    "hook": "recall",
+    "env": {"RECALL_MAX_RESULTS": "1", "RECALL_CONTROL_RESULTS": "0", "RECALL_CLAIMS_PER_HIT": "0", "RECALL_MAX_TOKENS": "900"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s12"},
+    "search": {"body": {"hits": [{"source_path": "/v/a.md", "snippet": "first"}, {"source_path": "/v/b.md", "snippet": "second"}]}}
+  },
+  {
+    "name": "recall_knobs_max_results_zero_injects_nothing",
+    "hook": "recall",
+    "env": {"RECALL_MAX_RESULTS": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s12"},
+    "search": {"body": {"hits": [{"source_path": "/v/a.md", "snippet": "first"}]}}
+  },
+  {
+    "name": "recall_knob_not_a_number_crashes",
+    "hook": "recall",
+    "env": {"RECALL_MAX_RESULTS": "abc"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s12"},
+    "search": {"body": {"hits": []}}
+  },
+  {
+    "name": "recall_repo_table_company_remote",
+    "hook": "recall",
+    "git_remote": "git@github.com:acme/widget.git",
+    "stdin": {"prompt": "hi", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
+    "name": "recall_repo_table_rules_from_the_checkout_boring_json_without_config_env",
+    "hook": "recall",
+    "checkout_config": true,
+    "git_remote": "git@github.com:acme/widget.git",
+    "stdin": {"prompt": "hi", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
+    "name": "recall_repo_table_personal_remote_from_a_subfolder",
+    "hook": "recall",
+    "git_remote": "https://github.com/me/thing.git",
+    "cwd": "sub",
+    "stdin": {"prompt": "hi", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
+    "name": "recall_repo_table_plain_folder_names_no_repo",
+    "hook": "recall",
+    "stdin": {"prompt": "<task-notification>x", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
+    "name": "recall_repo_table_filled_even_when_the_engine_is_down",
+    "hook": "recall",
+    "door": "dead",
+    "env": {"RECALL_RETRIES": "0"},
+    "git_remote": "git@github.com:acme/widget.git",
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s13", "cwd": "$CWD"}
+  },
+  {
+    "name": "rules_two_rules_fire_and_are_recorded",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"},
+    "rules": {"body": {"rules": [
+      {"rule": "hermes 는 지운다", "source_path": "/vault/wiki/wiki-1603.md", "subject": "hermes-removal"},
+      {"rule": "second \"quoted\" rule", "source_path": "/vault/wiki/no-ext", "subject": "s2"}
+    ]}},
+    "events": {"body": {"ok": true}}
+  },
+  {
+    "name": "rules_prompt_is_sent_unstripped",
+    "hook": "rules",
+    "stdin": {"prompt": "   hello there   \n", "session_id": "r1"},
+    "rules": {"body": {"rules": []}}
+  },
+  {
+    "name": "rules_none_fire",
+    "hook": "rules",
+    "stdin": {"prompt": "nothing relevant", "session_id": "r1"},
+    "rules": {"body": {"rules": []}}
+  },
+  {
+    "name": "rules_rules_key_missing_and_null",
+    "hook": "rules",
+    "stdin": {"prompt": "nothing relevant", "session_id": "r1"},
+    "rules": {"body": {"rules": null}}
+  },
+  {
+    "name": "rules_injection_prompt_never_reaches_the_engine",
+    "hook": "rules",
+    "stdin": {"prompt": "<task-notification>\nreport", "session_id": "r1"},
+    "rules": {"body": {"rules": [{"rule": "x", "source_path": "a.md", "subject": "s"}]}}
+  },
+  {
+    "name": "rules_image_only_prompt_skipped",
+    "hook": "rules",
+    "stdin": {"prompt": "[Image #3]", "session_id": "r1"},
+    "rules": {"body": {"rules": [{"rule": "x", "source_path": "a.md", "subject": "s"}]}}
+  },
+  {
+    "name": "rules_engine_down",
+    "hook": "rules",
+    "door": "dead",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"}
+  },
+  {
+    "name": "rules_engine_500",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"},
+    "rules": {"status": 500, "body": "boom"}
+  },
+  {
+    "name": "rules_non_json_reply",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"},
+    "rules": {"body": "<html>"}
+  },
+  {
+    "name": "rules_reply_is_a_list_crashes",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"},
+    "rules": {"body": "[1]"}
+  },
+  {
+    "name": "rules_rule_without_text_prints_none",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r1"},
+    "rules": {"body": {"rules": [{"subject": "s"}, {"rule": 7, "source_path": null}]}}
+  },
+  {
+    "name": "rules_no_session_id_event_has_no_run_id",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please"},
+    "rules": {"body": {"rules": [{"rule": "r", "source_path": "/a/b.md", "subject": "s"}]}}
+  },
+  {
+    "name": "rules_event_sink_failure_spools_the_row",
+    "hook": "rules",
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r2"},
+    "rules": {"body": {"rules": [{"rule": "r", "source_path": "/a/b.md", "subject": "s"}]}},
+    "events": {"status": 500, "body": "no"}
+  },
+  {
+    "name": "rules_event_sink_spool_only",
+    "hook": "rules",
+    "env": {"BORING_EVENT_SINK": "spool"},
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r2"},
+    "rules": {"body": {"rules": [{"rule": "r", "source_path": "/a/b.md", "subject": "s"}]}}
+  },
+  {
+    "name": "rules_event_sink_both_always_spools",
+    "hook": "rules",
+    "env": {"BORING_EVENT_SINK": "both"},
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r2"},
+    "rules": {"body": {"rules": [{"rule": "r", "source_path": "/a/b.md", "subject": "s"}]}}
+  },
+  {
+    "name": "rules_event_spool_off_drops_a_failed_row",
+    "hook": "rules",
+    "env": {"BORING_EVENT_SPOOL": "off"},
+    "stdin": {"prompt": "hermes 를 빼 줘 please", "session_id": "r2"},
+    "rules": {"body": {"rules": [{"rule": "r", "source_path": "/a/b.md", "subject": "s"}]}},
+    "events": {"status": 500, "body": "no"}
+  },
+  {
+    "name": "rules_invalid_stdin_json",
+    "hook": "rules",
+    "stdin": "nope",
+    "rules": {"body": {"rules": []}}
+  },
+  {
+    "name": "rules_stdin_json_list_crashes",
+    "hook": "rules",
+    "stdin": "[]",
+    "rules": {"body": {"rules": []}}
+  }
+]
