@@ -3627,6 +3627,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(Some(DOOR_TOKEN.to_owned())),
+            split_settle: std::sync::Arc::default(),
         }
     }
 
