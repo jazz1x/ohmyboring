@@ -168,6 +168,20 @@ enum Cmd {
         #[command(subcommand)]
         sub: VaultCmd,
     },
+    /// Claude Code UserPromptSubmit hook: payload JSON on stdin, hook output on stdout, the door
+    /// (BORING_DOOR_URL) over HTTP. Opens no database and reads no boring.json config
+    Hook {
+        #[command(subcommand)]
+        sub: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Recall notes that fit the prompt and inject them (replaces hooks/recall.py)
+    Recall,
+    /// Inject the standing rules whose trigger words the prompt contains (replaces hooks/rules.py)
+    Rules,
 }
 
 #[derive(Subcommand)]
@@ -199,6 +213,22 @@ async fn main() -> Result<()> {
     const VEC_OFF: &str = "BORING_VECTOR=off — this command requires the vector backend (pgvector). The daemon (serve) runs in wiki-recall mode when off.";
 
     let cli = Cli::parse();
+    // A hook runs on every prompt and must not wait on (or fail with) the engine's own config.
+    if let Cmd::Hook { sub } = &cli.cmd {
+        use std::io::{Read as _, Write as _};
+        let mut stdin = String::new();
+        // Python's `json.load(sys.stdin)` failing to read is the same "invalid stdin" path.
+        let _ = std::io::stdin().read_to_string(&mut stdin);
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
+            HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
+        };
+        let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
+        let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
+        let _ = std::io::stdout().flush();
+        std::process::exit(outcome.exit);
+    }
     // BORING_VECTOR: default off = wiki first-class (no Postgres connection, simple). Turn on to enable pgvector (vector+graph).
     // unset/off → don't open Store → start engine/CLI without Postgres. (aligned with the wiki-primary trend)
     let cfg = config::BoringConfig::load(None)?;
@@ -624,6 +654,7 @@ async fn main() -> Result<()> {
         | Cmd::Steward { .. }
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
+        | Cmd::Hook { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {
             let store = store.as_ref().context(VEC_OFF)?;
