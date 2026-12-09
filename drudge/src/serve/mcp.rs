@@ -613,9 +613,7 @@ fn mcp_tools_list() -> Value {
                             run's a; the last run is '아직'), closed and ledger line. 'unmeasured' stays unmeasured, never 0. \
                             Also returns (가) ledger lines without any slice claim / ledger lines in range, from the range \
                             you count on the host (ledger_from, ledger_to; both or neither - missing range is 'unmeasured'), \
-                            and (나) slice/* keys with exactly one run (typo detector). \
-                            CALL THIS before you write the next run claim of a slice key, to read n and the previous a. \
-                            Reads the same on pgvector and Surreal; requires the vector backend.",
+                            and (나) slice/* keys with exactly one run (typo detector).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

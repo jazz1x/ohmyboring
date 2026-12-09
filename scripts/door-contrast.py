@@ -90,6 +90,7 @@ NORMALIZED_KEYS = {
     "observed_at": "사건을 받은 시각",
     "observed_timestamp": "사건을 받은 시각",
     "time_unix_nano": "사건을 받은 시각",
+    "valid_from": "claim 효력 시작 — 날짜 없는 합성 노트는 두 쪽이 각자 sync 한 시각을 받는다",
 }
 # SQL 에 ORDER BY 가 없어 DB 가 주는 순서가 곧 답인 목록 — 씨앗은 같아도 물리 행 순서가 DB 마다 달라
 # 순서만 갈린다. 이 두 키의 문자열 목록만 정렬해서 비교한다.
@@ -167,6 +168,8 @@ class _FakeLlmHandler(BaseHTTPRequestHandler):
             prompt = json.dumps(req.get("messages"), ensure_ascii=False, sort_keys=True)
             for root in self.server.roots:  # 양쪽 볼트 경로 차이는 프롬프트 해시에서 뺀다
                 prompt = prompt.replace(root, "<VAULT>")
+            # 엔진이 호출마다 새로 뽑는 인젝션 울타리 nonce(UNTRUSTED-DATA <16진 16자>)는 두 쪽이 같을 수 없다
+            prompt = re.sub(r"(UNTRUSTED-DATA )[0-9a-f]{16}", r"\1<NONCE>", prompt)
             digest = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:10]
             if self.server.prompt_log is not None:  # 답이 갈리면 이 파일에서 프롬프트 두 개를 대조한다
                 with open(self.server.prompt_log, "a", encoding="utf-8") as fh:
@@ -580,6 +583,11 @@ def first_difference(old: object, new: object, path: str = "$") -> str:
             if a != b:
                 return first_difference(a, b, f"{path}[{i}]")
         return f"{path}: 같음?"
+    if isinstance(old, str) and isinstance(new, str) and (len(old) > 140 or len(new) > 140):
+        at = next(
+            (i for i, (a, b) in enumerate(zip(old, new, strict=False)) if a != b), min(len(old), len(new))
+        )
+        return f"{path}: 길이 {len(old)}/{len(new)}, {at}번째 글자부터 다름 {old[max(0, at - 30) : at + 60]!r} != {new[max(0, at - 30) : at + 60]!r}"
     return f"{path}: {_short(old)} != {_short(new)}"
 
 
@@ -1281,6 +1289,9 @@ def main() -> int:
     finally:
         llm.shutdown()
     print("\n== 정규화 (이 목록 밖의 값은 하나도 건드리지 않았다) ==")
+    print(
+        "  fake LLM 프롬프트 해시: 볼트 경로 접두 → <VAULT>, 호출마다 뽑는 UNTRUSTED-DATA nonce(16진 16자) → <NONCE>"
+    )
     for key, count in sorted(USED_NORMALIZATIONS.items()):
         print(f"  {key}: {count}곳" + (f" — {NORMALIZED_KEYS[key]}" if key in NORMALIZED_KEYS else ""))
     return 1 if any(v.kind != "PASS" for vs in results.values() for v in vs) else 0
