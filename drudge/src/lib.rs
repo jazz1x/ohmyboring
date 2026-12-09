@@ -23,6 +23,7 @@ pub mod gap;
 pub mod graph;
 pub mod ingest;
 pub mod llm;
+pub mod named_recall;
 pub mod pg_detail;
 pub mod pii;
 pub mod projects;

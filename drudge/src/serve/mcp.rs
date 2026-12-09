@@ -816,7 +816,7 @@ async fn dispatch(
     args: Option<&Value>,
 ) -> Result<ToolOut, ToolCallError> {
     Ok(match name {
-        "recall" => ToolOut::Text(mcp_recall(s, args).await?),
+        "recall" => ToolOut::Text(mcp_recall_named(s, args).await?),
         "remember" => ToolOut::Text(mcp_remember(s, caller, args).await?),
         "forget" => ToolOut::Text(mcp_forget(s, args).await?),
         "sync" => ToolOut::Text(mcp_sync(s).await?),
@@ -938,7 +938,25 @@ fn recall_widths(max_results: usize) -> RecallWidths {
     }
 }
 
-async fn mcp_recall(s: &AppState, args: Option<&Value>) -> Result<String, (i32, String)> {
+/// The recall the door used to answer: notes named by number (`wiki-NNNN`) in the query come first,
+/// read from the vault, then the search answer (C-PORT-S2). A failed recall has nothing to prefix.
+async fn mcp_recall_named(s: &AppState, args: Option<&Value>) -> Result<String, (i32, String)> {
+    let answer = mcp_recall(s, args).await?;
+    let query = args
+        .and_then(|a| a.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(crate::named_recall::augment(
+        query,
+        (*s.vault_dir).as_deref(),
+        answer,
+    ))
+}
+
+pub(super) async fn mcp_recall(
+    s: &AppState,
+    args: Option<&Value>,
+) -> Result<String, (i32, String)> {
     let query = args
         .and_then(|a| a.get("query"))
         .and_then(Value::as_str)
