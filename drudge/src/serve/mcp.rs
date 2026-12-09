@@ -347,26 +347,6 @@ fn mcp_tools_list() -> Value {
             }
         },
         {
-            "name": "slice_history",
-            "description": "Slice run history for one key (subject slice/<contract name lowercase>, predicate run): every run \
-                            claim in valid_from order, superseded values included, with n (1-based position), a, b (= next \
-                            run's a; the last run is '아직'), closed and ledger line. 'unmeasured' stays unmeasured, never 0. \
-                            Also returns (가) ledger lines without any slice claim / ledger lines in range, from the range \
-                            you count on the host (ledger_from, ledger_to; both or neither - missing range is 'unmeasured'), \
-                            and (나) slice/* keys with exactly one run (typo detector). \
-                            CALL THIS before you write the next run claim of a slice key, to read n and the previous a. \
-                            Reads the same on pgvector and Surreal; requires the vector backend.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "key": {"type": "string", "description": "Subject, e.g. slice/c-514b."},
-                    "ledger_from": {"type": "integer", "description": "First ledger line you count (host file)."},
-                    "ledger_to": {"type": "integer", "description": "Last ledger line you count (host file)."}
-                },
-                "required": ["key"]
-            }
-        },
-        {
             "name": "corpus_status",
             "description": "Introspect KB health: total files/chunks, counts by origin/kind/project, company_contamination, missing_origin/project, \
                             a clean flag, graph/semantic node+edge counts, and current claims by anchor era (claims_anchored/unanchored/pre_anchor) \
@@ -623,7 +603,29 @@ fn mcp_tools_list() -> Value {
                 "required": ["session_id", "verdict"]
             }
         },
-        crate::gap::tool_definition()
+        crate::gap::tool_definition(),
+        // Last, where the Python door appended it: a client that reads `tools/list` by position
+        // saw it there before the door was retired (C-PORT-S4).
+        {
+            "name": "slice_history",
+            "description": "Slice run history for one key (subject slice/<contract name lowercase>, predicate run): every run \
+                            claim in valid_from order, superseded values included, with n (1-based position), a, b (= next \
+                            run's a; the last run is '아직'), closed and ledger line. 'unmeasured' stays unmeasured, never 0. \
+                            Also returns (가) ledger lines without any slice claim / ledger lines in range, from the range \
+                            you count on the host (ledger_from, ledger_to; both or neither - missing range is 'unmeasured'), \
+                            and (나) slice/* keys with exactly one run (typo detector). \
+                            CALL THIS before you write the next run claim of a slice key, to read n and the previous a. \
+                            Reads the same on pgvector and Surreal; requires the vector backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Subject, e.g. slice/c-514b."},
+                    "ledger_from": {"type": "integer", "description": "First ledger line you count (host file)."},
+                    "ledger_to": {"type": "integer", "description": "Last ledger line you count (host file)."}
+                },
+                "required": ["key"]
+            }
+        }
     ]})
 }
 

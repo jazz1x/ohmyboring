@@ -53,7 +53,7 @@ jobs:
           RUST='^(drudge/|scripts/|agents/|src/|hooks/|data/eval/|vault/\.rules/|\.github/workflows/ci\.yml$|docs/(RUNBOOK|PRD)\.md$|GOALS\.md$|CHANGELOG\.md$|README[^/]*$|Makefile$|install\.sh$|ruff\.toml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)|\.(py|sh)$'
           # eval-gate: ci.yml eval-gate 잡이 쓰는 코드·데이터·스택 정의.
           EVAL='^(drudge/|src/|agents/|data/(eval|schema|contract)/|scripts/(eval-gate\.sh|test_schema_parity\.sh|contract-parity\.py)$|vault/\.rules/|docker-compose[^/]*\.yml$|boring\.[^/]*json$|\.github/workflows/ci\.yml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)'
-          # docker-build: make build (Makefile:41) = boring-drudge·boring-door 이미지 + 호스트 cargo build --release.
+          # docker-build: make build (Makefile:41) = boring-drudge 이미지 + 호스트 cargo build --release.
           DOCKER='^(drudge/|src/|agents/|data/contract/|Makefile$|docker-compose[^/]*\.yml$|\.dockerignore$|\.github/workflows/ci\.yml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)|(^|/)Dockerfile$'
           flag() { if grep -Eq "$1" "$RUNNER_TEMP/changed.txt"; then echo true; else echo false; fi; }
           emit "$(flag "$RUST")" "$(flag "$EVAL")" "$(flag "$DOCKER")"

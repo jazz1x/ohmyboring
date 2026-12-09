@@ -80,7 +80,7 @@ run_job() {
     if [ "$NEEDS_DOOR" = "1" ]; then
         door_url="${BORING_DOOR_URL:-$DOOR_URL}"
         if ! curl -sf "${door_url}/health" >/dev/null 2>&1; then
-            echo "✗ door not answering at ${door_url}/health — start it (make door-up) before the card can run" >&2
+            echo "✗ door not answering at ${door_url}/health — start the engine (make up) before the card can run" >&2
             notify_failure 2 "문(${door_url})이 응답하지 않음"
             exit 2
         fi

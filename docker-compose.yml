@@ -85,9 +85,19 @@ services:
       BORING_LLM_BASE_URL: ${BORING_LLM_BASE_URL:-}
       BORING_LLM_MODEL: ${BORING_LLM_MODEL:-}
       BORING_LLM_API_KEY: ${BORING_LLM_API_KEY:-}
-      BORING_HTTP_ADDR: 0.0.0.0:7700
+      BORING_HTTP_ADDR: 0.0.0.0:7700,0.0.0.0:7710  # 7700 = engine, 7710 = the client port the retired Python door used to answer
       PG_DSN: postgresql://boring:boring@boring-postgres:5432/boring  # host = the boring-postgres service (compose DNS)
       BORING_OWNER_TOKEN: ${BORING_OWNER_TOKEN:-}  # unset = no caller can write as the owner
+      # The split-subjects card-row settlement the Python door used to do (C-PORT-S3): the engine
+      # rewrites the Slack card row after a merge with the bot token, from .env like the secretary.
+      # Of the door's other env only these two reach engine code (SECRETARY_OWNER_ID is read by the
+      # hermes button plugin, which has it; DOOR_*/DOOR_PG_DSN/OLLAMA_HOST served only door code).
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+      BORING_SPLIT_SETTLE: "on"
+      # The door carried these two; with vector.backend=surreal the engine now does the Surreal
+      # reads the door used to route (slice_history, claims, rules). No password = settings() fails.
+      BORING_SURREAL_URL: ${BORING_SURREAL_URL:-http://boring-surreal:8000}
+      BORING_SURREAL_PASSWORD: ${BORING_SURREAL_PASSWORD:-boring}
       BORING_CONFIG: /config/boring.json  # policy: note language, repo rules, source dirs
       BORING_VAULT_DIR: /vault                # remember target + sync corpus (/vault/wiki)
       BORING_VECTOR: ${BORING_VECTOR:-off} # off = wiki-first direct read. on = vector+graph (boring-postgres alongside via --profile vector)
@@ -119,75 +129,14 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:7700:7700"             # for host debugging / direct curl
-
-  # ─────────────────────────── The door (read-only proxy + card runner) ───────
-  # Same FastAPI app as `make door`, packaged to stand next to the engine: the image
-  # (agents/door/Dockerfile, uid 10001, no code mounts) reads the engine by compose service
-  # name. /health relays the engine's, so the door goes unhealthy with the engine.
-  # The card programs run in hermes cron now (agents/hermes/card_runner.py), not in the door.
-  boring-door:
-    build:
-      context: .
-      dockerfile: agents/door/Dockerfile
-    image: boring-door
-    container_name: boring-door
-    restart: unless-stopped
-    depends_on:
-      - boring-drudge
-    environment:
-      DOOR_UPSTREAM: http://boring-drudge:7700
-      DOOR_PG_DSN: postgresql://boring:boring@boring-postgres:5432/boring
-      # vector.backend=surreal: the door's claim reads (claim-source, rules, split-subjects, registers)
-      # go to Surreal. Read only when boring.json says surreal; the password has no other way in.
-      BORING_SURREAL_URL: ${BORING_SURREAL_URL:-http://boring-surreal:8000}
-      BORING_SURREAL_PASSWORD: ${BORING_SURREAL_PASSWORD:-boring}
-      BORING_OWNER_TOKEN: ${BORING_OWNER_TOKEN:-}
-      # The door rewrites a card row after a merge (door.py _slack_client) with the bot token,
-      # from .env like the secretary. SECRETARY_OWNER_ID rides along for the
-      # same card surface (the button plugin refuses presses without it).
-      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
-      SECRETARY_OWNER_ID: ${SECRETARY_OWNER_ID:-}
-      # The tools call back into the door itself (127.0.0.1:7710) for /claim-source·/approved·
-      # /repairs and reach the engine by service name; the ollama client honors OLLAMA_HOST.
-      BORING_DOOR_URL: http://127.0.0.1:7710
-      BORING_URL: http://boring-drudge:7700
-      OLLAMA_HOST: http://host.docker.internal:11434
-      # E2a: the door's own POST /search embeds through ohmyboring.config, and the host-side
-      # host.docker.internal→localhost rewrite must not apply in-container — the same flag
-      # hermes carries (drudge_url/door_url resolve from explicit env here, so nothing else moves).
-      BORING_IN_CONTAINER: "1"
-      BORING_VAULT_DIR: /vault
-      BORING_CONFIG: /config/boring.json
-      DOOR_REMEMBER_WRITER: ${DOOR_REMEMBER_WRITER:-engine}
-      DOOR_REGISTER_READER: ${DOOR_REGISTER_READER:-engine}
-      DOOR_RECALL_READER: ${DOOR_RECALL_READER:-engine}
-      DOOR_VERDICT_WRITER: ${DOOR_VERDICT_WRITER:-engine}
-      DOOR_MEMORY_READER: ${DOOR_MEMORY_READER:-engine}
-      DOOR_SEARCH_READER: ${DOOR_SEARCH_READER:-engine}
-      DOOR_LINK_WRITER: ${DOOR_LINK_WRITER:-engine}
-      DOOR_REREAD_IMPL: ${DOOR_REREAD_IMPL:-engine} # python = the door queues and runs its own reread after a split-subjects merge (rollback)
-      DOOR_EVENTS_OWNER: ${DOOR_EVENTS_OWNER:-engine}
-      DOOR_SYNC_OWNER: ${DOOR_SYNC_OWNER:-engine} # python = door thread re-ingests the vault every BORING_SYNC_HOURS (engine sync clock stays on until the engine is stopped)
-      BORING_SYNC_HOURS: ${BORING_SYNC_HOURS:-}
-      DOOR_COMPACT_OWNER: ${DOOR_COMPACT_OWNER:-engine} # python = door thread runs compact every BORING_COMPACT_HOURS (set BORING_COMPACT_DISABLED=1 on the engine first)
-      BORING_COMPACT_HOURS: ${BORING_COMPACT_HOURS:-}
-      DOOR_BRIEF_OWNER: ${DOOR_BRIEF_OWNER:-engine} # python = door thread writes the daily brief note at BORING_BRIEF_HOUR (set BORING_ENGINE_BRIEF_HOUR=off on the engine first)
-      BORING_BRIEF_HOUR: ${BORING_BRIEF_HOUR:-}
-    volumes:
-      - ./vault:/vault                   # remember writes notes here when DOOR_REMEMBER_WRITER=python
-      # The folder, not the file: an editor that saves by rename swaps the inode, and a file
-      # bind keeps showing the old one until the container is recreated. config/ holds only
-      # boring.json — the repo root would hand the door .env and .git.
-      - ${BORING_CONFIG_DIR:-./config}:/config:ro
-    extra_hosts:
-      - "host.docker.internal:host-gateway"   # Mac/Linux: reach host Ollama (gemma4)
-    ports:
+      # The client port (C-PORT-S4): the Python door that used to answer here is retired, the
+      # engine answers 7710 itself (same router, second listen address).
       - "127.0.0.1:7710:7710"
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:7710/health',timeout=3)"]
-      interval: 3s
-      timeout: 3s
-      retries: 3
+    networks:
+      default:
+        # Consumers outside this repo (~/.hermes config, hermes scripts) still say boring-door:7710.
+        aliases:
+          - boring-door
 
   # ─────────────────────────── Hermes Agent (the brain) ─────────────────────────
   # Nous Hermes Agent — optional autonomous supervisor. Persists config/memory in the ~/.hermes volume → the container is disposable.
@@ -214,9 +163,9 @@ services:
       # Legacy alias: some hermes-agent cron scripts (e.g. ~/.hermes/scripts/briefing.py)
       # still read DRUDGE_URL. Keep both names populated so existing scripts keep working.
       DRUDGE_URL: http://boring-drudge:7700
-      # The card cron jobs' trigger scripts reach the door by service name (config.door_url
-      # reads this; the localhost default is wrong inside the container).
-      BORING_DOOR_URL: http://boring-door:7710
+      # The card cron jobs' trigger scripts reach the client door by service name (config.door_url
+      # reads this; the localhost default is wrong inside the container). The door is the engine now.
+      BORING_DOOR_URL: http://boring-drudge:7710
       BORING_VAULT_DIR: /vault  # card_live._vault_dir() reads note bodies here; unset → ~/oh-my-boring/vault (missing)
       # The card jobs' model calls (ChatOllama, no base_url) read OLLAMA_HOST; same value as the door.
       OLLAMA_HOST: http://host.docker.internal:11434
