@@ -387,7 +387,10 @@ def _repairs_headline_block(
 
 
 def _repair_row_value(repair: Repair) -> dict:
-    return _lane_data("repair", {"subject": repair.subject, "variants": list(repair.variants)})
+    data = {"subject": repair.subject, "variants": list(repair.variants)}
+    if repair.kind != "subject":  # an old claim-subject row keeps the value it always had
+        data["kind"] = repair.kind
+    return _lane_data("repair", data)
 
 
 def _bare_button(idx: int, choice: str, label: str) -> dict:
@@ -423,7 +426,11 @@ def _repair_verdict_block(
     reason and no count — the rows may already be gone, so 0 would be a lie. Hold/reject,
     or adopt before the door has answered, fall back to the same verdict words the advice
     lane uses — 보류/거절 mean the same thing in either lane."""
-    if verdict.choice == "do" and isinstance(result, RepairDone):
+    if verdict.choice == "do" and isinstance(result, RepairDone) and result.kind == "concept":
+        text = strings["repair_verdict_done_concept"].format(
+            rewritten=result.rewritten_notes or 0, reread=result.reread_notes
+        ) + _owner_held_suffix(result.owner_held, strings)
+    elif verdict.choice == "do" and isinstance(result, RepairDone):
         text = strings["repair_verdict_done"].format(
             deleted=result.deleted_rows, reread=result.reread_notes
         ) + _owner_held_suffix(result.owner_held, strings)
@@ -444,11 +451,18 @@ def _owner_held_suffix(held: list[str], strings: dict[str, str]) -> str:
 
 
 def _repair_tag_block(idx: int, total: int, repair: Repair, strings: dict[str, str]) -> dict:
-    text = f"{REPAIR_ICON} *{strings['repair_tag_label']}* · `{repair.subject}` · {idx + 1}/{total}"
+    label = strings["repair_tag_label_concept" if repair.kind == "concept" else "repair_tag_label"]
+    text = f"{REPAIR_ICON} *{label}* · `{repair.subject}` · {idx + 1}/{total}"
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
 
 
 def _repair_section_block(repair: Repair, strings: dict[str, str]) -> dict:
+    if repair.kind == "concept":
+        # variants[0] is the canonical itself; the names that change are the rest
+        body = strings["repair_body_concept"].format(
+            variant="`, `".join(repair.variants[1:]), notes=repair.notes, subject=repair.subject
+        )
+        return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
     body = strings["repair_body"].format(
         variant=repair.variants[0], rows=f"{repair.rows:,}", notes=repair.notes, subject=repair.subject
     )

@@ -350,6 +350,10 @@ class Rejected(BaseModel):
     reason: str
 
 
+#: What a repair row merges: claim subjects (split-subjects) or concept names (concept-variants).
+RepairKind = Literal["subject", "concept"]
+
+
 class CardPress(BaseModel):
     """One press carrying its own lane data — what card_view packed into the button value,
     so a process with none of the card's in-memory state can still answer it. `note` stays
@@ -367,6 +371,9 @@ class RepairPress(CardPress):
 
     lane: Literal["repair"] = "repair"
     subject: str
+    #: "concept" — the row merges concept names (POST /repairs/concept-variants), not claim
+    #: subjects; an old button value without the key is a claim-subject row.
+    kind: RepairKind = "subject"
 
 
 class AdvicePress(CardPress):
@@ -473,6 +480,7 @@ class ExecuteRepair(BaseModel):
 
     effect: Literal["execute_repair"] = "execute_repair"
     subject: str
+    kind: RepairKind = "subject"
 
 
 #: One element of card_press.effects' answer — which collaborator, with what arguments.
@@ -536,6 +544,10 @@ class Repair(BaseModel):
     rows: int
     notes: int
     judgment: RepairJudgment | None = None
+    #: "concept" rows come from GET /repairs/concept-variants: `subject` is the canonical's
+    #: label, `variants` every member's label (canonical first), `canonical` the key the merge
+    #: is asked by. The suffix rule is deterministic, so the row carries the rule's judgment.
+    kind: RepairKind = "subject"
 
 
 class RepairDone(BaseModel):
@@ -546,6 +558,9 @@ class RepairDone(BaseModel):
     reread_notes: int
     remaining_variants: int | None = None
     owner_held: list[str] = []
+    #: A concept merge deletes no claim rows (deleted_rows is a true 0) — it rewrites notes.
+    kind: RepairKind = "subject"
+    rewritten_notes: int | None = None
 
 
 class RepairFailed(BaseModel):

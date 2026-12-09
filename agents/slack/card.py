@@ -208,6 +208,10 @@ class Collaborators(NamedTuple):
     # lane instead of crashing a caller that never heard of 판정.
     repairs: Callable[[int], dict[str, Any]] = lambda limit: {"groups": [], "total_groups": 0}
     merged_yesterday: Callable[[], int | None] = lambda: None
+    # concept names that differ only by a suffix (GET /repairs/concept-variants), same envelope
+    # as `repairs`; the suffix rule is deterministic, so these rows ride the lane without the
+    # repair judge's verdict. Defaulting to none keeps every earlier caller's card as it was.
+    concept_repairs: Callable[[int], dict[str, Any]] = lambda limit: {"groups": [], "total_groups": 0}
     proposed: Callable[[int], list[card_types.ProposedVerdict]] = lambda since_hours: []
     held_repairs: Callable[[], set[str]] = lambda: set()
     repair_judgments: Callable[[], dict[tuple[str, tuple[str, ...]], card_types.RepairJudgment]] = lambda: {}
@@ -240,6 +244,7 @@ def _live_collaborators() -> Collaborators:
         past_verdicts=card_live._live_past_verdicts,
         lang=card_advice.resolve_lang(boring_config.note_lang()),
         repairs=card_live._live_repairs,
+        concept_repairs=card_live._live_concept_repairs,
         merged_yesterday=card_live._live_merged_yesterday,
         proposed=card_live._live_proposed,
         held_repairs=card_live._held_repair_subjects,
@@ -263,9 +268,17 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         held = collabs.held_repairs()
         payload = collabs.repairs(card_live.REPAIRS_SCAN_LIMIT)
         judged = collabs.repair_judgments()
+        # One slot of the lane is kept for the biggest concept-name group (suffix variants of one
+        # concept), so a full queue of judged claim subjects cannot starve it for good.
+        concept_payload = collabs.concept_repairs(card_live.REPAIRS_SCAN_LIMIT)
+        concept_rows = [
+            card_types.Repair(**group, kind="concept")
+            for group in concept_payload["groups"]
+            if f"concept:{group['subject']}" not in held
+        ][:1]
         repairs: list[card_types.Repair] = []
         for group in payload["groups"]:
-            if len(repairs) >= card_live.REPAIRS_LIMIT:
+            if len(repairs) >= card_live.REPAIRS_LIMIT - len(concept_rows):
                 break
             if group["subject"] in held:
                 continue
@@ -273,9 +286,10 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
             if judgment is None or judgment.verdict == "generic":
                 continue
             repairs.append(card_types.Repair(**group, judgment=judgment))
+        repairs.extend(concept_rows)
         return {
             "repairs": repairs,
-            "repairs_total_groups": payload["total_groups"],
+            "repairs_total_groups": payload["total_groups"] + concept_payload["total_groups"],
             "merged_yesterday_rows": collabs.merged_yesterday(),
         }
 
@@ -794,6 +808,7 @@ def _run_dry() -> int:
         past_verdicts=card_live._live_past_verdicts,
         lang=lang,
         repairs=card_live._live_repairs,
+        concept_repairs=card_live._live_concept_repairs,
         merged_yesterday=card_live._live_merged_yesterday,
         proposed=card_live._live_proposed,
         held_repairs=card_live._held_repair_subjects,
@@ -892,6 +907,7 @@ def _run_render_only() -> int:
         past_verdicts=card_live._live_past_verdicts,
         lang=card_advice.resolve_lang(boring_config.note_lang()),
         repairs=card_live._live_repairs,
+        concept_repairs=card_live._live_concept_repairs,
         merged_yesterday=card_live._live_merged_yesterday,
         proposed=card_live._live_proposed,
         held_repairs=card_live._held_repair_subjects,

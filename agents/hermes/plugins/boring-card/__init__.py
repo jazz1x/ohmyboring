@@ -677,7 +677,11 @@ def register(ctx: Any) -> None:
                 effects,
                 card_effects._live_record,
                 card_effects._live_consumption,
-                lambda subject: card_effects._live_execute_repair(subject, row),
+                lambda subject, kind="subject": (
+                    card_effects._live_execute_repair(subject, row)
+                    if kind == "subject"
+                    else card_effects._live_execute_repair(subject, row, kind)
+                ),
             )
 
         try:
@@ -723,7 +727,7 @@ def register(ctx: Any) -> None:
             press.choice,
         )
         match repair_result:
-            case card_types.RepairDone():
+            case card_types.RepairDone(kind="subject"):
                 # The door committed the merge and rereads in the background; it settles this
                 # row itself when the reread ends, so the row stays "in progress" until then.
                 return

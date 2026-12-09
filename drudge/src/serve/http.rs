@@ -1332,6 +1332,143 @@ pub(crate) async fn handle_split_merge(
     }
 }
 
+/// `GET /repairs/concept-variants` — concept names that differ only by an English suffix, grouped,
+/// canonical first. Same envelope as split-subjects: `{groups, total_groups}`, `limit` 1..50
+/// (default 3), 503 without a store, 502 when it can't be reached.
+pub(crate) async fn handle_concept_variants(
+    State(s): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    use axum::response::IntoResponse;
+    let limit = match crate::concept_variants::parse_limit(uri.query()) {
+        Ok(limit) => limit,
+        Err(message) => return json_response(StatusCode::BAD_REQUEST, json!({"error": message})),
+    };
+    let Some(store) = s.store.as_ref() else {
+        return no_store();
+    };
+    match crate::concept_variants::read_groups(store).await {
+        Ok(groups) => Json(crate::concept_variants::page(groups, limit)).into_response(),
+        Err(e) => store_unreachable(&e),
+    }
+}
+
+/// The `canonical` of a concept-variants POST body, or the 400 that answers its absence.
+fn parse_canonical(body: &[u8]) -> Result<String, &'static str> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return Err("body must be JSON");
+    };
+    match body.get("canonical").and_then(Value::as_str) {
+        Some(name) if !name.trim().is_empty() => Ok(name.to_owned()),
+        _ => Err("canonical is required"),
+    }
+}
+
+fn no_vault() -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": "vault not configured"}),
+    )
+}
+
+/// `POST /repairs/concept-variants` `{canonical}` — rewrite the `concepts:` of every note that
+/// names a non-canonical member of that group (member to canonical, repeats dropped, provenance in
+/// `concepts_merged:`), then blank those notes' sha so the next sync reads them again. The graph
+/// is never written here. 202 `{canonical, members, rewritten_notes, reread_notes, owner_held,
+/// skipped}`; 404 when no group has that canonical, 503 without a store or a vault. An owner's
+/// note is held back unless the owner token is presented, as in split-subjects.
+pub(crate) async fn handle_concept_merge(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    use axum::response::IntoResponse;
+    let canonical = match parse_canonical(&body) {
+        Ok(c) => c,
+        Err(message) => return json_response(StatusCode::BAD_REQUEST, json!({"error": message})),
+    };
+    let Some(store) = s.store.as_ref() else {
+        return no_store();
+    };
+    let Some(vault) = (*s.vault_dir).as_ref() else {
+        return no_vault();
+    };
+    let owner = matches!(
+        owner::Caller::from_headers((*s.owner_token).as_deref(), &headers),
+        owner::Caller::Owner
+    );
+    let _guard = s.sync_lock.lock().await;
+    let groups = match crate::concept_variants::read_groups(store).await {
+        Ok(groups) => groups,
+        Err(e) => return store_unreachable(&e),
+    };
+    let Some(group) = crate::concept_variants::find_group(&groups, &canonical) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "no concept-variant group for that canonical"}),
+        );
+    };
+    let paths = match crate::concept_variants::notes_to_rewrite(store, group).await {
+        Ok(paths) => paths,
+        Err(e) => return store_unreachable(&e),
+    };
+    let label = group.subject.clone();
+    let report = crate::concept_variants::merge_files(vault, &paths, group, &label, owner);
+    let reread = match store.concept_variant_blank_sha(&report.rewritten).await {
+        Ok(n) => n,
+        Err(e) => return store_unreachable(&e),
+    };
+    let answer = json!({
+        "canonical": group.canonical,
+        "members": group.members,
+        "rewritten_notes": report.rewritten.len(),
+        "reread_notes": reread,
+        "owner_held": report.owner_held,
+        "skipped": report.skipped,
+    });
+    (StatusCode::ACCEPTED, Json(answer)).into_response()
+}
+
+/// `POST /repairs/concept-variants/revert` `{canonical}` — put back what a merge rewrote, from the
+/// `concepts_merged:` provenance the notes carry, and blank their sha. 200 `{canonical,
+/// reverted_notes, reread_notes, owner_held, skipped}`.
+pub(crate) async fn handle_concept_revert(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    use axum::response::IntoResponse;
+    let canonical = match parse_canonical(&body) {
+        Ok(c) => c,
+        Err(message) => return json_response(StatusCode::BAD_REQUEST, json!({"error": message})),
+    };
+    let Some(store) = s.store.as_ref() else {
+        return no_store();
+    };
+    let Some(vault) = (*s.vault_dir).as_ref() else {
+        return no_vault();
+    };
+    let owner = matches!(
+        owner::Caller::from_headers((*s.owner_token).as_deref(), &headers),
+        owner::Caller::Owner
+    );
+    let _guard = s.sync_lock.lock().await;
+    let slug = crate::ingest::slugify(&canonical);
+    let report = crate::concept_variants::revert_files(vault, &slug, owner);
+    let reread = match store.concept_variant_blank_sha(&report.rewritten).await {
+        Ok(n) => n,
+        Err(e) => return store_unreachable(&e),
+    };
+    let answer = json!({
+        "canonical": slug,
+        "reverted_notes": report.rewritten.len(),
+        "reread_notes": reread,
+        "owner_held": report.owner_held,
+        "skipped": report.skipped,
+    });
+    (StatusCode::OK, Json(answer)).into_response()
+}
+
 /// `POST /gap` — same wire as the Python door: 400 for a body that is no JSON object or fails the
 /// gap boundary, 503 without a store, 502 `{error: "gap failed: …"}` when the write fails, else
 /// 200 `{gap, kind, handed, unknown}`.
