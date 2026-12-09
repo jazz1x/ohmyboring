@@ -8,8 +8,9 @@
 //! The door's engine failures map to this process's own: `unanswered_502*` is the store refusing
 //! the merge (a trigger raising on pg, a dead Surreal), `unanswered_timeout*` the merge outliving
 //! `merge_timeout` (a table lock on pg, a Surreal that never answers). The door's 502 body was the
-//! engine's own, and its timeout body named an upstream; here both are `store unreachable` with a
-//! `detail`, so those bodies are compared on status and `error`, and the card row text is exact.
+//! engine's own (`store unreachable`), its timeout body `engine unreachable` + an `upstream` that
+//! has no meaning here; both carry a `detail` instead, so those bodies are compared on status and
+//! `error` (the card button writes `error` into the row's reason), and the card row text is exact.
 //!
 //! Needs `BORING_TEST_DATABASE_URL` and, for the Surreal half, `BORING_TEST_SURREAL_URL` with
 //! `BORING_SURREAL_PASSWORD=root`; each part is skipped without its URL. Run serially.
@@ -270,13 +271,8 @@ async fn run_case(
     } else {
         let got: Value = serde_json::from_slice(&body).unwrap();
         let want: Value = serde_json::from_str(want_body).unwrap();
-        // The door named an upstream it could not reach; here the store did not finish.
-        let want_error = if fault == Fault::Stalls {
-            json!("store unreachable")
-        } else {
-            want["error"].clone()
-        };
-        assert_eq!(got["error"], want_error, "{label}: error");
+        // The card button reads `error` into the row's reason, so it must be the door's own word.
+        assert_eq!(got["error"], want["error"], "{label}: error");
         if fault != Fault::None || case["detail_free"].as_bool().unwrap() {
             let detail = got["detail"].as_str().unwrap_or_default();
             assert!(!detail.is_empty(), "{label}: a detail, got {got}");
