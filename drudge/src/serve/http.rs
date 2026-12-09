@@ -1375,7 +1375,7 @@ pub(crate) async fn handle_split_merge(
             json_response(
                 StatusCode::BAD_GATEWAY,
                 json!({
-                    "error": "store unreachable",
+                    "error": "engine unreachable",
                     "detail": format!("merge gave no answer in {}s", s.split_settle.merge_timeout.as_secs()),
                 }),
             )
