@@ -65,6 +65,9 @@ def augment(request: dict, response: dict, block_for: BlockFor) -> dict:
         return response
     first = content[0]
     prefix = "\n\n".join(block_for(note_id) for note_id in ids)
+    if first["text"].startswith(f"{prefix}\n\n"):
+        # 엔진이 이미 붙여 답했다(C-PORT-S2) — 두 번 붙이지 않는다.
+        return response
     new_first = {**first, "text": f"{prefix}\n\n{first['text']}"}
     new_response = dict(response)
     new_response["result"] = {**response["result"], "content": [new_first, *content[1:]]}

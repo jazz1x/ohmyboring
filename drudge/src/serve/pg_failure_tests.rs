@@ -74,6 +74,7 @@ async fn state(store: Store) -> AppState {
         compact_failure: Arc::default(),
         db_healthy_last: Arc::default(),
         owner_token: Arc::new(None),
+        split_settle: std::sync::Arc::default(),
     }
 }
 

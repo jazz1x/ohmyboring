@@ -596,6 +596,26 @@
       },
       "type": "object"
     },
+    "slice_history": {
+      "properties": {
+        "key": {
+          "description": "Subject, e.g. slice/c-514b.",
+          "type": "string"
+        },
+        "ledger_from": {
+          "description": "First ledger line you count (host file).",
+          "type": "integer"
+        },
+        "ledger_to": {
+          "description": "Last ledger line you count (host file).",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
     "stalled": {
       "properties": {
         "limit": {

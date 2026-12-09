@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::serve::owner;
 use crate::serve::search_route;
+use crate::serve::split_settle;
 
 use crate::ask;
 use crate::audit;
@@ -1292,7 +1293,10 @@ pub(crate) async fn handle_split_samples(
 /// `POST /repairs/split-subjects` — same wire as the Python door minus what the door adds: 400 for a
 /// body that is not JSON or has no usable `subject`, 503 without a store, 404 when no group has
 /// that subject, 502 when the store fails, else 202. Only the owner token keeps the owner's own
-/// notes in the merge; the `row` the door validates is none of the engine's business.
+/// notes in the merge. With `BORING_SPLIT_SETTLE=on` this route also does what the door did around
+/// it (`serve::split_settle`): 400 for a bad `row`, the door's six-key 202, the reread queued, the
+/// card row settled, and a merge that is refused or outlives its deadline answers 502 and still
+/// queues a reread without counts. Off, the `row` is none of the engine's business.
 pub(crate) async fn handle_split_merge(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1315,6 +1319,17 @@ pub(crate) async fn handle_split_merge(
         crate::split_subjects::Subject::Text(text) => Some(text),
         crate::split_subjects::Subject::NotText => None,
     };
+    let settle = s.split_settle.enabled;
+    let row = match settle.then(|| crate::split_card::parse_row(&body)) {
+        Some(Err(detail)) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "row must be {channel, card_ts, idx}", "detail": detail}),
+            );
+        }
+        Some(Ok(row)) => row,
+        None => None,
+    };
     let Some(store) = s.store.as_ref() else {
         return no_store();
     };
@@ -1325,10 +1340,55 @@ pub(crate) async fn handle_split_merge(
         owner::Caller::Owner => owner::Standing::Owner,
         owner::Caller::Unverified => owner::Standing::NotOwner,
     };
-    match store.merge_split_subject(&subject, standing).await {
-        Ok(Some(merged)) => (StatusCode::ACCEPTED, Json(merged)).into_response(),
-        Ok(None) => no_group(),
-        Err(e) => store_unreachable(&e),
+    if !settle {
+        return match store.merge_split_subject(&subject, standing).await {
+            Ok(Some(merged)) => (StatusCode::ACCEPTED, Json(merged)).into_response(),
+            Ok(None) => no_group(),
+            Err(e) => store_unreachable(&e),
+        };
+    }
+    // The merge runs on its own task and only the wait has a deadline: the door's client hung up
+    // at `DOOR_TIMEOUT` while the engine's merge ran on and committed, and so does this one.
+    let mut merging = tokio::spawn({
+        let (store, subject) = (std::sync::Arc::clone(store), subject.clone());
+        async move { store.merge_split_subject(&subject, standing).await }
+    });
+    let finished = tokio::time::timeout(s.split_settle.merge_timeout, &mut merging)
+        .await
+        .map(|joined| joined.unwrap_or_else(|e| Err(anyhow::anyhow!("merge task ended: {e}"))));
+    match finished {
+        Ok(Ok(Some(merged))) => {
+            let answer = crate::split_subjects::Settled::of(&merged);
+            let merge = Merge {
+                subject: merged.subject,
+                deleted_rows: Some(merged.deleted_rows),
+                reread_notes: Some(merged.reread_notes),
+                owner_held: merged.owner_held,
+            };
+            split_settle::after_merge(&s, merge, row);
+            (StatusCode::ACCEPTED, Json(answer)).into_response()
+        }
+        Ok(Ok(None)) => no_group(),
+        Ok(Err(e)) => {
+            split_settle::after_unanswered(
+                &s,
+                &subject,
+                row,
+                &split_settle::Unanswered::StoreFailed,
+            );
+            store_unreachable(&e)
+        }
+        Err(_) => {
+            split_settle::after_unanswered(&s, &subject, row, &split_settle::Unanswered::TimedOut);
+            split_settle::log_late_merge(subject, merging);
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "error": "engine unreachable",
+                    "detail": format!("merge gave no answer in {}s", s.split_settle.merge_timeout.as_secs()),
+                }),
+            )
+        }
     }
 }
 
@@ -1523,6 +1583,26 @@ struct RereadWorkerSlot;
 impl Drop for RereadWorkerSlot {
     fn drop(&mut self) {
         reread_queue().running = false;
+        #[cfg(test)]
+        REREAD_IDLE.notify_waiters();
+    }
+}
+
+/// Woken when the reread worker ends — tests wait on it so one case's reread does not run on the
+/// next case's database.
+#[cfg(test)]
+static REREAD_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(test)]
+pub(super) async fn reread_idle() {
+    loop {
+        let ended = REREAD_IDLE.notified();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        if !reread_queue().running {
+            return;
+        }
+        ended.await;
     }
 }
 
@@ -1570,6 +1650,25 @@ async fn reread_worker(s: AppState) {
     }
 }
 
+/// Put one committed merge on the reread queue (starting the worker when none runs). The answer
+/// arrives when the reread that covers it has ended; a caller that drops it still gets the merge
+/// reread and counted.
+pub(super) fn enqueue_reread(
+    s: &AppState,
+    merge: Merge,
+) -> tokio::sync::oneshot::Receiver<Outcome> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let start_worker = {
+        let mut queue = reread_queue();
+        queue.waiting.push((merge, reply));
+        !std::mem::replace(&mut queue.running, true)
+    };
+    if start_worker {
+        tokio::spawn(reread_worker(s.clone()));
+    }
+    answer
+}
+
 /// `POST /repairs/split-subjects/reread` — body is one committed merge
 /// `{subject, deleted_rows, reread_notes, owner_held}` (counts null when the door never saw the
 /// merge's answer). Answers when the reread that covers it has ended: 200
@@ -1588,16 +1687,7 @@ pub(crate) async fn handle_split_reread(
     if s.store.is_none() {
         return no_store();
     }
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    let start_worker = {
-        let mut queue = reread_queue();
-        queue.waiting.push((merge, reply));
-        !std::mem::replace(&mut queue.running, true)
-    };
-    if start_worker {
-        tokio::spawn(reread_worker(s));
-    }
-    match answer.await {
+    match enqueue_reread(&s, merge).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
         Err(_) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,

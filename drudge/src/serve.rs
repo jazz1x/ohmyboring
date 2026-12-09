@@ -26,6 +26,8 @@ mod concept_variants_tests;
 mod gap_tests;
 mod http;
 mod mcp;
+#[cfg(test)]
+mod named_recall_tests;
 mod note_index;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -37,6 +39,9 @@ mod remember_defer;
 mod remember_defer_tests;
 mod scheduler;
 mod search_route;
+pub(crate) mod split_settle;
+#[cfg(test)]
+mod split_settle_tests;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]
@@ -87,6 +92,8 @@ pub struct AppState {
     pub(crate) compact_failure: Arc<Mutex<Option<CompactFailure>>>,
     pub(crate) db_healthy_last: Arc<AtomicU8>,
     pub(crate) owner_token: Arc<Option<String>>,
+    /// Queues the reread and settles the card row after a split-subjects merge (off by default).
+    pub(crate) split_settle: Arc<split_settle::SplitSettle>,
 }
 
 /// Hand-written: `owner_token` is a secret and `llm`/`store` reach keys and the DSN.
@@ -251,6 +258,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let router = super::build_router(state);
         let paths = [
@@ -298,6 +306,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let req = axum::extract::Request::builder()
             .uri("/rules")
@@ -332,6 +341,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let router = super::build_router(state);
         let cases: [(&str, StatusCode, &[u8]); 6] = [
@@ -401,6 +411,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let router = super::build_router(state);
         let cases: [(&str, StatusCode, &[u8]); 5] = [
@@ -465,6 +476,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let router = super::build_router(state);
         let bad = br#"{"error":"since_hours must be an integer in [1, 8760]"}"#;
@@ -531,6 +543,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         };
         let router = super::build_router(state);
         let int_msg = r#"{"error":"active_days must be an integer 1..365"}"#.to_string();
@@ -1886,6 +1899,7 @@ pub async fn run(store: Option<Store>, llm: Llm, cfg: config::BoringConfig) -> R
         wiki_index: Arc::new(std::sync::Mutex::new(wiki_recall::WikiIndex::default())),
         db_healthy_last: Arc::new(AtomicU8::new(DbHealthState::Unknown.to_u8())),
         owner_token: Arc::new(config::env_set("BORING_OWNER_TOKEN")),
+        split_settle: Arc::new(split_settle::SplitSettle::from_env()),
     };
 
     scheduler::spawn_scheduler(
