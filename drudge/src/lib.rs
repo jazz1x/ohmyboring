@@ -21,6 +21,7 @@ pub mod entity_apply;
 pub mod frontmatter;
 pub mod gap;
 pub mod graph;
+pub mod hook;
 pub mod ingest;
 pub mod llm;
 pub mod pg_detail;

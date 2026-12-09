@@ -977,7 +977,10 @@ def test_claude_code_hook_commands_pin_the_installing_interpreter():
             h["command"] for groups in data["hooks"].values() for group in groups for h in group["hooks"]
         ]
         assert len(commands) == 4
-        for command in commands:
+        # recall and rules are the engine binary now; the other two are scripts and stay pinned.
+        scripts = [c for c in commands if "drudge hook" not in c]
+        assert len(scripts) == 2
+        for command in scripts:
             assert command.split(" ", 1)[0] == sys.executable
         assert os.path.isabs(sys.executable)
         assert not any(command.startswith("python3 ") for command in commands)
@@ -992,8 +995,8 @@ def test_wire_claude_code_adds_the_rules_hook_beside_recall():
         data = json.loads(settings.read_text(encoding="utf-8"))
         commands = [h["command"] for group in data["hooks"]["UserPromptSubmit"] for h in group["hooks"]]
         assert len(commands) == 2
-        assert any(c.endswith("/hooks/rules.py") for c in commands)
-        assert any(c.endswith("/hooks/recall.py") for c in commands)
+        assert any(c.endswith("/drudge/target/release/drudge hook rules") for c in commands)
+        assert any(c.endswith("/drudge/target/release/drudge hook recall") for c in commands)
         second = agent_wiring.wire_claude_code(settings)
         assert second["changed"] is False, "a second run must add nothing"
         data = json.loads(settings.read_text(encoding="utf-8"))
@@ -1034,9 +1037,12 @@ def test_pinning_does_not_re_register_a_hook_already_wired_with_bare_python3():
             for groups in data["hooks"].values()
             for group in groups
             for h in group["hooks"]
-            if h["command"].endswith("/hooks/recall.py")
+            if "recall" in h["command"] and "session-start" not in h["command"]
         ]
-        assert recall_commands == [original]
+        # The bare-python3 entry is this checkout's recall: it becomes the drudge hook (one
+        # entry, not the old one plus a new one).
+        assert recall_commands == [f"{home}/drudge/target/release/drudge hook recall"]
+        assert original not in recall_commands
 
 
 def _fake_checkout(root: Path) -> Path:
@@ -1155,6 +1161,12 @@ def test_wire_claude_code_repoints_roles_registered_from_another_checkout():
         ]
         assert len(commands) == 4, commands
         for role in agent_wiring._CLAUDE_CODE_ROLE_SCRIPTS:
+            if role in ("hooks/recall.py", "hooks/rules.py"):
+                name = role.removeprefix("hooks/").removesuffix(".py")
+                want = f"{checkout_a}/drudge/target/release/drudge hook {name}"
+                assert [c for c in commands if c.endswith(f"drudge hook {name}")] == [want], (role, commands)
+                assert not [c for c in commands if c.endswith(f"/{role}")], (role, commands)
+                continue
             assert [c for c in commands if c.endswith(f"/{role}")] == [cmd(checkout_a, role)], (
                 role,
                 commands,
@@ -1195,7 +1207,75 @@ def test_wire_claude_code_leaves_a_strangers_recall_hook_untouched():
         data = json.loads(settings.read_text(encoding="utf-8"))
         commands = [h["command"] for group in data["hooks"]["UserPromptSubmit"] for h in group["hooks"]]
         assert commands.count(original) == 1, commands
-        assert f"{sys.executable} {checkout_a}/hooks/recall.py" in commands
+        assert f"{checkout_a}/drudge/target/release/drudge hook recall" in commands
+
+
+def test_install_moves_this_checkouts_python_recall_and_rules_to_drudge_hook():
+    """An install over a settings.json that still runs hooks/recall.py rewrites that entry in
+    place (timeout kept) instead of adding the drudge hook beside it — both would recall on every
+    prompt. Rerunning changes nothing."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        settings = Path(d) / "settings.json"
+        old = {
+            "UserPromptSubmit": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {"type": "command", "command": f"python3 {checkout}/hooks/{name}.py", "timeout": 10}
+                    ],
+                }
+                for name in ("recall", "rules")
+            ]
+        }
+        settings.write_text(json.dumps({"hooks": old}), encoding="utf-8")
+
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)):
+            agent_wiring.wire_claude_code(settings)
+            second = agent_wiring.wire_claude_code(settings)
+
+        assert second["changed"] is False
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        entries = [h for g in data["hooks"]["UserPromptSubmit"] for h in g["hooks"]]
+        assert [h["command"] for h in entries] == [
+            f"{checkout}/drudge/target/release/drudge hook recall",
+            f"{checkout}/drudge/target/release/drudge hook rules",
+        ]
+        assert all(h["timeout"] == 10 for h in entries)
+
+
+def test_duplicate_check_sees_the_python_and_drudge_form_of_one_hook_side_by_side():
+    """The per-script count cannot see a drudge hook (no script file) nor the old and the new form
+    of one role together, and that pair recalls twice on every prompt."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        settings = Path(d) / "settings.json"
+        commands = [
+            f"python3 {checkout}/hooks/recall.py",
+            f"{checkout}/drudge/target/release/drudge hook recall",
+        ]
+        settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {"matcher": "", "hooks": [{"type": "command", "command": c} for c in commands]}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        err = io.StringIO()
+        with (
+            mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)),
+            mock.patch.object(agent_wiring, "_REGISTRATION_FILES", (("claude-code", str(settings)),)),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            rc = agent_wiring._report_duplicate_registrations()
+        assert rc != 0
+        assert "drudge hook recall" in err.getvalue(), err.getvalue()
 
 
 def test_duplicate_registrations_count_the_same_role_from_two_checkouts():
@@ -1357,6 +1437,8 @@ if __name__ == "__main__":
     test_sync_hermes_cron_jobs_creates_with_the_declared_deliver()
     test_wire_claude_code_repoints_roles_registered_from_another_checkout()
     test_wire_claude_code_leaves_a_strangers_recall_hook_untouched()
+    test_install_moves_this_checkouts_python_recall_and_rules_to_drudge_hook()
+    test_duplicate_check_sees_the_python_and_drudge_form_of_one_hook_side_by_side()
     test_duplicate_registrations_count_the_same_role_from_two_checkouts()
     test_duplicate_registrations_pass_when_every_role_is_registered_once()
     print("ok - agent_wiring failure propagation + hermes wiring + settings_path")

@@ -332,7 +332,9 @@ if [ -f "$settings" ]; then
     # doctor, and this one shipped that way while both hooks were working.
     # Deliberately not anchored on the install directory name either: it is `oh-my-boring`
     # on this host, a symlink target elsewhere, and `boring` in the doctor test fixture.
-    if grep -q "hooks/distill-session.py" "$settings" && grep -q "hooks/recall.py" "$settings"; then
+    # recall is registered as `<home>/drudge/target/release/drudge hook recall`; the Python script
+    # form is what installs made before the port left behind, and it still runs.
+    if grep -q "hooks/distill-session.py" "$settings" && grep -qE "hooks/recall\.py|drudge hook recall" "$settings"; then
         ok "Claude Code hooks wired in $settings"
     else
         bad "Claude Code hooks missing in $settings — run install.sh"; failed_hooks=1

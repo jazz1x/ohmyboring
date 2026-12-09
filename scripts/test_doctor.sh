@@ -811,6 +811,25 @@ case "$(cat "$TMP/hooks-tilde.out")" in
     ;;
 esac
 
+# recall is registered as `drudge hook recall` once the port installs it; (a1) must call that wired.
+make_case "$TMP/hooks-drudge" yes
+cat >"$TMP/hooks-drudge/home/.claude/settings.json" <<'JSON'
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"f=$(mktemp); cat > \"$f\"; nohup sh -c 'python3 ~/oh-my-boring/hooks/distill-session.py < \"$0\"; rm -f \"$0\"' \"$f\" >/dev/null 2>&1 &"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"~/oh-my-boring/drudge/target/release/drudge hook recall"}]}]}}
+JSON
+if ! run_strict "$TMP/hooks-drudge" "$TMP/hooks-drudge.out"; then
+    cat "$TMP/hooks-drudge.out"
+    echo "FAIL: a recall hook registered as 'drudge hook recall' is wired and must not be called missing" >&2
+    exit 1
+fi
+case "$(cat "$TMP/hooks-drudge.out")" in
+  *"Claude Code hooks wired in"*) ;;
+  *)
+    cat "$TMP/hooks-drudge.out"
+    echo "FAIL: strict doctor did not recognise the drudge hook wiring" >&2
+    exit 1
+    ;;
+esac
+
 make_case "$TMP/hooks-partial" yes
 cat >"$TMP/hooks-partial/home/.claude/settings.json" <<'JSON'
 {"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"f=$(mktemp); cat > \"$f\"; nohup sh -c 'python3 ~/oh-my-boring/hooks/distill-session.py < \"$0\"; rm -f \"$0\"' \"$f\" >/dev/null 2>&1 &"}]}]}}
