@@ -471,7 +471,8 @@ class Answer:
 
 
 def send(port: int, req: Req) -> Answer:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    # 부하가 큰 맥에서 Surreal 쪽 sync·reread 가 60초를 넘겼다 (CANNOT 2건) — 넉넉히 둔다
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
     headers = dict(req.headers)
     data: bytes | None
     if req.body is None:
@@ -1189,7 +1190,10 @@ def run_mode(
         if args.up_only:
             log("--up-only: 서버를 둔 채 Ctrl-C 를 기다린다")
             signal.pause()
+        # 쪽마다 다를 수밖에 없는 접두 — 작업 폴더(볼트·설정 경로)와 쪽별 Surreal 주소(config_get 이 돌려준다)
         roots = [str(old.base), str(new.base)]
+        if mode == "surreal":
+            roots += [old.surreal_url, new.surreal_url]
         for req in build_requests(Ctx(mode)):
             if args.only and args.only not in f"{req.method} {req.path}":
                 continue
@@ -1292,6 +1296,10 @@ def main() -> int:
     print(
         "  fake LLM 프롬프트 해시: 볼트 경로 접두 → <VAULT>, 호출마다 뽑는 UNTRUSTED-DATA nonce(16진 16자) → <NONCE>"
     )
+    print(
+        "  경로 접두: 쪽별 작업 폴더(볼트·설정 경로)와 Surreal 주소 → <VAULT> (응답 본문·MCP 안의 JSON 글 모두)"
+    )
+    print("  정렬: graph_neighbors·semantic_neighbors 의 문자열 목록 (SQL 에 ORDER BY 가 없다)")
     for key, count in sorted(USED_NORMALIZATIONS.items()):
         print(f"  {key}: {count}곳" + (f" — {NORMALIZED_KEYS[key]}" if key in NORMALIZED_KEYS else ""))
     return 1 if any(v.kind != "PASS" for vs in results.values() for v in vs) else 0
