@@ -1267,6 +1267,7 @@ mod tests {
             compact_failure: std::sync::Arc::default(),
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
+            split_settle: std::sync::Arc::default(),
         }
     }
 

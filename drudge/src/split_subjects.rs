@@ -63,6 +63,32 @@ pub struct Merged {
     pub owner_held: Vec<String>,
 }
 
+/// The 202 body once this process settles the merge itself: what the Python door answered, with
+/// `remaining_variants` null (the recount comes after the reread) and `sync` started.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Settled {
+    pub subject: String,
+    pub deleted_rows: u64,
+    pub reread_notes: u64,
+    pub remaining_variants: Option<u64>,
+    pub owner_held: Vec<String>,
+    pub sync: &'static str,
+}
+
+impl Settled {
+    #[must_use]
+    pub fn of(merged: &Merged) -> Self {
+        Self {
+            subject: merged.subject.clone(),
+            deleted_rows: merged.deleted_rows,
+            reread_notes: merged.reread_notes,
+            remaining_variants: None,
+            owner_held: merged.owner_held.clone(),
+            sync: "started",
+        }
+    }
+}
+
 pub const DELETE_SQL: &str =
     "delete from claim where subject = any($1) and source_path = any($2) and superseded_at is null";
 pub const BLANK_SHA_SQL: &str = "update document set sha = '' where source_path = any($1)";
