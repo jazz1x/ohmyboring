@@ -31,6 +31,7 @@ pub mod retention;
 pub mod retrieve;
 pub mod rules;
 pub mod serve;
+pub mod slice_history;
 pub mod split_reread;
 pub mod split_subjects;
 pub mod steward;
