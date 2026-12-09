@@ -1916,14 +1916,53 @@ pub async fn run(store: Option<Store>, llm: Llm, cfg: config::BoringConfig) -> R
 
     let router = build_router(state);
 
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
-    eprintln!("[serve] listening on {addr}");
+    // One router on every address: the engine answers 7700 and, with the Python door retired
+    // (C-PORT-S4), the client port 7710 too — `BORING_HTTP_ADDR=0.0.0.0:7700,0.0.0.0:7710`.
+    let addrs = split_listen_addrs(&addr);
+    anyhow::ensure!(
+        !addrs.is_empty(),
+        "BORING_HTTP_ADDR names no address: {addr:?}"
+    );
+    let mut servers = tokio::task::JoinSet::new();
+    for one in addrs {
+        let listener = tokio::net::TcpListener::bind(one)
+            .await
+            .map_err(|e| anyhow::anyhow!("bind {one}: {e}"))?;
+        eprintln!("[serve] listening on {one}");
+        let app = router.clone();
+        servers.spawn(async move { axum::serve(listener, app).await });
+    }
+    match servers.join_next().await {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(e))) => Err(anyhow::anyhow!("axum serve: {e}")),
+        Some(Err(e)) => Err(anyhow::anyhow!("axum serve task: {e}")),
+    }
+}
 
-    axum::serve(listener, router)
-        .await
-        .map_err(|e| anyhow::anyhow!("axum serve: {e}"))
+/// `BORING_HTTP_ADDR` is one address or a comma-separated list; blanks between commas are skipped.
+fn split_listen_addrs(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|one| !one.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod listen_addr_tests {
+    use super::split_listen_addrs;
+
+    #[test]
+    fn one_address_stays_one() {
+        assert_eq!(split_listen_addrs("0.0.0.0:7700"), ["0.0.0.0:7700"]);
+    }
+
+    #[test]
+    fn a_list_binds_every_address() {
+        assert_eq!(
+            split_listen_addrs("0.0.0.0:7700, 0.0.0.0:7710,"),
+            ["0.0.0.0:7700", "0.0.0.0:7710"]
+        );
+    }
 }
 
 /// Fill the remember duplicate-gate index in the background so startup is not blocked; a

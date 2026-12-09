@@ -1,4 +1,4 @@
-.PHONY: help up down build logs agent-logs events events-replay ask sync remember collect distill-now smoke e2e doctor status readiness heal verify-llm door-build door-up engine-up maintenance maintenance-install maintenance-uninstall maintenance-status steward steward-fix vault-cleanup-check vault-cleanup-fix retention retention-apply backup-db restore-db backup-surreal restore-surreal compact models ollama hermes-build guard quality test-db test-db-upgrade self-verify-check deny eval bench-llm psql reset secretary card door
+.PHONY: help up down build logs agent-logs events events-replay ask sync remember collect distill-now smoke e2e doctor status readiness heal verify-llm engine-up maintenance maintenance-install maintenance-uninstall maintenance-status steward steward-fix vault-cleanup-check vault-cleanup-fix retention retention-apply backup-db restore-db backup-surreal restore-surreal compact models ollama hermes-build guard quality test-db test-db-upgrade self-verify-check deny eval bench-llm psql reset secretary card door
 
 # Some Docker Desktop installs have a broken `docker compose` plugin while the
 # standalone `docker-compose` binary works. Fall back transparently.
@@ -38,8 +38,8 @@ down: ## Stop the whole stack, including Postgres when vector mode was used (kee
 	  *) $(COMPOSE) down ;; \
 	esac
 
-build: ## Build the compose images (boring-drudge + boring-door) and the host CLI binary (doctor checks the engine build_sha and the host CLI stamp against the checkout)
-	BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null || true) $(COMPOSE) build boring-drudge boring-door
+build: ## Build the compose image (boring-drudge) and the host CLI binary (doctor checks the engine build_sha and the host CLI stamp against the checkout)
+	BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null || true) $(COMPOSE) build boring-drudge
 	cd drudge && cargo build --release
 
 logs: ## engine logs
@@ -60,19 +60,8 @@ secretary: ## Answer @mentions in Slack from memory (Socket Mode; needs SLACK_AP
 card: ## Send the morning proposal card to Slack (needs SLACK_BOT_TOKEN/SLACK_CARD_CHANNEL/BORING_DOOR_URL in .env; buttons are answered by the hermes plugin)
 	set -a; . ./.env; set +a; uv run --locked python agents/slack/card.py
 
-door: ## The door — served by the boring-door container at 127.0.0.1:7710; this runs the same app on the host (DOOR_PORT, default 7710)
+door: ## ROLLBACK ONLY — the Python door is retired (the engine answers 7710 itself); this runs the old app on the host (DOOR_PORT, default 7710 — stop the engine's 7710 first)
 	set -a; . ./.env 2>/dev/null || true; set +a; uvicorn agents.door.door:app --host 127.0.0.1 --port $${DOOR_PORT:-7710}
-
-door-build: ## Build only the boring-door image (never touches the engine)
-	BUILD_SHA=$$(git rev-parse HEAD 2>/dev/null || true) $(COMPOSE) build boring-door
-
-door-up: ## Start only the boring-door container (--no-deps; never recreates the engine)
-	@# A worktree made compose take itself as the project dir: no .env, empty /vault and /config (10-27, 1m53s live).
-	@# The canonical checkout is the parent of git's common dir; empty output stops here (no CURDIR fallback).
-	gd=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); \
-	test -n "$$gd" || { echo "door-up: cannot find the canonical checkout (git common dir empty)" >&2; exit 1; }; \
-	canon=$$(dirname "$$gd"); \
-	$(COMPOSE) -f docker-compose.yml --project-directory "$$canon" --env-file "$$canon/.env" up -d --no-deps --no-build boring-door
 
 engine-up: ## Start only the engine container (boring-drudge) from a worktree, on the canonical checkout's compose project
 	gd=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); \
