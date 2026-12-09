@@ -14,7 +14,8 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::store::Store;
 
@@ -176,42 +177,85 @@ fn rfc3339(at: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339()
 }
 
-/// One key's history: per run `n`, `a`, `total`, `b` (= the next run's `a`; the last run is
-/// 「아직」), `closed`, `ledger`.
-fn history_of(runs: &[&Run]) -> Vec<Value> {
+/// The tool's answer. Field order is the Python dict's insertion order: the door writes the text
+/// with `json.dumps` (no `sort_keys`), and a `serde_json::Value` would sort the keys.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SlicePayload {
+    pub key: String,
+    pub runs: Vec<RunOut>,
+    pub ledger_without_slice_claim: LedgerGap,
+    pub single_run_keys: Vec<String>,
+}
+
+/// One run of the history: `b` is the next run's `a`; the last run is 「아직」.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunOut {
+    pub n: usize,
+    pub a: Value,
+    pub total: Value,
+    pub b: Value,
+    pub closed: bool,
+    pub ledger: Option<u64>,
+    pub valid_from: String,
+    pub superseded: bool,
+    pub source_path: String,
+    pub value: String,
+}
+
+/// (가) ledger lines in range that no slice run claim cites / lines in range.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum LedgerGap {
+    Measured {
+        uncited: usize,
+        in_range: i64,
+        uncited_lines: Vec<i64>,
+    },
+    /// No range given: not measured.
+    Unmeasured {
+        uncited: &'static str,
+        in_range: &'static str,
+        reason: &'static str,
+    },
+}
+
+fn history_of(runs: &[&Run]) -> Vec<RunOut> {
     runs.iter()
         .enumerate()
-        .map(|(i, run)| {
-            json!({
-                "n": i + 1,
-                "a": a_of(run.end),
-                "total": total_of(run.end),
-                "b": runs.get(i + 1).map_or_else(|| json!(NOT_YET), |next| a_of(next.end)),
-                "closed": run.closed,
-                "ledger": run.ledger,
-                "valid_from": rfc3339(run.valid_from),
-                "superseded": run.superseded,
-                "source_path": run.source_path,
-                "value": run.raw,
-            })
+        .map(|(i, run)| RunOut {
+            n: i + 1,
+            a: a_of(run.end),
+            total: total_of(run.end),
+            b: runs
+                .get(i + 1)
+                .map_or_else(|| json!(NOT_YET), |next| a_of(next.end)),
+            closed: run.closed,
+            ledger: run.ledger,
+            valid_from: rfc3339(run.valid_from),
+            superseded: run.superseded,
+            source_path: run.source_path.clone(),
+            value: run.raw.clone(),
         })
         .collect()
 }
 
-/// (가) ledger lines in range that no slice run claim cites / lines in range. No range: not measured.
-fn ledger_gap_of(runs: &[Run], range: Option<(i64, i64)>) -> Value {
+fn ledger_gap_of(runs: &[Run], range: Option<(i64, i64)>) -> LedgerGap {
     let Some((lo, hi)) = range else {
-        return json!({
-            "uncited": "unmeasured",
-            "in_range": "unmeasured",
-            "reason": "ledger_from/ledger_to not given",
-        });
+        return LedgerGap::Unmeasured {
+            uncited: "unmeasured",
+            in_range: "unmeasured",
+            reason: "ledger_from/ledger_to not given",
+        };
     };
     let cited: std::collections::HashSet<u64> = runs.iter().filter_map(|r| r.ledger).collect();
     let missing: Vec<i64> = (lo..=hi)
         .filter(|n| u64::try_from(*n).is_ok_and(|n| !cited.contains(&n)))
         .collect();
-    json!({"uncited": missing.len(), "in_range": hi - lo + 1, "uncited_lines": missing})
+    LedgerGap::Measured {
+        uncited: missing.len(),
+        in_range: hi - lo + 1,
+        uncited_lines: missing,
+    }
 }
 
 /// (나) `slice/*` keys with exactly one run — the typo detector.
@@ -230,7 +274,7 @@ fn single_run_keys_of(runs: &[Run]) -> Vec<String> {
 /// The answer over the rows the store returned. Order is fixed here, not by the store: subject
 /// in byte order (pg's `COLLATE "C"`), then `valid_from`, then `source_path` in byte order.
 #[must_use]
-pub fn payload_of(args: &SliceArgs, rows: Vec<SliceRunRow>) -> Value {
+pub fn payload_of(args: &SliceArgs, rows: Vec<SliceRunRow>) -> SlicePayload {
     let mut runs: Vec<Run> = rows.into_iter().map(run_of).collect();
     runs.sort_by(|a, b| {
         a.subject
@@ -239,18 +283,12 @@ pub fn payload_of(args: &SliceArgs, rows: Vec<SliceRunRow>) -> Value {
             .then(a.source_path.cmp(&b.source_path))
     });
     let own: Vec<&Run> = runs.iter().filter(|r| r.subject == args.key).collect();
-    let mut out = Map::new();
-    out.insert("key".to_owned(), json!(args.key));
-    out.insert("runs".to_owned(), Value::Array(history_of(&own)));
-    out.insert(
-        "ledger_without_slice_claim".to_owned(),
-        ledger_gap_of(&runs, args.ledger_range),
-    );
-    out.insert(
-        "single_run_keys".to_owned(),
-        json!(single_run_keys_of(&runs)),
-    );
-    Value::Object(out)
+    SlicePayload {
+        key: args.key.clone(),
+        runs: history_of(&own),
+        ledger_without_slice_claim: ledger_gap_of(&runs, args.ledger_range),
+        single_run_keys: single_run_keys_of(&runs),
+    }
 }
 
 /// Read every `slice/*` run claim the origin policy shows, and answer.
@@ -261,7 +299,7 @@ pub async fn answer(
     store: &Store,
     args: &SliceArgs,
     exclude_origins: &[String],
-) -> Result<Value, SliceError> {
+) -> Result<SlicePayload, SliceError> {
     let rows = store.slice_run_rows(exclude_origins).await?;
     Ok(payload_of(args, rows))
 }
@@ -323,7 +361,7 @@ mod tests {
             key: "slice/x".to_owned(),
             ledger_range: Some((1, 4)),
         };
-        let out = payload_of(&args, rows);
+        let out = serde_json::to_value(payload_of(&args, rows)).unwrap();
         let runs = out["runs"].as_array().unwrap();
         assert_eq!(runs[0]["b"], json!("unmeasured"));
         assert_eq!(runs[1]["b"], json!(4));

@@ -845,7 +845,7 @@ async fn dispatch(
         "stalled" => ToolOut::Structured(mcp_stalled(s, args).await?),
         "recurrences" => ToolOut::Structured(mcp_recurrences(s, args).await?),
         "verdict" => ToolOut::Structured(mcp_verdict(s, args).await?),
-        "slice_history" => ToolOut::Structured(mcp_slice_history(s, args).await?),
+        "slice_history" => mcp_slice_history(s, args).await?,
         "gap" => mcp_gap(s, args).await?,
         other => return Err(ToolCallError::UnknownTool(other.to_owned())),
     })
@@ -1409,15 +1409,21 @@ async fn mcp_entity(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, S
         })
 }
 
-async fn mcp_slice_history(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, String)> {
+/// `Ordered`: the door wrote this text in the Python dict's key order.
+async fn mcp_slice_history(s: &AppState, args: Option<&Value>) -> Result<ToolOut, (i32, String)> {
     let parsed = crate::slice_history::parse_args(args).map_err(|e| (-32602_i32, e.to_string()))?;
     let store = s.store.as_ref().ok_or_else(vec_off_rpc)?;
-    crate::slice_history::answer(store, &parsed, &s.cfg.origins_excluded_by_policy())
+    let payload = crate::slice_history::answer(store, &parsed, &s.cfg.origins_excluded_by_policy())
         .await
         .map_err(|e| match e {
             crate::slice_history::SliceError::BadInput(m) => (-32602_i32, m),
             crate::slice_history::SliceError::Store(_) => (-32603_i32, e.to_string()),
-        })
+        })?;
+    let text =
+        serde_json::to_string(&payload).map_err(|e| (-32603_i32, format!("slice_history: {e}")))?;
+    let value =
+        serde_json::to_value(&payload).map_err(|e| (-32603_i32, format!("slice_history: {e}")))?;
+    Ok(ToolOut::Ordered(text, value))
 }
 
 async fn mcp_corpus_status(s: &AppState) -> Result<Value, (i32, String)> {

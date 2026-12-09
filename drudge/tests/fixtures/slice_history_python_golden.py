@@ -89,7 +89,10 @@ def answer(args: dict, rows: list[tuple]) -> dict:
             return {"args": args, "reject": rejected.message}
         case Ok(parsed):
             runs = [sh.run_of((r[0], r[2], when(r[3]), r[4], r[5])) for r in visible(rows)]
-            return {"args": args, "expect": sh.payload_of(parsed, runs)}
+            payload = sh.payload_of(parsed, runs)
+            # the bytes the door puts in content[0].text (agents/door/door.py `_mcp_result`)
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            return {"args": args, "expect": payload, "text": text}
 
 
 golden = {

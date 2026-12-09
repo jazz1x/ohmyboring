@@ -100,18 +100,36 @@ async fn seed(pg: &Store, db: &tokio_postgres::Client, rows: &[Value]) {
 
 /// What the tool gives for `args`: the payload, or the refusal text.
 async fn ask(store: &Store, args: &Value, exclude: &[String]) -> Result<Value, String> {
+    Ok(serde_json::to_value(ask_text(store, args, exclude).await?.0).unwrap())
+}
+
+/// The payload and the text the MCP answer carries (`content[0].text`).
+async fn ask_text(
+    store: &Store,
+    args: &Value,
+    exclude: &[String],
+) -> Result<(drudge::slice_history::SlicePayload, String), String> {
     let parsed = parse_args(Some(args)).map_err(|e| e.to_string())?;
-    Ok(answer(store, &parsed, exclude).await.unwrap())
+    let payload = answer(store, &parsed, exclude).await.unwrap();
+    let text = serde_json::to_string(&payload).unwrap();
+    Ok((payload, text))
 }
 
 async fn check(label: &str, store: &Store, cases: &Value, exclude: &[String]) -> usize {
     let mut checked = 0;
     for case in cases.as_array().unwrap() {
         let args = &case["args"];
-        let got = ask(store, args, exclude).await;
+        let got = ask_text(store, args, exclude).await;
         match (case.get("expect"), case.get("reject")) {
             (Some(expect), None) => {
-                assert_eq!(got.as_ref().unwrap(), expect, "{label} {args}");
+                let (payload, text) = got.as_ref().unwrap();
+                assert_eq!(
+                    &serde_json::to_value(payload).unwrap(),
+                    expect,
+                    "{label} {args}"
+                );
+                // the door's text is `json.dumps(payload, ensure_ascii=False, separators=(",", ":"))`
+                assert_eq!(text, case["text"].as_str().unwrap(), "{label} text {args}");
             }
             (None, Some(reject)) => {
                 assert_eq!(got.unwrap_err(), reject.as_str().unwrap(), "{label} {args}");
