@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use drudge::{
-    ask, audit, code_index, config, entity_apply, frontmatter, graph, ingest, llm, retention,
-    retrieve, serve, steward, store, vault, vector::VectorIndex,
+    ask, audit, code_index, config, entity_apply, frontmatter, graph, ingest, label_judge, llm,
+    retention, retrieve, serve, steward, store, vault, vector::VectorIndex,
 };
 use std::path::PathBuf;
 
@@ -111,6 +111,29 @@ enum Cmd {
         /// with --fix: skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+        /// print the folder-name check line instead (`-` = checkout roots not configured, empty =
+        /// no split, else `project(n)→repo/repo, …`); non-zero exit when the scan itself failed
+        #[arg(long, conflicts_with_all = ["fix", "yes"])]
+        folder_splits: bool,
+        /// with --folder-splits: colon-separated checkout roots (default: boring.json checkout_roots)
+        #[arg(long, requires = "folder_splits")]
+        checkout_roots: Option<String>,
+    },
+    /// Ask the local model whether each injected recall hit would have helped and store the
+    /// verdicts through the door (replaces `scripts/label-recall.py --judge`)
+    LabelJudge {
+        /// queries to sample
+        #[arg(long, default_value_t = 5)]
+        queries: i64,
+        /// hits per query
+        #[arg(long, default_value_t = 3)]
+        hits: i64,
+        /// query_log rows to scan
+        #[arg(long, default_value_t = 200)]
+        scan: i64,
+        /// judge but store nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Add the concepts a model picked (JSONL {source_path, picked:[slug]}) to each note's
     /// frontmatter `concepts:`, recording them under `concepts_proposed:`. The next sync reads the
@@ -347,9 +370,39 @@ async fn main() -> Result<()> {
             let policy = retention::Policy::from_env(&|name| std::env::var(name).ok());
             return retention::run(&places, &policy, retention::Mode { apply, yes });
         }
-        Cmd::Steward { vault, fix, yes } => {
+        Cmd::Steward {
+            vault,
+            fix,
+            yes,
+            folder_splits,
+            checkout_roots,
+        } => {
             let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
+            if folder_splits {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let roots = steward::checkout_roots(&cfg, checkout_roots.as_deref(), &home);
+                println!(
+                    "{}",
+                    steward::folder_splits_line(&cfg, &wiki, roots.as_deref())?
+                );
+                return Ok(());
+            }
             return steward::run(&cfg, &wiki, steward::Mode { fix, yes });
+        }
+        Cmd::LabelJudge {
+            queries,
+            hits,
+            scan,
+            dry_run,
+        } => {
+            let args = label_judge::Args {
+                queries,
+                hits,
+                scan,
+                dry_run,
+            };
+            let code = label_judge::run(args, &cfg, &drudge::hook::Env::from_process()).await?;
+            std::process::exit(code);
         }
         Cmd::EntityApply {
             picks,
@@ -652,6 +705,7 @@ async fn main() -> Result<()> {
         | Cmd::CodeStatus { .. }
         | Cmd::Retention { .. }
         | Cmd::Steward { .. }
+        | Cmd::LabelJudge { .. }
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }

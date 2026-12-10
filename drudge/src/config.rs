@@ -76,6 +76,9 @@ pub struct BoringConfig {
     pub collect: CollectConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hermes_cron_jobs: Option<serde_json::Value>,
+    /// Raw boring.json `checkout_roots`; read through [`BoringConfig::checkout_roots`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_roots: Option<serde_json::Value>,
 }
 
 impl Default for BoringConfig {
@@ -94,6 +97,7 @@ impl Default for BoringConfig {
             vector: VectorConfig::default(),
             collect: CollectConfig::default(),
             hermes_cron_jobs: None,
+            checkout_roots: None,
         }
     }
 }
@@ -1193,6 +1197,23 @@ impl BoringConfig {
             }
         }
         out
+    }
+
+    /// `boring_config.checkout_roots()`: `None` = not configured (not a list), which callers
+    /// report as "not scanned", never as zero findings. Blank and non-string entries are dropped.
+    #[must_use]
+    pub fn checkout_roots(&self, home: &str) -> Option<Vec<String>> {
+        let serde_json::Value::Array(items) = self.checkout_roots.as_ref()? else {
+            return None;
+        };
+        Some(
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|r| !r.trim().is_empty())
+                .map(|r| expand_tilde(r, home))
+                .collect(),
+        )
     }
 
     pub fn canonical_repo(&self, raw_repo: &str) -> String {
