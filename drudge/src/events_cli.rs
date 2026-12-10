@@ -199,11 +199,9 @@ pub fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
 
 // ───────────────────────── the engine read ─────────────────────────
 
+/// Already vetted by `recent_resolution_failures`, so a bad value cannot reach the fallback.
 fn timeout(env: &Env) -> Duration {
-    env.nonempty("BORING_EVENT_SINK_TIMEOUT")
-        .and_then(|raw| strip(raw).parse::<f64>().ok())
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .map_or(Duration::from_millis(500), Duration::from_secs_f64)
+    events::sink_timeout(env).map_or(Duration::from_millis(500), Duration::from_secs_f64)
 }
 
 /// `events._normalize_engine_event`.
@@ -354,6 +352,11 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
     let Some(cutoff) = Span::try_hours(hours).and_then(|s| Utc::now().checked_sub_signed(s)) else {
         return crash("hours out of range");
     };
+    if events::sink_url(env).is_some()
+        && let Err(e) = events::sink_timeout(env)
+    {
+        return crash(&e);
+    }
     let mut out = Outcome::default();
     let rows = match fetch_engine_events(env, 1000, "distill_resolution", &mut out).await {
         Some(rows) => rows,

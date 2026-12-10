@@ -143,6 +143,11 @@ SH
 
     cat >"$fakebin/python3" <<'SH'
 #!/bin/sh
+# A python3 that doctor (or a hook it replays) runs directly, not through the uv fake, is logged
+# to the same file as the uv calls, so the exact-list assertion sees it too.
+if [ -n "${DOCTOR_UV_CALLS:-}" ] && [ -z "${DOCTOR_VIA_UV:-}" ]; then
+    printf 'python3 %s\n' "$(basename "${1:-}")" >>"$DOCTOR_UV_CALLS"
+fi
 case "${1:-}" in
   */uptake_core.py)
     # doctor asks the ledger whether one prompt was recorded twice — a hook that fires twice
@@ -283,7 +288,7 @@ if [ -n "${DOCTOR_UV_CALLS:-}" ]; then
     done
     printf '%s\n' "$line" >>"$DOCTOR_UV_CALLS"
 fi
-exec python3 "$@"
+DOCTOR_VIA_UV=1 exec python3 "$@"
 SH
 
     chmod +x "$fakebin/curl" "$fakebin/docker" "$fakebin/jq" "$fakebin/python3" "$fakebin/uv"
@@ -420,6 +425,7 @@ run_strict() {
     DOCTOR_AGENT_MOUNTS="${DOCTOR_AGENT_MOUNTS:-}" \
     DOCTOR_AGENT_INSPECT_FAIL="${DOCTOR_AGENT_INSPECT_FAIL:-0}" \
     DOCTOR_UV_CALLS="$case_dir/uv.calls" \
+    BORING_EVENT_LOG="$case_dir/home/.cache/oh-my-boring/events.ndjson" \
     PATH="$TMP/fakebin:$PATH" \
     sh "${DOCTOR_SH:-$ROOT/scripts/doctor.sh}" --strict >"$out" 2>&1
 }
@@ -1911,25 +1917,52 @@ agent_wiring.py --check-registrations
 agent_wiring.py --list-hermes-scripts
 collect-sessions.py --status --strict
 events.py --verdict-spool-loss
+python3 sentinel.py
 uptake-verdict.py --midpoint
 uptake_core.py --duplicate-injections
 uptake_core.py --pipeline-probe
 uptake_core.py --self-check
 uptake_core.py --sensitivity-probe
 LIST
+# The scene needs every moved snippet to run: a hermes home with an enabled morning-card job and
+# today's output file (card-job, card-judge), and an enabled job with three output files
+# (cron-failures judges it). Without it those three print "모름" and never execute.
+make_rp_hermes() { # <hermes-dir>
+    card_id=f1f703aac9b2ec3f
+    night_id=cc33a556631a
+    mkdir -p "$1/cron/output/$card_id" "$1/cron/output/$night_id"
+    printf '{"jobs":[{"id":"%s","name":"morning-card","enabled":true},{"id":"%s","name":"nightly","enabled":true}]}\n' \
+        "$card_id" "$night_id" >"$1/cron/jobs.json"
+    printf '[run-morning-card] ok exit=0 posted_ts=1790550084.910269\n' \
+        >"$1/cron/output/$card_id/$(date +%Y-%m-%d_%H-%M-%S).md"
+    for n in 1 2 3; do
+        printf '# Cron Job: nightly\n\n**Status:** ok\n' >"$1/cron/output/$night_id/2026-12-01_00-00-0$n.md"
+    done
+}
+rp_executed() { # <out> — the three hermes-side moved snippets really ran
+    for want in "✓ morning card: posted at" "✓ hermes jobs: 0 of 1 judged (of 2 enabled)"; do
+        grep -qF "$want" "$1" || {
+            cat "$1"
+            echo "FAIL: the remaining-python scene did not execute its snippets — '$want' missing" >&2
+            exit 1
+        }
+    done
+}
 make_case "$TMP/rp" yes
 printf '#!/bin/sh\n' >"$TMP/rp/boring/scripts/uptake-verdict.py"
-( run_strict "$TMP/rp" "$TMP/rp.out" ) || {
+make_rp_hermes "$TMP/rp/hermes"
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/rp" "$TMP/rp.out" ) || {
     cat "$TMP/rp.out"
     echo "FAIL: the remaining-python scene must itself be a passing strict run" >&2
     exit 1
 }
+rp_executed "$TMP/rp.out"
 LC_ALL=C sort "$TMP/rp/uv.calls" >"$TMP/rp.calls.sorted"
 if ! diff "$TMP/remaining_python.txt" "$TMP/rp.calls.sorted"; then
     echo "FAIL: strict doctor's uv/python calls differ from the contract's remaining_python (diff above: < expected, > ran)" >&2
     exit 1
 fi
-echo "ok - strict doctor runs exactly the 9 remaining Python calls through uv"
+echo "ok - strict doctor runs exactly the 9 remaining uv calls plus the sentinel, with every snippet executed"
 
 # Violation: one call moved back to Python must show up in that list (the assertion can go red).
 mkdir -p "$TMP/mut"
@@ -1942,7 +1975,7 @@ cmp -s "$ROOT/scripts/doctor.sh" "$TMP/mut/doctor.sh" && {
 }
 make_case "$TMP/rp-mut" yes
 printf '#!/bin/sh\n' >"$TMP/rp-mut/boring/scripts/uptake-verdict.py"
-( DOCTOR_SH="$TMP/mut/doctor.sh" run_strict "$TMP/rp-mut" "$TMP/rp-mut.out" ) || true
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" DOCTOR_SH="$TMP/mut/doctor.sh" run_strict "$TMP/rp-mut" "$TMP/rp-mut.out" ) || true
 LC_ALL=C sort "$TMP/rp-mut/uv.calls" >"$TMP/rp-mut.calls.sorted"
 if diff "$TMP/remaining_python.txt" "$TMP/rp-mut.calls.sorted" >/dev/null; then
     echo "FAIL: a stale-gates call moved back to Python still matched the remaining_python list" >&2

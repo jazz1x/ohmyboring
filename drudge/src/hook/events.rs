@@ -213,21 +213,17 @@ fn append_line(path: &str, row: &J) -> std::io::Result<()> {
 }
 
 /// POST the row to the sink; `false` when it did not land (and one stderr line says why).
-async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
+async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> std::io::Result<bool> {
     let Some(url) = sink_url(env) else {
-        return false;
+        return Ok(false);
     };
-    let timeout = env
-        .nonempty("BORING_EVENT_SINK_TIMEOUT")
-        .and_then(|raw| pyfmt::strip(raw).parse::<f64>().ok())
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .unwrap_or(0.5);
+    let timeout = sink_timeout(env).map_err(std::io::Error::other)?;
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs_f64(timeout))
         .read_timeout(Duration::from_secs_f64(timeout))
         .build()
     else {
-        return false;
+        return Ok(false);
     };
     let sent = client
         .post(&url)
@@ -235,7 +231,7 @@ async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
         .body(dumps(row, false, false))
         .send()
         .await;
-    match sent {
+    Ok(match sent {
         Ok(r) if r.status().is_success() => true,
         Ok(r) => {
             out.warn(&format!(
@@ -249,7 +245,24 @@ async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
             out.warn(&format!("[event-log] DB sink failed: {e}"));
             false
         }
-    }
+    })
+}
+
+/// `float(os.environ.get("BORING_EVENT_SINK_TIMEOUT") or "0.5")`: text that is not a number is the
+/// `ValueError` Python raises there; a number that cannot be a timeout falls back to 0.5.
+pub(crate) fn sink_timeout(env: &Env) -> Result<f64, String> {
+    let Some(raw) = env.nonempty("BORING_EVENT_SINK_TIMEOUT") else {
+        return Ok(0.5);
+    };
+    let text = pyfmt::strip(raw);
+    let parsed = text
+        .parse::<f64>()
+        .map_err(|_| format!("ValueError: could not convert string to float: '{raw}'"))?;
+    Ok(if parsed.is_finite() && parsed > 0.0 {
+        parsed
+    } else {
+        0.5
+    })
 }
 
 /// `events.try_append_event(component, event, status, **fields)` — never raises, never costs the
@@ -291,7 +304,7 @@ pub async fn append(
         return append_line(&target, &row);
     }
     let db_enabled = sink_url(env).is_some();
-    let stored = store_in_engine(env, &row, out).await;
+    let stored = store_in_engine(env, &row, out).await?;
     let mode = spool_mode(env, db_enabled);
     if mode == "always" || (mode == "on_failure" && !stored) {
         return append_line(&spool_path(env), &row);

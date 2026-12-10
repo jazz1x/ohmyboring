@@ -424,6 +424,26 @@ async fn record_writes_the_row_events_py_writes() {
             "db-engine-takes-it",
             record_spec(&["k=v", "n=2"], &[("BORING_EVENT_SINK", "db")]),
         ),
+        (
+            "malformed-sink-timeout-is-a-value-error-on-db",
+            record_spec(
+                &["k=v"],
+                &[
+                    ("BORING_EVENT_SINK", "db"),
+                    ("BORING_EVENT_SINK_TIMEOUT", "soon"),
+                ],
+            ),
+        ),
+        (
+            "malformed-sink-timeout-is-never-read-on-spool",
+            record_spec(
+                &["k=v"],
+                &[
+                    ("BORING_EVENT_SINK", "spool"),
+                    ("BORING_EVENT_SINK_TIMEOUT", "soon"),
+                ],
+            ),
+        ),
         ("db-engine-refuses-500-spools-it", down_500),
         ("both-posts-and-spools", record_spec(&["k=v"], &both)),
         (
@@ -593,6 +613,14 @@ async fn recent_resolution_failures_read_like_events_py() {
     naive_ts["ts"] = json!(ago(1.0).replace("+00:00", ""));
 
     let cases: Vec<(&str, Spec)> = vec![
+        (
+            "malformed-sink-timeout-is-a-value-error-on-the-engine-read",
+            resolution_spec(&[], &[failing("s1", 1.0)], true, &[("BORING_EVENT_SINK_TIMEOUT", "soon")]),
+        ),
+        (
+            "malformed-sink-timeout-is-never-read-on-the-spool",
+            resolution_spec(&[], &[failing("s1", 1.0)], false, &[("BORING_EVENT_SINK_TIMEOUT", "soon")]),
+        ),
         ("engine-no-rows-zero", resolution_spec(&[], &[], true, &[])),
         ("spool-no-file-zero", resolution_spec(&[], &[], false, &[])),
         ("engine-one-failure", resolution_spec(&[], &[failing("s1", 1.0)], true, &[])),
