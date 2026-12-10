@@ -72,6 +72,20 @@ fi
 # `compose exec … drudge audit` is doctor's config probe: it asks the RUNNING binary to parse the
 # config on disk, because a config written for a newer binary is invisible until a restart turns
 # it into a crash loop.
+# (d5f) `compose exec -T boring-postgres psql … -f -` is the graph A·B query. DOCTOR_FAKE_GRAPH_AB
+# is its one-row answer; `fail` makes psql fail the way a down database does.
+if [ "${1:-}" = compose ] && [ "${2:-}" = exec ] && [ "${4:-}" = boring-postgres ]; then
+    cat >/dev/null
+    if [ "${DOCTOR_FAKE_GRAPH_AB:-}" = fail ]; then
+        # The shape psql prints under ON_ERROR_STOP: reason first, then LINE n: and a caret.
+        echo 'ERROR:  relation "edge" does not exist' >&2
+        echo 'LINE 9:     select e.src, e.dst from edge e join notes n on n.id = e.src' >&2
+        echo '                                     ^' >&2
+        exit 3
+    fi
+    printf '%s\n' "${DOCTOR_FAKE_GRAPH_AB:-100|80|50|20}"
+    exit 0
+fi
 if [ "${1:-}" = compose ] && [ "${2:-}" = exec ]; then
     if [ "${DOCTOR_CONFIG_UNREADABLE:-0}" = 1 ]; then
         echo "Error: deserialize boring.json" >&2
@@ -414,6 +428,12 @@ esac
 grep -q "✓ SessionEnd hook delivers its stdin to distill-session.py" "$TMP/pass.out" || {
     cat "$TMP/pass.out"
     echo "FAIL: the healthy case must say the SessionEnd payload is delivered" >&2
+    exit 1
+}
+# (d5f) control: the healthy case prints both yardsticks with numerator and denominator.
+grep -q "✓ graph A linked by a shared concept 80/100 notes (80.0%) · B concepts on one note 20/50 concepts (40.0%, lower is better)" "$TMP/pass.out" || {
+    cat "$TMP/pass.out"
+    echo "FAIL: the healthy case must print graph A and B with their denominators" >&2
     exit 1
 }
 
@@ -1617,6 +1637,53 @@ fi
   grep -q "✗ door /health 200 (http://127.0.0.1:7710) but body differs from engine" "$TMP/door-body-drift.out" || {
       cat "$TMP/door-body-drift.out"
       echo "FAIL: the diverged body must be named as a failure" >&2
+      exit 1
+  } ) || exit 1
+
+# (d5f) graph A·B: a value is never red, a missing value always is (query failed, answer not four
+# counts, a denominator of 0, or backend=surreal where pg no longer holds the edges).
+graph_cannot_measure() {
+    graph_dir="$TMP/graph-$1"
+    ( make_case "$graph_dir" yes
+      if ( DOCTOR_FAKE_GRAPH_AB="$2" run_strict "$graph_dir" "$graph_dir.out" ); then
+          cat "$graph_dir.out"
+          echo "FAIL: graph answer '$2' must fail strict doctor (cannot measure)" >&2
+          exit 1
+      fi
+      grep -qF "✗ cannot measure graph A·B — $3" "$graph_dir.out" || {
+          cat "$graph_dir.out"
+          echo "FAIL: graph answer '$2' must be named with its reason: $3" >&2
+          exit 1
+      } ) || exit 1
+}
+graph_cannot_measure psql-error fail 'query failed: ERROR:  relation "edge" does not exist'
+graph_cannot_measure not-counts garbage "answer was not notes|linked|concepts|single: garbage"
+graph_cannot_measure no-notes "0|0|0|0" "denominator 0 (notes 0, concepts 0)"
+graph_cannot_measure no-concepts "100|0|0|0" "denominator 0 (notes 100, concepts 0)"
+
+# Control: the worst values (A 0%, B 100%) are still a reading, not a failure.
+( make_case "$TMP/graph-worst" yes
+  if ! ( DOCTOR_FAKE_GRAPH_AB="100|0|50|50" run_strict "$TMP/graph-worst" "$TMP/graph-worst.out" ); then
+      cat "$TMP/graph-worst.out"
+      echo "FAIL: graph values alone must never fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF "✓ graph A linked by a shared concept 0/100 notes (0.0%) · B concepts on one note 50/50 concepts (100.0%, lower is better)" "$TMP/graph-worst.out" || {
+      cat "$TMP/graph-worst.out"
+      echo "FAIL: the worst graph values must still print as a reading" >&2
+      exit 1
+  } ) || exit 1
+
+( make_case "$TMP/graph-surreal" yes
+  printf '{"vector":{"backend":"surreal"}}\n' >"$TMP/graph-surreal/boring/boring.json"
+  if run_strict "$TMP/graph-surreal" "$TMP/graph-surreal.out"; then
+      cat "$TMP/graph-surreal.out"
+      echo "FAIL: backend=surreal must fail strict doctor (graph A·B cannot be read from pg)" >&2
+      exit 1
+  fi
+  grep -qF "✗ cannot measure graph A·B — backend=surreal" "$TMP/graph-surreal.out" || {
+      cat "$TMP/graph-surreal.out"
+      echo "FAIL: backend=surreal must be named as the reason graph A·B is not measured" >&2
       exit 1
   } ) || exit 1
 
