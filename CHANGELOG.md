@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+### Changed
+
+- **doctor 의 이벤트 점검과 인라인 Python 이 drudge 바이너리로 옮겨 간다 (C-PORT-S7-1)** — `doctor.sh` 가 `events.py` 의 `--record`·`--recent-resolution-failures`·`--stale-gates`·`--sink-mode` 와 SessionEnd 명령 찾기·`collect` TTL·morning-card 작업 id·카드 날짜 판정·d7 의 cron·hooks 읽기를 더는 Python 으로 돌리지 않는다. `drudge events …` 와 `drudge doctor-probe …` 가 같은 stdout·종료코드를 낸다. 바이너리가 없거나 옛것이면 그 점검들은 「못 잼」으로 빨갛고 이유(`cargo build --release`)를 한 줄로 한 번 적는다. strict 한 번에 남는 Python 은 `uptake_core.py` 4건·`uptake-verdict.py --midpoint`·`events.py --verdict-spool-loss`·`agent_wiring.py` 2건·codex `--status --strict` 이고 시험이 그 목록을 그대로 단언한다. doctor 이벤트에 `failed_midpoint` 칸이 빠져 있던 것도 채웠다.
+
 ### Fixed
 
 - **긴 세션의 가운데 턴이 증류에 들어간다 (C-DISTILL-CHUNK1)** — claude 훅(12,000자)·hermes 워커의 창 훑기(8,000자)·백스톱(48,000자)이 앞뒤만 남기고 잘라 가운데가 원장에 안 들어갔다. 이제 기록을 통째로 큐에 넣고, 한도를 넘으면 턴 경계에서 조각으로 나눠 조각마다 증류한 뒤 노트 하나로 합친다(주장은 같은 subject/predicate 면 뒤 조각이 이김). 조각마다 하루 지출 한도를 보고, 상한(`BORING_DISTILL_MAX_CHUNKS`, 16)이나 한도에 걸리면 본문 첫 줄에 `조각 n/m 만 증류함` 을 적는다. 한도 이하 기록은 전과 같다. codex 훅의 자르기는 그대로다.
