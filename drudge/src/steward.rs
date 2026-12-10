@@ -167,7 +167,33 @@ impl<'de> serde::Deserialize<'de> for Pairs {
     }
 }
 
-fn parse_note(path: PathBuf, text: &str) -> Result<Option<std::result::Result<Note, String>>> {
+/// How much of a note's frontmatter a caller needs to be well-formed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// `--fix` and the dry run: a `project` or `tags` of the wrong type stops the run.
+    Strict,
+    /// `--folder-splits`: only `project` is read, the way `fm.get("project") or ""` does.
+    Splits,
+}
+
+/// Python truthiness of a YAML value that is not a string.
+fn falsy(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Sequence(s) => s.is_empty(),
+        Value::Mapping(m) => m.is_empty(),
+        Value::Tagged(_) => false,
+    }
+}
+
+fn parse_note(
+    path: PathBuf,
+    text: &str,
+    reading: Reading,
+) -> Result<Option<std::result::Result<Note, String>>> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -186,10 +212,15 @@ fn parse_note(path: PathBuf, text: &str) -> Result<Option<std::result::Result<No
     let project = match map.get("project") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
+        // `fm.get("project") or ""`: a falsy value is no project, only the folder-splits report
+        // reads it that way; a truthy non-string (`project: 123`) crashes Python either way.
+        Some(v) if reading == Reading::Splits && falsy(v) => String::new(),
         Some(_) => bail!("{name}: project is not a string"),
     };
     let tags = match map.get("tags") {
         None | Some(Value::Null) => Vec::new(),
+        // The folder-splits report never looks at tags, and Python does not mind what they are.
+        Some(_) if reading == Reading::Splits => Vec::new(),
         Some(Value::Sequence(items)) => items
             .iter()
             .map(|t| match t {
@@ -210,7 +241,7 @@ fn parse_note(path: PathBuf, text: &str) -> Result<Option<std::result::Result<No
     })))
 }
 
-fn collect(wiki_dir: &Path) -> Result<Collected> {
+fn collect(wiki_dir: &Path, reading: Reading) -> Result<Collected> {
     let mut names: Vec<String> = fs::read_dir(wiki_dir)
         .with_context(|| format!("read {}", wiki_dir.display()))?
         .filter_map(Result::ok)
@@ -229,7 +260,7 @@ fn collect(wiki_dir: &Path) -> Result<Collected> {
         let text = String::from_utf8(bytes)
             .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        match parse_note(path, &text)? {
+        match parse_note(path, &text, reading)? {
             None => {}
             Some(Ok(note)) => out.notes.push(note),
             Some(Err(warning)) => {
@@ -390,7 +421,7 @@ pub fn run(cfg: &BoringConfig, wiki_dir: &Path, mode: Mode) -> Result<()> {
         "wiki directory not found: {}",
         wiki_dir.display()
     );
-    let collected = collect(wiki_dir)?;
+    let collected = collect(wiki_dir, Reading::Strict)?;
     println!("📂 vault/wiki: {}", wiki_dir.display());
     println!("📝 notes scanned: {}\n", collected.notes.len());
     let (to_fix, owner_held) = fix_plan(cfg, &collected.notes);
@@ -550,7 +581,7 @@ pub fn folder_splits_line(
         "wiki directory not found: {}",
         wiki_dir.display()
     );
-    let collected = collect(wiki_dir)?;
+    let collected = collect(wiki_dir, Reading::Splits)?;
     let Some(roots) = roots else {
         return Ok("-".to_owned());
     };

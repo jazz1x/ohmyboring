@@ -121,6 +121,24 @@ fn g2_cases() -> Vec<Value> {
             "seed_project": "seed-dir",
             "extra_notes": ["---\nproject: [unclosed\n---\nbody\n", "no frontmatter at all\n"],
             "repos": [repo("co/seed-dir", "git@h:org/s.git"), repo("co/real", "git@h:org/r.git")]}),
+        // Python reads `fm.get("project") or ""` and never looks at tags here: these notes are
+        // skipped by neither side, and the line still comes out.
+        json!({"name": "tags-a-string-is-fine", "projects": ["alpha-dir"],
+            "config_roots": ["$W/co"],
+            "extra_notes": ["---\nid: x\nproject: alpha-dir\ntags: oops\n---\nbody\n"],
+            "repos": [repo("co/alpha-dir", "git@h:org/alpha.git")]}),
+        json!({"name": "project-false-is-no-project", "projects": ["alpha-dir"],
+            "config_roots": ["$W/co"],
+            "extra_notes": ["---\nid: x\nproject: false\n---\nbody\n",
+                            "---\nid: y\nproject: 0\n---\nbody\n",
+                            "---\nid: z\nproject: []\n---\nbody\n"],
+            "repos": [repo("co/alpha-dir", "git@h:org/alpha.git")]}),
+        // A truthy non-string project crashes Python's report, so the nightly line is "?" there;
+        // the engine must fail the same way.
+        json!({"name": "project-123-fails-on-both-sides", "projects": ["alpha-dir"],
+            "config_roots": ["$W/co"],
+            "extra_notes": ["---\nid: x\nproject: 123\n---\nbody\n"],
+            "repos": [repo("co/alpha-dir", "git@h:org/alpha.git")]}),
         json!({"name": "root-config-not-a-list", "projects": ["alpha"], "config_roots_raw": "oops",
             "repos": [repo("co/alpha-dir", "git@h:org/alpha.git")]}),
         json!({"name": "wiki-missing-fails", "projects": [], "no_wiki": true, "config_roots": ["$W/co"],
@@ -582,6 +600,15 @@ fn g4_cases() -> Vec<Value> {
                         entry(4, "q4", &["/v/wiki/wiki-0002.md"]),
                         entry(3, "q3", &["/v/wiki/wiki-0001.md"])]}),
         ),
+        // The newest query is fully labelled by the llm judge: it must not count toward --queries,
+        // so the older query still gets its turn.
+        with(
+            "fully-labelled-newest-query-does-not-use-the-cap",
+            json!({"args": ["--queries", "1", "--hits", "3"],
+            "labels": [
+            {"query_log_id": 12, "hit_index": 0, "judge": "llm", "verdict": "relevant"},
+            {"query_log_id": 12, "hit_index": 1, "judge": "llm", "verdict": "relevant"}]}),
+        ),
         with(
             "hit-path-without-slash-and-vault-subdir-name",
             json!({
@@ -831,4 +858,108 @@ async fn label_judge_answers_like_label_recall_judge() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     println!("PASS maint parity G4: {} label-judge cases", cases.len());
+}
+
+// ───────────────────── G4: where the judge's LLM is, resolved ─────────────────────
+
+/// `ohmyboring.config.llm_base_url()` in a fresh interpreter with exactly this environment.
+fn python_llm_base_url(world: &Path, pairs: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(python());
+    cmd.args([
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); \
+         from ohmyboring import config; print(config.llm_base_url())",
+    ])
+    .arg(root().join("src"))
+    .env_clear()
+    .env("PATH", std::env::var("PATH").unwrap_or_default())
+    .env("PYTHONDONTWRITEBYTECODE", "1")
+    .envs(pairs.iter().copied())
+    .current_dir(world)
+    .stdin(Stdio::null());
+    let out = cmd.output().expect("start python");
+    assert!(
+        out.status.success(),
+        "python llm_base_url failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// A resolution test, not a request test: with no `BORING_LLM_BASE_URL` and no `llm.base_url` the
+/// answer inside a container is `localhost:11434`, the live model port, which a test must never
+/// call. So both sides are asked where they would go, and the answers are compared.
+#[test]
+fn judge_llm_address_resolves_like_omb_env() {
+    let work = tempfile::tempdir().unwrap();
+    let files: [(&str, Option<Value>); 4] = [
+        ("no-llm-block", None),
+        ("llm-without-base-url", Some(json!({"llm": {"model": "m"}}))),
+        (
+            "base-url-docker-host",
+            Some(json!({"llm": {"base_url": "http://host.docker.internal:1234/v1"}})),
+        ),
+        (
+            "base-url-plain",
+            Some(json!({"llm": {"base_url": "http://example.test:5/v1"}})),
+        ),
+    ];
+    let envs: [(&str, Option<&str>); 3] = [
+        ("env-unset", None),
+        (
+            "env-docker-host",
+            Some("http://host.docker.internal:9999/v1"),
+        ),
+        ("env-plain", Some("http://env.test:7/v1")),
+    ];
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (file_name, file) in &files {
+        let world = work.path().join(file_name);
+        std::fs::create_dir_all(&world).unwrap();
+        let world = world.canonicalize().unwrap();
+        let config = world.join("boring.json");
+        let mut doc = json!({"schema_version": 2});
+        if let Some(extra) = file {
+            doc.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+        }
+        std::fs::write(&config, doc.to_string()).unwrap();
+        let cfg = drudge::config::BoringConfig::load(Some(&config)).unwrap();
+        for container in [false, true] {
+            for (env_name, env_value) in &envs {
+                let mut pairs: Vec<(&str, &str)> = vec![
+                    ("HOME", world.to_str().unwrap()),
+                    ("BORING_CONFIG", config.to_str().unwrap()),
+                ];
+                if container {
+                    pairs.push(("BORING_IN_CONTAINER", "1"));
+                }
+                if let Some(v) = env_value {
+                    pairs.push(("BORING_LLM_BASE_URL", v));
+                }
+                let py = python_llm_base_url(&world, &pairs);
+                let rs = drudge::label_judge::LlmSettings::resolve(
+                    &cfg,
+                    &drudge::hook::Env::from_pairs(&pairs),
+                )
+                .base_url;
+                let label = format!(
+                    "{file_name} / {env_name} / {}",
+                    if container { "container" } else { "host" }
+                );
+                count += 1;
+                if py == rs {
+                    println!("PASS G4 llm-address {label:56} {rs}");
+                } else {
+                    failures.push(format!(
+                        "FAIL G4 llm-address {label}\n  py: {py}\n  rs: {rs}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    println!("PASS maint parity G4 llm-address: {count} resolution cases");
 }

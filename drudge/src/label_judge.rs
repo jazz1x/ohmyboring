@@ -46,6 +46,14 @@ pub struct LlmSettings {
     pub api_key: String,
 }
 
+/// `_boring_llm().get("base_url")`: boring.json read as loose JSON, found the way Python finds
+/// it; unreadable, not an object, or no string there reads as absent.
+fn configured_base_url(env: &Env) -> Option<String> {
+    let path = crate::hook::repo_table::discover_config(env)?;
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    doc.get("llm")?.get("base_url")?.as_str().map(str::to_owned)
+}
+
 impl LlmSettings {
     #[must_use]
     pub fn resolve(cfg: &BoringConfig, env: &Env) -> Self {
@@ -55,11 +63,10 @@ impl LlmSettings {
                 .unwrap_or(default)
                 .to_owned()
         };
-        let mut base_url = pick(
-            "BORING_LLM_BASE_URL",
-            &cfg.llm.base_url,
-            DEFAULT_LLM_BASE_URL,
-        );
+        // `cfg.llm.base_url` is the engine's own default (the in-container host) when the file
+        // says nothing; Python's `_boring_llm().get("base_url")` is empty then, so ask the file.
+        let configured = configured_base_url(env).unwrap_or_default();
+        let mut base_url = pick("BORING_LLM_BASE_URL", &configured, DEFAULT_LLM_BASE_URL);
         if !env.in_container() {
             base_url = base_url.replace("host.docker.internal", "localhost");
         }

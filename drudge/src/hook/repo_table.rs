@@ -127,7 +127,7 @@ fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
 
 /// `boring_config.discover_path()`: `$BORING_CONFIG`, then `$BORING_HOME/boring.json`, then the
 /// boring.json of the checkout the binary sits in.
-fn discover_config(env: &Env) -> Option<PathBuf> {
+pub(crate) fn discover_config(env: &Env) -> Option<PathBuf> {
     let expand = |raw: &str| match raw.strip_prefix("~/") {
         Some(rest) => PathBuf::from(env.under_home(rest)),
         None => PathBuf::from(raw),
