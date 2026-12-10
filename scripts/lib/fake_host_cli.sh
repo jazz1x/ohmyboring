@@ -59,6 +59,8 @@ write_host_cli() {
         printf '%s\n' "$head_body"
         printf '%s\n' ': "${BORING_EVENT_SINK_URL:=http://127.0.0.1:1/events}"'
         printf '%s\n' 'export BORING_EVENT_SINK_URL'
+        # guard.sh exports an isolated log that would swallow the fixture spool's rows.
+        printf '%s\n' 'unset BORING_EVENT_ISOLATED_LOG'
         printf '%s\n' '[ -z "${DOCTOR_EVENT_SINK_MODE:-}" ] || export BORING_EVENT_SINK="$DOCTOR_EVENT_SINK_MODE"'
         printf 'exec "%s" "$@"\n' "$real"
     } >"$dest"
