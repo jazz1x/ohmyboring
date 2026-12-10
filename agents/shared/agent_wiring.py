@@ -1284,7 +1284,8 @@ _REGISTRATION_FILES = (("claude-code", "~/.claude/settings.json"),)
 
 
 def _registered_commands(path: Path):
-    """Every hook command string in a JSON config."""
+    """Every hook (event, command) pair in a JSON config. The event is the key under `hooks`
+    (SessionEnd, PreCompact, ...); a command found outside `hooks` has event ``""``."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -1295,17 +1296,18 @@ def _registered_commands(path: Path):
         return []
     out = []
 
-    def walk(node):
+    def walk(node, event):
         if isinstance(node, dict):
             if isinstance(node.get("command"), str):
-                out.append(node["command"])
-            for value in node.values():
-                walk(value)
+                out.append((event, node["command"]))
+            for key, value in node.items():
+                walk(value, key if node is hooks else event)
         elif isinstance(node, list):
             for value in node:
-                walk(value)
+                walk(value, event)
 
-    walk(data)
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    walk(data, "")
     return out
 
 
@@ -1326,7 +1328,7 @@ def _report_duplicate_registrations():
         drudge_counts: dict[tuple[Path, str], int] = {}
         python_counts: dict[tuple[Path, str], int] = {}
         missing_binaries: set[str] = set()
-        for command in _registered_commands(path):
+        for event, command in _registered_commands(path):
             for root, name in _drudge_hooks(command):
                 key = (root.resolve(), name)
                 drudge_counts[key] = drudge_counts.get(key, 0) + 1
@@ -1365,12 +1367,14 @@ def _report_duplicate_registrations():
                     candidate.resolve().relative_to(home)
                 except ValueError:
                     continue
-                counts[script] = counts.get(script, 0) + 1
-        for script, count in sorted(counts.items()):
+                # Keyed by (event, script): one script under two different events (SessionEnd +
+                # PreCompact) fires once per event, not twice for the same trigger.
+                counts[(event, script)] = counts.get((event, script), 0) + 1
+        for (event, script), count in sorted(counts.items()):
             if count > 1:
                 duplicates += 1
                 print(
-                    f"hook_registered_twice agent={agent_id} count={count} script={script}",
+                    f"hook_registered_twice agent={agent_id} count={count} event={event} script={script}",
                     file=sys.stderr,
                 )
         for (root, name), count in sorted(drudge_counts.items()):

@@ -116,6 +116,17 @@ if [ "${1:-}" = logs ]; then
     echo "INFO ready"
     exit 0
 fi
+# doctor (d7c) asks which host folders the hermes container binds. The default is a real, filled
+# folder of the fixture; DOCTOR_AGENT_MOUNTS replaces it (newline-separated), and
+# DOCTOR_AGENT_INSPECT_FAIL models a daemon that cannot be reached or a container that is gone.
+if [ "${1:-}" = inspect ] && [ "${DOCTOR_AGENT_INSPECT_FAIL:-0}" = 1 ]; then
+    echo "Error: No such object: boring-agent" >&2
+    exit 1
+fi
+if [ "${1:-}" = inspect ]; then
+    printf '%s\n' "${DOCTOR_AGENT_MOUNTS:-$HOME/.claude}"
+    exit 0
+fi
 echo "fake docker: unmodelled call: $*" >&2
 exit 7
 SH
@@ -300,7 +311,7 @@ make_case() {
     home="$case_dir/home"
     boring="$case_dir/boring"
 
-    mkdir -p "$home/.claude" "$home/.cache/boring-distill" "$boring/vault/wiki" "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/adapters" "$boring/scripts"
+    mkdir -p "$home/.claude" "$home/.cache/boring-distill/queue" "$boring/vault/wiki" "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/adapters" "$boring/scripts"
     touch "$boring/agents/codex/collect-sessions.py"
     touch "$boring/src/ohmyboring/adapters/events.py"
     touch "$boring/agents/shared/agent_wiring.py"
@@ -401,7 +412,9 @@ run_strict() {
     BORING_HOME="$case_dir/boring" \
     BORING_URL="http://127.0.0.1:7700" \
     BORING_READINESS_NOTE_MAX_HOURS="${BORING_READINESS_NOTE_MAX_HOURS:-48}" \
-    BORING_HERMES_HOME="$case_dir/hermes.absent" \
+    BORING_HERMES_HOME="${DOCTOR_TEST_HERMES_HOME:-$case_dir/hermes.absent}" \
+    DOCTOR_AGENT_MOUNTS="${DOCTOR_AGENT_MOUNTS:-}" \
+    DOCTOR_AGENT_INSPECT_FAIL="${DOCTOR_AGENT_INSPECT_FAIL:-0}" \
     DOCTOR_EVENT_CALLS="$case_dir/events.calls" \
     PATH="$TMP/fakebin:$PATH" \
     sh "$ROOT/scripts/doctor.sh" --strict >"$out" 2>&1
@@ -948,6 +961,8 @@ JSON
   twice_boring="$TMP/sessionend-named-twice/boring"
   probe_marker="$TMP/sessionend-named-twice/doctor-probe-reached-the-real-script"
   mkdir -p "$twice_boring/hooks"
+  # Both hook commands name this checkout by absolute path, and (d7c) wants those files to exist.
+  touch "$twice_boring/hooks/recall.py"
   cat >"$twice_boring/hooks/distill-session.py" <<PY
 open("$probe_marker", "w").write("the doctor probe ran the real distiller")
 PY
@@ -1686,5 +1701,205 @@ graph_cannot_measure no-concepts "100|0|0|0" "denominator 0 (notes 100, concepts
       echo "FAIL: backend=surreal must be named as the reason graph A·B is not measured" >&2
       exit 1
   } ) || exit 1
+
+# ---- (d7) three alarms for a distill that stops without a sound -------------------------------
+# Each probe gets a control (must stay green and say so) and a mutant (must turn strict doctor red
+# and name the cause). Everything lives under $TMP: a fake HOME, a fake queue, fake cron output, a
+# fake settings.json. The real ~/.hermes, queue and settings are never read; docker is the fake
+# above. POSIX tools only — this file runs on a CI runner that has no rg/fd/sd.
+
+d7_green() { # <label> <case_dir> <needle>
+    if ! run_strict "$2" "$2.out"; then
+        cat "$2.out"
+        echo "FAIL: $1 — the control must keep strict doctor green" >&2
+        exit 1
+    fi
+    grep -qF -- "$3" "$2.out" || {
+        cat "$2.out"
+        echo "FAIL: $1 — the control is green but never says: $3" >&2
+        exit 1
+    }
+    echo "ok - $1: 통제 초록 — $3"
+}
+
+d7_red() { # <label> <case_dir> <needle>
+    if run_strict "$2" "$2.out"; then
+        cat "$2.out"
+        echo "FAIL: $1 — the mutant must turn strict doctor red" >&2
+        exit 1
+    fi
+    grep -qF -- "$3" "$2.out" || {
+        cat "$2.out"
+        echo "FAIL: $1 — red, but not for the named cause: $3" >&2
+        exit 1
+    }
+    echo "ok - $1: 변이 빨강 — $3"
+}
+
+# age_file <path> <hours> — set mtime that many hours into the past (os.utime: BSD and GNU alike).
+age_file() {
+    "$REAL_PY" -c 'import os,sys,time; t=time.time()-float(sys.argv[2])*3600; os.utime(sys.argv[1],(t,t))' "$1" "$2"
+}
+
+# (d7a) distill queue age ----------------------------------------------------------------------
+make_case "$TMP/q-fresh" yes
+printf '{}' >"$TMP/q-fresh/home/.cache/boring-distill/queue/sess-new.json"
+age_file "$TMP/q-fresh/home/.cache/boring-distill/queue/sess-new.json" 1
+d7_green "(d7a) queue: oldest item 1h old" "$TMP/q-fresh" "✓ distill queue: 1 waiting, oldest 1h old (limit 6h)"
+
+make_case "$TMP/q-empty" yes
+d7_green "(d7a) queue: empty folder" "$TMP/q-empty" "✓ distill queue is empty"
+
+make_case "$TMP/q-old" yes
+printf '{}' >"$TMP/q-old/home/.cache/boring-distill/queue/sess-new.json"
+printf '{}' >"$TMP/q-old/home/.cache/boring-distill/queue/sess-stuck.json"
+age_file "$TMP/q-old/home/.cache/boring-distill/queue/sess-new.json" 1
+age_file "$TMP/q-old/home/.cache/boring-distill/queue/sess-stuck.json" 7
+d7_red "(d7a) queue: oldest of 2 items is 7h old" "$TMP/q-old" "✗ distill queue is stalled — the oldest of 2 waiting items is 7h old (limit 6h): sess-stuck.json"
+
+make_case "$TMP/q-gone" yes
+rmdir "$TMP/q-gone/home/.cache/boring-distill/queue"
+d7_red "(d7a) queue: folder missing is not an empty queue" "$TMP/q-gone" "✗ cannot measure the distill queue"
+
+make_case "$TMP/q-file" yes
+rmdir "$TMP/q-file/home/.cache/boring-distill/queue"
+printf 'x' >"$TMP/q-file/home/.cache/boring-distill/queue"
+d7_red "(d7a) queue: a file where the folder belongs" "$TMP/q-file" "✗ cannot measure the distill queue"
+
+# (d7b) hermes job, last three runs all failed ---------------------------------------------------
+# job_run <hermes_home> <job_id> <hours_ago> <failed|ok> — one output file, named like the real ones.
+job_run() {
+    out_dir="$1/cron/output/$2"
+    mkdir -p "$out_dir"
+    run_file="$out_dir/run-$3h-$4.md"
+    if [ "$4" = failed ]; then
+        printf '# Cron Job: nightly\n\n**Status:** script failed\n\nScript exited with code 1\nstderr:\nTraceback (most recent call last):\n  File "x.py", line 1, in <module>\nImportError: cannot import name budget\n' >"$run_file"
+    else
+        printf '# Cron Job: nightly\n\n**Status:** silent (empty output)\n' >"$run_file"
+    fi
+    age_file "$run_file" "$3"
+}
+make_hermes() { # <hermes_home> — jobs.json with one enabled and one disabled job
+    mkdir -p "$1/cron/output"
+    printf '%s' '{"jobs":[{"id":"j1","name":"nightly","enabled":true},{"id":"j2","name":"parked","enabled":false}]}' >"$1/cron/jobs.json"
+}
+
+# Control: newest run is fine and five older ones failed. A rule that counts failed files (or reads
+# the oldest three) goes red here; the output folder holds a fixed count, so only mtime says "latest".
+make_case "$TMP/c-recovered" yes
+make_hermes "$TMP/c-recovered/hermes"
+for h in 20 19 18 17 16; do job_run "$TMP/c-recovered/hermes" j1 "$h" failed; done
+job_run "$TMP/c-recovered/hermes" j1 1 ok
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-recovered/hermes" \
+  d7_green "(d7b) cron: five old failures, newest run ok" "$TMP/c-recovered" "✓ hermes jobs: 0 of 1 judged (of 1 enabled) failed its last 3 runs" ) || exit 1
+
+# Control: a parked (disabled) job with three failures says nothing.
+make_case "$TMP/c-parked" yes
+make_hermes "$TMP/c-parked/hermes"
+job_run "$TMP/c-parked/hermes" j1 5 ok
+for h in 3 2 1; do job_run "$TMP/c-parked/hermes" j2 "$h" failed; done
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-parked/hermes" \
+  d7_green "(d7b) cron: disabled job with three failures" "$TMP/c-parked" "✓ hermes jobs: 0 of 0 judged (of 1 enabled) failed its last 3 runs" ) || exit 1
+
+# Control: two failures are a bad minute, not a verdict (fewer than three runs cannot judge).
+make_case "$TMP/c-two" yes
+make_hermes "$TMP/c-two/hermes"
+for h in 2 1; do job_run "$TMP/c-two/hermes" j1 "$h" failed; done
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-two/hermes" \
+  d7_green "(d7b) cron: only two runs, both failed" "$TMP/c-two" "✓ hermes jobs: 0 of 0 judged (of 1 enabled) failed its last 3 runs" ) || exit 1
+
+# Mutant: the newest three failed, older ones were fine. Names the job and its first error line.
+make_case "$TMP/c-stuck" yes
+make_hermes "$TMP/c-stuck/hermes"
+for h in 30 29; do job_run "$TMP/c-stuck/hermes" j1 "$h" ok; done
+for h in 3 2 1; do job_run "$TMP/c-stuck/hermes" j1 "$h" failed; done
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-stuck/hermes" \
+  d7_red "(d7b) cron: newest three runs all failed" "$TMP/c-stuck" "✗ hermes job stopped — last 3 runs all 'script failed': nightly (j1): ImportError: cannot import name budget" ) || exit 1
+
+# Mutant: jobs.json that is not JSON is no reading, not an empty job list.
+make_case "$TMP/c-unreadable" yes
+make_hermes "$TMP/c-unreadable/hermes"
+printf 'not json' >"$TMP/c-unreadable/hermes/cron/jobs.json"
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-unreadable/hermes" \
+  d7_red "(d7b) cron: jobs.json unreadable" "$TMP/c-unreadable" "✗ cannot measure hermes jobs" ) || exit 1
+
+# Control: a hermes home that has no job record at all is 모름, the same reading the morning-card
+# check gives it (test_doctor_card.sh case e) — it says so instead of printing a ✓.
+make_case "$TMP/c-norecord" yes
+mkdir -p "$TMP/c-norecord/hermes/cron"
+( DOCTOR_TEST_HERMES_HOME="$TMP/c-norecord/hermes" \
+  d7_green "(d7b) cron: hermes home without jobs.json" "$TMP/c-norecord" "! hermes job failures: 모름 — no job record at" ) || exit 1
+
+# (d7c) shared paths that point at a worktree ----------------------------------------------------
+# (a) boring-agent bind mounts
+make_case "$TMP/s-ok" yes
+mkdir -p "$TMP/s-ok/trunk/.git" "$TMP/s-ok/data"
+printf 'x' >"$TMP/s-ok/data/f"
+( DOCTOR_AGENT_MOUNTS="$TMP/s-ok/trunk
+$TMP/s-ok/data" d7_green "(d7c) mounts: a clone (.git folder) and a filled folder" "$TMP/s-ok" "✓ shared paths: boring-agent mounts (2 bind) are real, filled, non-worktree folders" ) || exit 1
+# The clone above is the control for the next two: a .git FILE is a worktree, a .git folder is not.
+# Its tree is empty except .git, which `ls -A` lists, so "empty folder" cannot be what keeps it green.
+
+make_case "$TMP/s-under" yes
+mkdir -p "$TMP/s-under/repo/.claude/worktrees/feat-x"
+printf 'x' >"$TMP/s-under/repo/.claude/worktrees/feat-x/f"
+( DOCTOR_AGENT_MOUNTS="$TMP/s-under/repo/.claude/worktrees/feat-x" \
+  d7_red "(d7c) mounts: under .claude/worktrees" "$TMP/s-under" "✗ boring-agent mount sits under .claude/worktrees (deleted with its branch): $TMP/s-under/repo/.claude/worktrees/feat-x" ) || exit 1
+
+make_case "$TMP/s-wt" yes
+mkdir -p "$TMP/s-wt/linked"
+printf 'gitdir: /somewhere/.git/worktrees/linked\n' >"$TMP/s-wt/linked/.git"
+( DOCTOR_AGENT_MOUNTS="$TMP/s-wt/linked" \
+  d7_red "(d7c) mounts: a git worktree (.git is a file)" "$TMP/s-wt" "✗ boring-agent mount is a git worktree (its .git is a file): $TMP/s-wt/linked" ) || exit 1
+
+make_case "$TMP/s-gone" yes
+( DOCTOR_AGENT_MOUNTS="$TMP/s-gone/deleted-worktree" \
+  d7_red "(d7c) mounts: folder does not exist" "$TMP/s-gone" "✗ boring-agent mount does not exist on this host: $TMP/s-gone/deleted-worktree" ) || exit 1
+
+make_case "$TMP/s-empty" yes
+mkdir -p "$TMP/s-empty/hollow"
+( DOCTOR_AGENT_MOUNTS="$TMP/s-empty/hollow" \
+  d7_red "(d7c) mounts: empty folder" "$TMP/s-empty" "✗ boring-agent mount is an empty folder: $TMP/s-empty/hollow" ) || exit 1
+
+make_case "$TMP/s-nodocker" yes
+( DOCTOR_AGENT_INSPECT_FAIL=1 \
+  d7_red "(d7c) mounts: docker inspect fails is no reading" "$TMP/s-nodocker" "✗ cannot measure boring-agent mounts — docker inspect boring-agent failed" ) || exit 1
+
+# (b) hook commands in settings.json: absolute paths only. add_hook <case_dir> <command> appends a
+# UserPromptSubmit hook to the fixture's settings (the SessionEnd command (a1b) replays stays).
+add_hook() {
+    "$REAL_PY" - "$1/home/.claude/settings.json" "$2" <<'PY'
+import json, sys
+path, cmd = sys.argv[1], sys.argv[2]
+with open(path) as fh:
+    doc = json.load(fh)
+doc["hooks"]["UserPromptSubmit"].append({"hooks": [{"type": "command", "command": cmd}]})
+with open(path, "w") as fh:
+    json.dump(doc, fh)
+PY
+}
+
+make_case "$TMP/h-ok" yes
+printf '#!/bin/sh\n' >"$TMP/h-ok/real-hook.sh"
+add_hook "$TMP/h-ok" "$TMP/h-ok/real-hook.sh --flag >/dev/null"
+d7_green "(d7c) hooks: an absolute path that exists" "$TMP/h-ok" "✓ Claude hook commands: 1 absolute path(s), none under .claude/worktrees or missing"
+
+make_case "$TMP/h-guarded" yes
+add_hook "$TMP/h-guarded" "S=$TMP/h-guarded/optional-shim.py; if [ -r \$S ]; then exec python3 \$S; else exec true; fi"
+d7_green "(d7c) hooks: a missing path the command itself tests for" "$TMP/h-guarded" "! Claude hook command names $TMP/h-guarded/optional-shim.py, which does not exist — the command tests for it and falls back, so it still runs"
+
+make_case "$TMP/h-worktree" yes
+mkdir -p "$TMP/h-worktree/repo/.claude/worktrees/old"
+printf '#!/bin/sh\n' >"$TMP/h-worktree/repo/.claude/worktrees/old/hook.sh"
+add_hook "$TMP/h-worktree" "$TMP/h-worktree/repo/.claude/worktrees/old/hook.sh"
+d7_red "(d7c) hooks: a path under .claude/worktrees, even one that still exists" "$TMP/h-worktree" "✗ Claude hook command names a path under .claude/worktrees: $TMP/h-worktree/repo/.claude/worktrees/old/hook.sh"
+
+make_case "$TMP/h-missing" yes
+add_hook "$TMP/h-missing" "$TMP/h-missing/deleted-hook.sh"
+d7_red "(d7c) hooks: an unguarded path that does not exist" "$TMP/h-missing" "✗ Claude hook command names a file that does not exist: $TMP/h-missing/deleted-hook.sh"
+
+make_case "$TMP/h-unreadable" yes
+printf 'not json' >"$TMP/h-unreadable/home/.claude/settings.json"
+d7_red "(d7c) hooks: settings.json unreadable is no reading" "$TMP/h-unreadable" "✗ cannot measure hook paths"
 
 echo "doctor strict gate tests passed"
