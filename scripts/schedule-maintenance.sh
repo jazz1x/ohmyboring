@@ -58,9 +58,15 @@ run_maintenance() {
     # --fix cannot repair this one: which repo a folder-named project belongs to takes the
     # session's cwd, and `re-work` fronted two repos (2026-09-28). So it reports, and says so.
     # Where checkouts live is boring.json's checkout_roots; unset is "not scanned", not zero.
-    splits=$(uv run --locked python scripts/data-steward.py --json |
-        uv run --locked python -c 'import json, sys; s = json.load(sys.stdin)["folder_slug_splits"]; print("-" if s is None else ", ".join("%s(%d)→%s" % (x["project"], x["notes"], "/".join(x["repos"])) for x in s))') ||
-        splits="?"
+    # The engine prints the line (drudge steward --folder-splits); BORING_DATA_STEWARD_IMPL=python
+    # runs the old data-steward.py --json pipeline instead.
+    if [ "${BORING_DATA_STEWARD_IMPL:-}" = "python" ]; then
+        splits=$(uv run --locked python scripts/data-steward.py --json |
+            uv run --locked python -c 'import json, sys; s = json.load(sys.stdin)["folder_slug_splits"]; print("-" if s is None else ", ".join("%s(%d)→%s" % (x["project"], x["notes"], "/".join(x["repos"])) for x in s))') ||
+            splits="?"
+    else
+        splits=$(./drudge/target/release/drudge steward --folder-splits) || splits="?"
+    fi
     case "$splits" in
         -) echo "folder-name check: not scanned (boring.json checkout_roots unset)" ;;
         "?") echo "(folder-name check failed — continuing)" ;;
@@ -93,7 +99,13 @@ run_maintenance() {
     # must not fail housekeeping — a missing day of labels is a smaller loss than a skipped
     # retention pass.
     echo "--- recall labels ---"
-    uv run --locked python scripts/label-recall.py --judge --queries 8 --hits 3 || echo "(label pass failed — continuing)"
+    # The engine judges (drudge label-judge); BORING_LABEL_RECALL_IMPL=python runs
+    # scripts/label-recall.py --judge instead — the rollback.
+    if [ "${BORING_LABEL_RECALL_IMPL:-}" = "python" ]; then
+        uv run --locked python scripts/label-recall.py --judge --queries 8 --hits 3 || echo "(label pass failed — continuing)"
+    else
+        ./drudge/target/release/drudge label-judge --queries 8 --hits 3 || echo "(label pass failed — continuing)"
+    fi
     # The code index is a separate corpus and it goes stale silently — nothing else re-runs it,
     # and doctor only notices after the fact. Failure must not fail housekeeping either.
     echo "--- code-sync ---"

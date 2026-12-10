@@ -4,8 +4,9 @@
 //! a note whose `project` is not its canonical slug (org prefix, `.git`, a boring.json rule name)
 //! or whose tags hold a placeholder (`_`, `pr_`, `slack_`, empty) gets its `project:` line and
 //! `tags:` block rewritten in place, after the original is copied to `<note>.md.bak`. A note with
-//! `author: owner` is only reported, never rewritten. The report-only half of the script
-//! (typos, claims, readability, folder-name splits) stays Python.
+//! `author: owner` is only reported, never rewritten. `--folder-splits` prints the one-line
+//! folder-name split report the nightly run reads; the rest of the report-only half (typos,
+//! claims, readability) stays Python.
 //!
 //! Byte-level behaviour copied on purpose: Python's `read_text` turns `\r\n`/`\r` into `\n`,
 //! `str.splitlines()` also splits on `\v \f \x1c-\x1e \x85    `, `str.strip()` also strips
@@ -15,6 +16,7 @@
 use crate::config::BoringConfig;
 use anyhow::{Context, Result, bail};
 use serde_yaml::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -94,7 +96,7 @@ fn py_splitlines(s: &str) -> Vec<&str> {
 
 /// `vault_note.split_frontmatter`: (raw frontmatter, body) or None. BOM, CRLF and padded fences
 /// are tolerated.
-fn split_frontmatter(text: &str) -> Option<(String, String)> {
+pub fn split_frontmatter(text: &str) -> Option<(String, String)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let normalised = text.replace("\r\n", "\n");
     let (first, rest) = normalised.split_once('\n')?;
@@ -450,6 +452,123 @@ pub fn run(cfg: &BoringConfig, wiki_dir: &Path, mode: Mode) -> Result<()> {
         collected.skipped
     );
     Ok(())
+}
+
+const CHECKOUT_DEPTH: usize = 3;
+
+static ORIGIN_SLUG: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$"));
+
+/// `--checkout-roots a:b` (an empty piece is the current directory, as `Path("")` is), else
+/// boring.json's `checkout_roots`. `None` = not configured = "not scanned".
+#[must_use]
+pub fn checkout_roots(cfg: &BoringConfig, flag: Option<&str>, home: &str) -> Option<Vec<PathBuf>> {
+    let tilde = |p: &str| match (p.strip_prefix("~/"), p) {
+        (Some(rest), _) => format!("{home}/{rest}"),
+        (None, "~") => home.to_owned(),
+        _ => p.to_owned(),
+    };
+    match flag.filter(|f| !f.is_empty()) {
+        Some(f) => Some(
+            f.split(':')
+                .map(|r| PathBuf::from(tilde(if r.is_empty() { "." } else { r })))
+                .collect(),
+        ),
+        None => cfg
+            .checkout_roots(home)
+            .map(|v| v.into_iter().map(PathBuf::from).collect()),
+    }
+}
+
+/// Every entry `root.glob("*")`, `("*/*")` and `("*/*/*")` would yield. A folder that cannot be
+/// listed yields nothing, as pathlib's glob does.
+fn entries_to_depth(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut level = vec![root.to_path_buf()];
+    for _ in 0..CHECKOUT_DEPTH {
+        let mut next = Vec::new();
+        for dir in level.iter().filter(|d| d.is_dir()) {
+            if let Ok(read) = fs::read_dir(dir) {
+                next.extend(read.filter_map(Result::ok).map(|e| e.path()));
+            }
+        }
+        found.extend(next.iter().cloned());
+        level = next;
+    }
+    found
+}
+
+/// `_checkout_slugs`: folder name -> canonical remote slugs, for every checkout (a worktree's
+/// `.git` is a file, so both count) whose folder name differs from its remote.
+fn checkout_slugs(
+    cfg: &BoringConfig,
+    roots: &[PathBuf],
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let origin_slug = ORIGIN_SLUG.as_ref().context("origin slug pattern")?;
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for root in roots.iter().filter(|r| r.is_dir()) {
+        for dir in entries_to_depth(root) {
+            if !dir.join(".git").exists() {
+                continue;
+            }
+            let got = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["remote", "get-url", "origin"])
+                .output()
+                .context("run git")?;
+            let url = String::from_utf8_lossy(&got.stdout);
+            let url = py_strip(&url);
+            if !got.status.success() || url.is_empty() {
+                continue;
+            }
+            let Some(caps) = origin_slug.captures(url) else {
+                continue;
+            };
+            let slug = canonical(cfg, &caps[1]);
+            let folder = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if folder != slug {
+                out.entry(folder).or_default().insert(slug);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The one line `schedule-maintenance.sh` prints for the folder-name check: `-` when checkouts
+/// were not scanned, empty when nothing is split, else `project(n)→repo/repo, …`.
+pub fn folder_splits_line(
+    cfg: &BoringConfig,
+    wiki_dir: &Path,
+    roots: Option<&[PathBuf]>,
+) -> Result<String> {
+    anyhow::ensure!(
+        wiki_dir.exists(),
+        "wiki directory not found: {}",
+        wiki_dir.display()
+    );
+    let collected = collect(wiki_dir)?;
+    let Some(roots) = roots else {
+        return Ok("-".to_owned());
+    };
+    let slugs = checkout_slugs(cfg, roots)?;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for note in collected.notes.iter().filter(|n| !n.project.is_empty()) {
+        *counts.entry(&note.project).or_default() += 1;
+    }
+    Ok(counts
+        .iter()
+        .filter_map(|(project, n)| {
+            slugs.get(*project).map(|repos| {
+                let repos: Vec<&str> = repos.iter().map(String::as_str).collect();
+                format!("{project}({n})→{}", repos.join("/"))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 
 #[cfg(test)]

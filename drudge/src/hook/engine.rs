@@ -30,6 +30,7 @@ pub struct Client {
     base: String,
     retries: u32,
     http: reqwest::Client,
+    bearer: Option<String>,
 }
 
 impl Client {
@@ -45,17 +46,33 @@ impl Client {
             base: base.trim_end_matches('/').to_owned(),
             retries,
             http,
+            bearer: None,
         })
+    }
+
+    /// Adds `authorization: Bearer <token>` to every call; `None` sends no such header.
+    #[must_use]
+    pub fn with_bearer(mut self, token: Option<String>) -> Self {
+        self.bearer = token;
+        self
     }
 
     /// One JSON POST with the retry budget. The body is serialised the way `json.dumps` does so a
     /// byte-level proxy log looks the same as the Python client's.
     pub async fn post(&self, path: &str, payload: &J) -> Result<Value, Failure> {
-        let body = dumps(payload, true, false);
+        self.call(path, Some(dumps(payload, true, false))).await
+    }
+
+    /// One GET with the retry budget: no body, no content-type, as `DrudgeClient.request("GET", …)`.
+    pub async fn get(&self, path: &str) -> Result<Value, Failure> {
+        self.call(path, None).await
+    }
+
+    async fn call(&self, path: &str, body: Option<String>) -> Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
         let mut attempt = 0u32;
         loop {
-            match self.send(&url, &body).await {
+            match self.send(&url, body.as_deref()).await {
                 Attempt::Done(result) => return result,
                 Attempt::Retryable(failure) => {
                     if attempt >= self.retries {
@@ -68,14 +85,19 @@ impl Client {
         }
     }
 
-    async fn send(&self, url: &str, body: &str) -> Attempt {
-        let sent = self
-            .http
-            .post(url)
-            .header("content-type", "application/json")
-            .body(body.to_owned())
-            .send()
-            .await;
+    async fn send(&self, url: &str, body: Option<&str>) -> Attempt {
+        let mut request = match body {
+            Some(text) => self
+                .http
+                .post(url)
+                .header("content-type", "application/json")
+                .body(text.to_owned()),
+            None => self.http.get(url),
+        };
+        if let Some(token) = &self.bearer {
+            request = request.bearer_auth(token);
+        }
+        let sent = request.send().await;
         let response = match sent {
             Ok(r) => r,
             Err(e) if e.is_connect() || e.is_timeout() => {

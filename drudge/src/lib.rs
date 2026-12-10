@@ -23,6 +23,7 @@ pub mod gap;
 pub mod graph;
 pub mod hook;
 pub mod ingest;
+pub mod label_judge;
 pub mod llm;
 pub mod named_recall;
 pub mod pg_detail;

@@ -147,7 +147,9 @@ impl Env {
         )
     }
 
-    fn in_container(&self) -> bool {
+    /// `ohmyboring.config._in_container()`.
+    #[must_use]
+    pub fn in_container(&self) -> bool {
         self.get("BORING_IN_CONTAINER")
             .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
     }
