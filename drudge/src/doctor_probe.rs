@@ -110,9 +110,12 @@ fn first_distill_command(doc: &Value) -> Result<Option<String>, Exc> {
             let cmd = py_get(&hook, "command")?
                 .cloned()
                 .unwrap_or(Value::String(String::new()));
+            // `"distill-session.py" in cmd`: a list or dict is a membership test, not an error.
             match cmd {
                 Value::String(s) if s.contains("distill-session.py") => return Ok(Some(s)),
                 Value::String(_) => {}
+                Value::Array(items) if !items.iter().any(|v| v == "distill-session.py") => {}
+                Value::Object(map) if !map.contains_key("distill-session.py") => {}
                 _ => return Err("TypeError"),
             }
         }
@@ -207,9 +210,16 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
     // asked for dies on it.
     let mut unusable: HashSet<&str> = HashSet::new();
     let mut from_env: HashSet<&str> = HashSet::new();
+    // Fields given as null: Python keeps them as None (env may still fill them), and `int(None)`
+    // of min_bytes or of the TTL asked for dies.
+    let mut null_in_file: HashSet<&str> = HashSet::new();
     for (key, minimum, names) in COLLECT_KEYS {
         let file = match given.get(key) {
-            None | Some(Value::Null) if key == "retry_ttl_seconds" => None,
+            Some(Value::Null) => {
+                null_in_file.insert(key);
+                None
+            }
+            None if key == "retry_ttl_seconds" => None,
             None => Some(match key {
                 "window_hours" => 720,
                 "min_bytes" => 20480,
@@ -256,11 +266,20 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
     } else {
         "retry_ttl_seconds"
     };
+    let none_left = |k: &str| null_in_file.contains(k) && !from_env.contains(k);
+    if none_left("min_bytes") {
+        return Err("collect.min_bytes is null".to_owned());
+    }
+    if unusable.contains("min_bytes") {
+        return Err("collect.min_bytes is NaN or infinite".to_owned());
+    }
     let follows_pending = field == "retry_ttl_seconds"
         && !from_env.contains(field)
-        && from_file.get(field).copied().flatten().is_none()
-        && unusable.contains("pending_ttl_seconds");
-    if unusable.contains(field) || follows_pending {
+        && from_file.get(field).copied().flatten().is_none();
+    if (field == "pending_ttl_seconds" || follows_pending) && none_left("pending_ttl_seconds") {
+        return Err(format!("collect.{field} is null"));
+    }
+    if unusable.contains(field) || (follows_pending && unusable.contains("pending_ttl_seconds")) {
         return Err(format!("collect.{field} is NaN or infinite"));
     }
     let value = &effective[field];

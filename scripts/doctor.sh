@@ -826,7 +826,15 @@ else
     failed_eventlog=1
 fi
 sink_mode=""
-[ -z "$drudge_why" ] && sink_mode="$(BORING_EVENT_LOG="$event_spool" "$DRUDGE_BIN" events sink-mode 2>/dev/null || true)"
+if [ -z "$drudge_why" ]; then
+    sink_mode="$(BORING_EVENT_LOG="$event_spool" "$DRUDGE_BIN" events sink-mode 2>/dev/null)"
+    sink_rc=$?
+    if [ "$sink_rc" -gt 1 ]; then
+        bad "cannot measure the event sink mode — drudge events sink-mode exited $sink_rc"
+        failed_eventlog=1
+        sink_mode="UNMEASURED"
+    fi
+fi
 spool_rows=0
 if [ -f "$event_spool" ]; then
     spool_rows=$(wc -l <"$event_spool" 2>/dev/null | tr -d ' ')
@@ -868,6 +876,8 @@ case "$sink_mode" in
         ;;
     spool)
         warn "event sink is 'spool' — events bypass the engine store that scripts/uptake-verdict.py reads. An operator or test override, not the production shape."
+        ;;
+    UNMEASURED)
         ;;
     *)
         warn "event sink mode unreadable — the trapped-spool check was skipped, not passed"
@@ -1016,6 +1026,12 @@ else
         card_job_id="UNMEASURED"
     else
         card_job_id=$("$DRUDGE_BIN" doctor-probe card-job "$card_jobs_json" 2>/dev/null)
+        card_rc=$?
+        if [ "$card_rc" -gt 1 ]; then
+            bad "cannot measure the morning card — drudge doctor-probe card-job exited $card_rc"
+            failed_card=1
+            card_job_id="UNMEASURED"
+        fi
     fi
     case "$card_job_id" in
         UNMEASURED)
@@ -1044,10 +1060,18 @@ else
                     # judges it because GNU/BSD date differ; the filename is local time, so this
                     # machine's offset is attached and only calendar dates are compared.
                     card_judge=$("$DRUDGE_BIN" doctor-probe card-judge "${card_file%.md}" "${BORING_NOW:-}" 2>/dev/null)
+                    judge_rc=$?
                     card_stale=$(printf '%s\n' "$card_judge" | sed -n 's/^stale=//p')
+                    if [ "$judge_rc" -gt 1 ]; then
+                        bad "cannot measure the morning card — drudge doctor-probe card-judge exited $judge_rc"
+                        failed_card=1
+                        card_stale="UNMEASURED"
+                    fi
                     card_threshold=$(printf '%s\n' "$card_judge" | sed -n 's/^threshold=//p')
                     card_run_at=$(printf '%s\n' "$card_judge" | sed -n 's/^run=//p')
                     case "$card_stale" in
+                        UNMEASURED)
+                            ;;
                         1)
                             bad "morning card did not run since $card_threshold"
                             failed_card=1

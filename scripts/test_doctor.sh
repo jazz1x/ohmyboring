@@ -2019,6 +2019,21 @@ write_host_cli "$TMP/nm-abnormal/boring/drudge/target/release/drudge" '[ "${1:-}
 ( run_strict "$TMP/nm-abnormal" "$TMP/nm-abnormal.out" ) && { cat "$TMP/nm-abnormal.out"; echo "FAIL: strict doctor passed with an abnormal stale-gates exit" >&2; exit 1; }
 not_measurable "an abnormal exit of one probe is red with its reason" "$TMP/nm-abnormal" "cannot measure watched gates — drudge events stale-gates exited 3" any
 
+# rc 1 is the old snippet's uncaught exception and keeps its reading; a crash (101 = Rust panic)
+# must not fall through to that reading as 모름.
+for crash in "events sink-mode" "doctor-probe card-job" "doctor-probe card-judge"; do
+    c="$TMP/nm-crash-${crash#* }"
+    make_case "$c" yes
+    # Keep the passing fixture's version/vector-check answers, so the crash is the only red.
+    write_host_cli "$c/boring/drudge/target/release/drudge" "[ \"\${1:-} \${2:-}\" = \"$crash\" ] && exit 101
+case \"\${1:-}\" in
+  version) exit 0 ;;
+  vector-check) echo \"backend=pgvector — 해당 없음 (boring.json does not ask for surreal)\"; exit 0 ;;
+esac"
+    ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$c" "$c.out" ) && { cat "$c.out"; echo "FAIL: strict doctor passed with $crash exiting 101" >&2; exit 1; }
+    not_measurable "a crash of $crash is red with its reason" "$c" "drudge $crash exited 101" any
+done
+
 # W6: the strict `failures` string and the doctor event carry the same flags, and a midpoint
 # shortfall reaches both. The string is not printed, so the two lists are compared at the source.
 sed -n 's/^    failures="\(.*\)"$/\1/p' "$ROOT/scripts/doctor.sh" | grep -o 'failed_[a-z]*' | LC_ALL=C sort >"$TMP/flags.string"
