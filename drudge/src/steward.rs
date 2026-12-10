@@ -219,7 +219,8 @@ fn parse_note(
     };
     let tags = match map.get("tags") {
         None | Some(Value::Null) => Vec::new(),
-        // The folder-splits report never looks at tags, and Python does not mind what they are.
+        // The folder-splits report never looks at tags. Python's whole-vault report does, and
+        // dies on one it cannot iterate (`tags: 5`); that crash is deliberately not copied.
         Some(_) if reading == Reading::Splits => Vec::new(),
         Some(Value::Sequence(items)) => items
             .iter()
@@ -645,5 +646,38 @@ mod tests {
             fs::read_to_string(wiki.join("wiki-1.md")).unwrap(),
             "---\nid: wiki-1\nproject: foodspring-front\ntags:\n- repo/foodspring-front\n- keep\n---\nbody\n"
         );
+    }
+
+    #[test]
+    fn fix_stops_before_writing_when_a_note_has_a_mistyped_field() {
+        let fixable = "---\nid: wiki-1\nproject: org/alpha\ntags:\n- _\n---\nbody\n";
+        for (field, reason) in [
+            ("project: alpha\ntags: oops", "tags is not a list"),
+            ("project: false", "project is not a string"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wiki = dir.path().join("wiki");
+            fs::create_dir_all(&wiki).unwrap();
+            fs::write(wiki.join("wiki-1.md"), fixable).unwrap();
+            fs::write(
+                wiki.join("wiki-2.md"),
+                format!("---\nid: wiki-2\n{field}\n---\nbody\n"),
+            )
+            .unwrap();
+
+            let err = run(
+                &cfg(),
+                &wiki,
+                Mode {
+                    fix: true,
+                    yes: true,
+                },
+            )
+            .unwrap_err();
+
+            assert!(err.to_string().contains(reason), "{field}: {err}");
+            assert_eq!(fs::read_to_string(wiki.join("wiki-1.md")).unwrap(), fixable);
+            assert!(!wiki.join("wiki-1.md.bak").exists());
+        }
     }
 }
