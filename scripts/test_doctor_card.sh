@@ -16,6 +16,8 @@ mkdir -p "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/
 : > "$boring/agents/shared/agent_wiring.py"
 printf '#!/bin/sh\necho "verify-llm ok"\n' > "$boring/scripts/verify-llm.sh"
 chmod +x "$boring/scripts/verify-llm.sh"
+. "$ROOT/scripts/lib/fake_host_cli.sh"
+install_host_cli "$boring"
 
 stub_url="http://127.0.0.1:7865"
 python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' 7865 &

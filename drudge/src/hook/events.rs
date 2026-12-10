@@ -17,7 +17,7 @@ const DEFAULT_EVENT_LOG: &str = ".cache/oh-my-boring/events.ndjson";
 const NAMESPACE: &str = "oh-my-boring";
 
 /// `BORING_EVENT_SINK`, with the legacy `BORING_EVENT_DB_MIRROR` fallback — `db` | `spool` | `both`.
-fn sink_mode(env: &Env) -> &'static str {
+pub(crate) fn sink_mode(env: &Env) -> &'static str {
     let raw = pyfmt::strip(env.get("BORING_EVENT_SINK").unwrap_or("")).to_lowercase();
     match raw.as_str() {
         "db" => return "db",
@@ -33,7 +33,7 @@ fn sink_mode(env: &Env) -> &'static str {
     }
 }
 
-fn sink_url(env: &Env) -> Option<String> {
+pub(crate) fn sink_url(env: &Env) -> Option<String> {
     if sink_mode(env) == "spool" {
         return None;
     }
@@ -59,11 +59,12 @@ fn spool_mode(env: &Env, db_enabled: bool) -> &'static str {
     }
 }
 
-fn spool_path(env: &Env) -> String {
+pub(crate) fn spool_path(env: &Env) -> String {
     let raw = env
         .nonempty("BORING_EVENT_LOG")
         .map_or_else(|| env.under_home(DEFAULT_EVENT_LOG), str::to_owned);
-    expand_user(env, &raw)
+    // `pathlib.Path` drops doubled and trailing slashes, so a path written with one still names the file.
+    pyfmt::path_str(&expand_user(env, &raw))
 }
 
 fn expand_user(env: &Env, raw: &str) -> String {
@@ -120,38 +121,37 @@ fn payload(
         ("event".to_owned(), J::str(event)),
         ("status".to_owned(), J::str(status)),
     ];
-    let mut normalized: Vec<(String, J)> = fields
+    let mut normalized: Vec<(&str, &Value)> = fields
         .iter()
         .filter(|(_, v)| !v.is_null())
-        .map(|(k, v)| ((*k).to_owned(), J::from_value(v)))
+        .map(|(k, v)| (*k, v))
         .collect();
     let session = fields
         .iter()
         .find(|(k, _)| *k == "session_id")
         .map(|(_, v)| v)
         .filter(|v| pyfmt::truthy(v));
-    if !normalized.iter().any(|(k, _)| k == "run_id")
+    if !normalized.iter().any(|(k, _)| *k == "run_id")
         && let Some(sid) = session
     {
-        normalized.push(("run_id".to_owned(), J::from_value(sid)));
+        normalized.push(("run_id", sid));
     }
-    pairs.extend(normalized);
+    // `payload.update(normalized)`: a key already there (`ts`) keeps its place and takes the value.
+    for (key, value) in &normalized {
+        upsert(&mut pairs, key, J::from_value(value));
+    }
     let attributes = J::Obj(pairs.clone());
+    // `str(payload.get("run_id") or payload.get("session_id") or "")`
     let run_key = ["run_id", "session_id"]
         .iter()
         .find_map(|k| {
-            pairs
+            normalized
                 .iter()
-                .find(|(pk, _)| pk == k)
-                .and_then(|(_, v)| {
-                    if let J::Str(s) = v {
-                        Some(s.clone())
-                    } else {
-                        None
-                    }
-                })
-                .filter(|s| !s.is_empty())
+                .find(|(nk, _)| nk == k)
+                .map(|(_, v)| *v)
+                .filter(|v| pyfmt::truthy(v))
         })
+        .map(pyfmt::py_str)
         .unwrap_or_default();
     let (sev_text, sev_num) = severity(status);
     let (trace_id, span_id) = trace_span(&run_key, component, event, status);
@@ -187,8 +187,15 @@ fn payload(
         ("span_id", span_id),
         ("event_name", J::str(event)),
     ]);
-    pairs.push(("otel".to_owned(), otel));
+    upsert(&mut pairs, "otel", otel);
     J::Obj(pairs)
+}
+
+fn upsert(pairs: &mut Vec<(String, J)>, key: &str, value: J) {
+    match pairs.iter_mut().find(|(k, _)| k == key) {
+        Some(slot) => slot.1 = value,
+        None => pairs.push((key.to_owned(), value)),
+    }
 }
 
 fn append_line(path: &str, row: &J) -> std::io::Result<()> {
@@ -206,21 +213,17 @@ fn append_line(path: &str, row: &J) -> std::io::Result<()> {
 }
 
 /// POST the row to the sink; `false` when it did not land (and one stderr line says why).
-async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
+async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> std::io::Result<bool> {
     let Some(url) = sink_url(env) else {
-        return false;
+        return Ok(false);
     };
-    let timeout = env
-        .nonempty("BORING_EVENT_SINK_TIMEOUT")
-        .and_then(|raw| pyfmt::strip(raw).parse::<f64>().ok())
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .unwrap_or(0.5);
+    let timeout = sink_timeout(env).map_err(std::io::Error::other)?;
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs_f64(timeout))
         .read_timeout(Duration::from_secs_f64(timeout))
         .build()
     else {
-        return false;
+        return Ok(false);
     };
     let sent = client
         .post(&url)
@@ -228,7 +231,7 @@ async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
         .body(dumps(row, false, false))
         .send()
         .await;
-    match sent {
+    Ok(match sent {
         Ok(r) if r.status().is_success() => true,
         Ok(r) => {
             out.warn(&format!(
@@ -242,7 +245,24 @@ async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> bool {
             out.warn(&format!("[event-log] DB sink failed: {e}"));
             false
         }
-    }
+    })
+}
+
+/// `float(os.environ.get("BORING_EVENT_SINK_TIMEOUT") or "0.5")`: text that is not a number is the
+/// `ValueError` Python raises there; a number that cannot be a timeout falls back to 0.5.
+pub(crate) fn sink_timeout(env: &Env) -> Result<f64, String> {
+    let Some(raw) = env.nonempty("BORING_EVENT_SINK_TIMEOUT") else {
+        return Ok(0.5);
+    };
+    let text = pyfmt::strip(raw);
+    let parsed = text
+        .parse::<f64>()
+        .map_err(|_| format!("ValueError: could not convert string to float: '{raw}'"))?;
+    Ok(if parsed.is_finite() && parsed > 0.0 {
+        parsed
+    } else {
+        0.5
+    })
 }
 
 /// `events.try_append_event(component, event, status, **fields)` — never raises, never costs the
@@ -255,6 +275,21 @@ pub async fn try_append(
     fields: &[(&str, Value)],
     out: &mut Outcome,
 ) {
+    if let Err(e) = append(env, component, event, status, fields, out).await {
+        out.warn(&format!("[event-log] write failed: {e}"));
+    }
+}
+
+/// `events.append_event(...)`: the spool write is the one thing that can raise — `Err` is that
+/// `OSError`, which `try_append` turns into a warning and `drudge events record` into exit 1.
+pub async fn append(
+    env: &Env,
+    component: &str,
+    event: &str,
+    status: &str,
+    fields: &[(&str, Value)],
+    out: &mut Outcome,
+) -> std::io::Result<()> {
     let row = payload(component, event, status, fields, Utc::now());
     // A test that points BORING_EVENT_LOG at its own file and sets BORING_EVENT_ISOLATED_LOG reads
     // its events back from there; only the default spool is swapped for the isolated file.
@@ -266,19 +301,15 @@ pub async fn try_append(
         } else {
             own
         };
-        if let Err(e) = append_line(&target, &row) {
-            out.warn(&format!("[event-log] write failed: {e}"));
-        }
-        return;
+        return append_line(&target, &row);
     }
     let db_enabled = sink_url(env).is_some();
-    let stored = store_in_engine(env, &row, out).await;
+    let stored = store_in_engine(env, &row, out).await?;
     let mode = spool_mode(env, db_enabled);
-    if (mode == "always" || (mode == "on_failure" && !stored))
-        && let Err(e) = append_line(&spool_path(env), &row)
-    {
-        out.warn(&format!("[event-log] write failed: {e}"));
+    if mode == "always" || (mode == "on_failure" && !stored) {
+        return append_line(&spool_path(env), &row);
     }
+    Ok(())
 }
 
 #[cfg(test)]

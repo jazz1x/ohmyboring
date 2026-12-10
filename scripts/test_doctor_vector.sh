@@ -17,10 +17,10 @@ boring="$tmp/boring"
 mkdir -p "$boring/drudge/target/release" "$tmp/home" "$tmp/fakebin" "$tmp/mut"
 ln -s "$ROOT/scripts/lib" "$tmp/mut/lib"
 
-cat > "$boring/drudge/target/release/drudge" <<'SH'
-#!/bin/sh
-[ "${1:-}" = vector-check ] || exit 0
+. "$ROOT/scripts/lib/fake_host_cli.sh"
+write_host_cli "$boring/drudge/target/release/drudge" '[ "${1:-}" = vector-check ] || FAKE_VC=passthrough
 case "$FAKE_VC" in
+  passthrough) ;;
   pg) echo "backend=pgvector — 해당 없음 (대조는 backend=surreal 일 때만)" ;;
   same)
     echo "chunk: pg rows=3 hash=aa | surreal rows=3 hash=aa | same"
@@ -34,8 +34,7 @@ case "$FAKE_VC" in
     echo "Error: BORING_VECTOR is off" >&2
     exit 1 ;;
 esac
-SH
-chmod +x "$boring/drudge/target/release/drudge"
+[ "$FAKE_VC" = passthrough ] || exit 0'
 printf '#!/bin/sh\nexit 0\n' > "$tmp/fakebin/docker"
 chmod +x "$tmp/fakebin/docker"
 

@@ -186,9 +186,69 @@ pub fn py_str(v: &Value) -> String {
     }
 }
 
+/// `str.splitlines()`: the line ends Python knows, `\r\n` as one.
+#[must_use]
+pub fn splitlines(s: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !matches!(
+            c,
+            '\n' | '\r'
+                | '\u{b}'
+                | '\u{c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        ) {
+            continue;
+        }
+        lines.push(&s[start..i]);
+        start = i + c.len_utf8();
+        if c == '\r' && chars.peek().is_some_and(|(_, n)| *n == '\n') {
+            chars.next();
+            start += 1;
+        }
+    }
+    if start < s.len() {
+        lines.push(&s[start..]);
+    }
+    lines
+}
+
+/// `str(pathlib.Path(raw))`: doubled and trailing slashes and `.` parts are gone, empty is `.`.
+#[must_use]
+pub fn path_str(raw: &str) -> String {
+    let rooted = raw.starts_with('/');
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    match (rooted, parts.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (false, true) => ".".to_owned(),
+        (true, false) => format!("/{}", parts.join("/")),
+        (false, false) => parts.join("/"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splitlines_and_path_str_follow_python() {
+        assert_eq!(splitlines("a\r\nb\rc\n\nd"), vec!["a", "b", "c", "", "d"]);
+        assert_eq!(splitlines("x\n"), vec!["x"]);
+        assert_eq!(splitlines("").len(), 0);
+        assert_eq!(path_str("/tmp//x/./y/"), "/tmp/x/y");
+        assert_eq!(path_str("./a"), "a");
+        assert_eq!(path_str(""), ".");
+    }
 
     #[test]
     fn ascii_dumps_escapes_like_python() {

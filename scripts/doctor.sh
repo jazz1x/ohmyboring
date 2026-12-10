@@ -132,7 +132,6 @@ DOCTOR_LIB_DIR="$(cd "$(dirname "$0")/lib" && pwd)"
 # shellcheck source=lib/drudge_health_readiness.sh
 . "$DOCTOR_LIB_DIR/drudge_health_readiness.sh"
 
-EVENT_LOG="$BORING_HOME/src/ohmyboring/adapters/events.py"
 doctor_run_id="doctor-$(date +%Y%m%dT%H%M%S)-$$"
 doctor_started_at="$(date +%s)"
 
@@ -163,13 +162,31 @@ bad()  { echo "✗ $1"; }
 # Non-fatal: something worth acting on that does not mean the write door is shut.
 warn() { echo "! $1"; }
 
+# The host CLI answers the event probes and the pieces that used to be inline Python (events,
+# doctor-probe). No binary, or one that predates them, means every one of those checks cannot
+# measure: that is said once, here, and each blocked check raises its own flag.
+DRUDGE_BIN="$BORING_HOME/drudge/target/release/drudge"
+drudge_why=""
+if [ ! -x "$DRUDGE_BIN" ]; then
+    drudge_why="host CLI not built: cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml ($DRUDGE_BIN is missing)"
+elif ! "$DRUDGE_BIN" events --help >/dev/null 2>&1 || ! "$DRUDGE_BIN" doctor-probe --help >/dev/null 2>&1; then
+    drudge_why="host CLI too old: $DRUDGE_BIN has no events/doctor-probe subcommand — cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml"
+fi
+drudge_noted=0
+# Prints the reason once per run; every caller then sets its own failed_* flag.
+note_no_drudge() {
+    [ "$drudge_noted" -eq 1 ] && return 0
+    drudge_noted=1
+    bad "cannot measure the event, hook, card and job probes — $drudge_why"
+}
+
 log_doctor_event() {
     status="$1"
     event_name="doctor"
     [ "$STRICT" -eq 1 ] && event_name="readiness"
     duration_s="$(($(date +%s) - doctor_started_at))"
-    if [ -f "$EVENT_LOG" ]; then
-        if ! uv run --locked --project "$BORING_HOME" python "$EVENT_LOG" --record doctor "$event_name" "$status" \
+    if [ -z "$drudge_why" ]; then
+        if ! "$DRUDGE_BIN" events record doctor "$event_name" "$status" \
             --field "run_id=$doctor_run_id" \
             --field "strict=$STRICT" \
             --field "duration_s=$duration_s" \
@@ -184,6 +201,7 @@ log_doctor_event() {
             --field "failed_codex=$failed_codex" \
             --field "failed_resolution=$failed_resolution" \
             --field "failed_freshness=$failed_freshness" \
+            --field "failed_midpoint=$failed_midpoint" \
             --field "failed_maintenance=$failed_maintenance" \
             --field "failed_card=$failed_card" \
             --field "failed_eventlog=$failed_eventlog" \
@@ -194,6 +212,8 @@ log_doctor_event() {
             --field "drudge_down=$drudge_down"; then
             echo "⚠ doctor event log write failed" >&2
         fi
+    else
+        echo "⚠ doctor event log write failed — $drudge_why" >&2
     fi
 }
 
@@ -362,25 +382,20 @@ fi
 
 # (a1b) The SessionEnd command must deliver its stdin to the script it runs: a command
 # backgrounded with `&` reads /dev/null, and that is how this hook ran for months on no payload.
-hook_cmd=$(uv run --locked --project "$BORING_HOME" python - "$settings" 2>/dev/null <<'PY'
-import json, sys
-try:
-    with open(sys.argv[1]) as fh:
-        doc = json.load(fh)
-except (OSError, ValueError):
-    sys.exit(2)
-for group in doc.get("hooks", {}).get("SessionEnd", []) or []:
-    for hook in group.get("hooks", []):
-        cmd = hook.get("command", "")
-        if "distill-session.py" in cmd:
-            print(cmd)
-            sys.exit(0)
-sys.exit(1)
-PY
-)
-probe_rc=$?
-if [ "$probe_rc" -eq 2 ]; then
+hook_cmd=""
+probe_rc=0
+if [ -z "$drudge_why" ]; then
+    hook_cmd=$("$DRUDGE_BIN" doctor-probe session-end-command "$settings" 2>/dev/null)
+    probe_rc=$?
+fi
+if [ -n "$drudge_why" ]; then
+    note_no_drudge
+    failed_hookprobe=1
+elif [ "$probe_rc" -eq 2 ]; then
     bad "Claude Code settings unreadable at $settings — cannot prove the SessionEnd hook receives its payload"
+    failed_hookprobe=1
+elif [ "$probe_rc" -gt 2 ]; then
+    bad "cannot measure the SessionEnd hook — drudge doctor-probe session-end-command exited $probe_rc"
     failed_hookprobe=1
 elif [ "$probe_rc" -ne 0 ]; then
     bad "no SessionEnd command running distill-session.py in $settings — the write-door hook is not registered"
@@ -648,36 +663,34 @@ else
     marker_writable=0
 fi
 
-# The marker TTLs come from the Python parser of boring.json `collect` (env INGEST_/COLLECT_*_TTL
-# already folded in); an unreadable boring.json leaves the value empty and the check below goes red.
+# The marker TTLs come from the engine binary's reading of boring.json `collect` (env
+# INGEST_/COLLECT_*_TTL already folded in); an unreadable boring.json leaves the value empty and
+# the check below goes red.
 collect_ttl() {
-    PYTHONPATH="$BORING_HOME/src${PYTHONPATH:+:$PYTHONPATH}" uv run --locked --project "$BORING_HOME" python - "$1" <<'PY'
-import sys
-from ohmyboring import config
-from ohmyboring.result import Ok
-match config.collect():
-    case Ok(collect):
-        print(int(getattr(collect, sys.argv[1] + "_ttl_seconds")))
-    case err:
-        print(err.error, file=sys.stderr)
-        sys.exit(1)
-PY
+    BORING_HOME="$BORING_HOME" "$DRUDGE_BIN" doctor-probe collect-ttl "$1"
 }
-pending_ttl_raw="${BORING_READINESS_PENDING_TTL:-$(collect_ttl pending)}"
-if pending_ttl="$(int_seconds "$pending_ttl_raw")"; then
-    :
-else
+if [ -n "$drudge_why" ] && [ -z "${BORING_READINESS_PENDING_TTL:-}" ]; then
+    note_no_drudge
+    failed_marker=1
     pending_ttl=0
-    bad "invalid pending marker TTL '$pending_ttl_raw' — set BORING_READINESS_PENDING_TTL or INGEST_PENDING_TTL to a positive integer second count"
-    failed_marker=1
-fi
-retry_ttl_raw="${BORING_READINESS_RETRY_TTL:-${BORING_READINESS_PENDING_TTL:-$(collect_ttl retry)}}"
-if retry_ttl="$(int_seconds "$retry_ttl_raw")"; then
-    :
-else
     retry_ttl=0
-    bad "invalid retry marker TTL '$retry_ttl_raw' — set BORING_READINESS_RETRY_TTL or INGEST_RETRY_TTL to a positive integer second count"
-    failed_marker=1
+else
+    pending_ttl_raw="${BORING_READINESS_PENDING_TTL:-$(collect_ttl pending)}"
+    if pending_ttl="$(int_seconds "$pending_ttl_raw")"; then
+        :
+    else
+        pending_ttl=0
+        bad "invalid pending marker TTL '$pending_ttl_raw' — set BORING_READINESS_PENDING_TTL or INGEST_PENDING_TTL to a positive integer second count"
+        failed_marker=1
+    fi
+    retry_ttl_raw="${BORING_READINESS_RETRY_TTL:-${BORING_READINESS_PENDING_TTL:-$(collect_ttl retry)}}"
+    if retry_ttl="$(int_seconds "$retry_ttl_raw")"; then
+        :
+    else
+        retry_ttl=0
+        bad "invalid retry marker TTL '$retry_ttl_raw' — set BORING_READINESS_RETRY_TTL or INGEST_RETRY_TTL to a positive integer second count"
+        failed_marker=1
+    fi
 fi
 now_s="$(date +%s)"
 stale_pending=0
@@ -762,26 +775,40 @@ fi
 # (d4) Recent resolution quality failures — these mean the write-door is reachable but
 # the distilled note was too shallow even after the one repair attempt.
 event_log_probe="$BORING_HOME/src/ohmyboring/adapters/events.py"
-if [ -f "$event_log_probe" ]; then
-    if BORING_EVENT_LOG="${BORING_EVENT_LOG:-$HOME/.cache/oh-my-boring/events.ndjson}" uv run --locked --project "$BORING_HOME" python "$event_log_probe" --recent-resolution-failures --max 3; then
-        ok "no recent resolution quality failures"
-    else
-        bad "recent resolution quality failures found — inspect make events or the BORING_EVENT_LOG fallback before briefing"; failed_resolution=1
-    fi
+if [ -n "$drudge_why" ]; then
+    note_no_drudge; failed_resolution=1
 else
-    bad "event log probe not found at $event_log_probe"; failed_resolution=1
+    resolution_out="$(BORING_EVENT_LOG="${BORING_EVENT_LOG:-$HOME/.cache/oh-my-boring/events.ndjson}" "$DRUDGE_BIN" events recent-resolution-failures --max 3 2>&1)"
+    resolution_rc=$?
+    case "$resolution_rc" in
+        0)
+            [ -z "$resolution_out" ] || echo "$resolution_out"
+            ok "no recent resolution quality failures"
+            ;;
+        1)
+            echo "$resolution_out"
+            bad "recent resolution quality failures found — inspect make events or the BORING_EVENT_LOG fallback before briefing"; failed_resolution=1
+            ;;
+        *)
+            bad "cannot measure recent resolution quality failures — drudge events recent-resolution-failures exited $resolution_rc: $(printf '%s' "$resolution_out" | head -n 1)"; failed_resolution=1
+            ;;
+    esac
 fi
 
 # (d4b) Gate staleness. A gate that stops running looks exactly like a gate that passes:
 # eval_graphrag_gate emitted twenty `ok` rows over four days in July, then went silent for five
 # weeks, and those stale rows were later read as evidence the graph was still covered. Silence
 # is the failure this names.
-if [ -f "$event_log_probe" ]; then
-    if gate_line="$(uv run --locked --project "$BORING_HOME" python "$event_log_probe" --stale-gates)"; then
-        ok "watched gates ran recently ($gate_line)"
-    else
-        bad "a watched gate has gone stale — it is not failing, it stopped running ($gate_line)"; failed_resolution=1
-    fi
+if [ -n "$drudge_why" ]; then
+    note_no_drudge; failed_resolution=1
+else
+    gate_line="$("$DRUDGE_BIN" events stale-gates 2>&1)"
+    gate_rc=$?
+    case "$gate_rc" in
+        0) ok "watched gates ran recently ($gate_line)" ;;
+        1) bad "a watched gate has gone stale — it is not failing, it stopped running ($gate_line)"; failed_resolution=1 ;;
+        *) bad "cannot measure watched gates — drudge events stale-gates exited $gate_rc: $(printf '%s' "$gate_line" | head -n 1)"; failed_resolution=1 ;;
+    esac
 fi
 
 event_spool="${BORING_EVENT_LOG:-$HOME/.cache/oh-my-boring/events.ndjson}"
@@ -798,7 +825,16 @@ else
     bad "event spool dir cannot be created ($spool_dir) — when the engine is down, session_end and injection_uptake rows are dropped with no trace anywhere"
     failed_eventlog=1
 fi
-sink_mode="$(BORING_EVENT_LOG="$event_spool" uv run --locked --project "$BORING_HOME" python "$event_log_probe" --sink-mode 2>/dev/null || true)"
+sink_mode=""
+if [ -z "$drudge_why" ]; then
+    sink_mode="$(BORING_EVENT_LOG="$event_spool" "$DRUDGE_BIN" events sink-mode 2>/dev/null)"
+    sink_rc=$?
+    if [ "$sink_rc" -gt 1 ]; then
+        bad "cannot measure the event sink mode — drudge events sink-mode exited $sink_rc"
+        failed_eventlog=1
+        sink_mode="UNMEASURED"
+    fi
+fi
 spool_rows=0
 if [ -f "$event_spool" ]; then
     spool_rows=$(wc -l <"$event_spool" 2>/dev/null | tr -d ' ')
@@ -840,6 +876,8 @@ case "$sink_mode" in
         ;;
     spool)
         warn "event sink is 'spool' — events bypass the engine store that scripts/uptake-verdict.py reads. An operator or test override, not the production shape."
+        ;;
+    UNMEASURED)
         ;;
     *)
         warn "event sink mode unreadable — the trapped-spool check was skipped, not passed"
@@ -982,21 +1020,22 @@ card_jobs_json="$HERMES_HOME/cron/jobs.json"
 if [ ! -r "$card_jobs_json" ]; then
     warn "morning card: 모름 — hermes 작업 기록이 없음 ($card_jobs_json) (not the same as working)"
 else
-    card_job_id=$(uv run --locked --project "$BORING_HOME" python - "$card_jobs_json" <<'PY'
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        jobs = json.load(fh).get("jobs", [])
-except Exception:
-    print("UNREADABLE")
-    raise SystemExit(0)
-for job in jobs:
-    if job.get("name") == "morning-card":
-        print(job.get("id") or "")
-        break
-PY
-)
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
+        failed_card=1
+        card_job_id="UNMEASURED"
+    else
+        card_job_id=$("$DRUDGE_BIN" doctor-probe card-job "$card_jobs_json" 2>/dev/null)
+        card_rc=$?
+        if [ "$card_rc" -gt 1 ]; then
+            bad "cannot measure the morning card — drudge doctor-probe card-job exited $card_rc"
+            failed_card=1
+            card_job_id="UNMEASURED"
+        fi
+    fi
     case "$card_job_id" in
+        UNMEASURED)
+            ;;
         UNREADABLE)
             warn "morning card: 모름 — hermes 작업 기록을 못 읽음 ($card_jobs_json) (not the same as working)"
             ;;
@@ -1017,26 +1056,22 @@ PY
                     card_failed=$(printf '%s\n' "$card_line" | grep -c 'FAILED' || true)
                     card_exit=$(printf '%s\n' "$card_line" | sed -n 's/.*exit=\([0-9][0-9]*\).*/\1/p')
                     # Staleness binds first: the script exits before writing any output when the
-                    # door is down, so yesterday's post must not read as today's. python because
-                    # GNU/BSD date differ; the filename is local time, so astimezone() attaches
-                    # this machine's offset and only calendar dates are compared.
-                    card_judge=$(uv run --locked --project "$BORING_HOME" python - "${card_file%.md}" "${BORING_NOW:-}" <<'PY'
-import sys
-from datetime import datetime, timedelta
-
-run = datetime.strptime(sys.argv[1], "%Y-%m-%d_%H-%M-%S").astimezone()
-now = datetime.strptime(sys.argv[2], "%Y-%m-%dT%H:%M:%S%z") if sys.argv[2] else datetime.now().astimezone()
-today_0805 = now.replace(hour=8, minute=5, second=0, microsecond=0)
-threshold = today_0805 if now >= today_0805 else today_0805 - timedelta(days=1)
-print(f"stale={int(run.date() < threshold.date())}")
-print(f"threshold={threshold.isoformat()}")
-print(f"run={run.isoformat()}")
-PY
-)
+                    # door is down, so yesterday's post must not read as today's. The engine binary
+                    # judges it because GNU/BSD date differ; the filename is local time, so this
+                    # machine's offset is attached and only calendar dates are compared.
+                    card_judge=$("$DRUDGE_BIN" doctor-probe card-judge "${card_file%.md}" "${BORING_NOW:-}" 2>/dev/null)
+                    judge_rc=$?
                     card_stale=$(printf '%s\n' "$card_judge" | sed -n 's/^stale=//p')
+                    if [ "$judge_rc" -gt 1 ]; then
+                        bad "cannot measure the morning card — drudge doctor-probe card-judge exited $judge_rc"
+                        failed_card=1
+                        card_stale="UNMEASURED"
+                    fi
                     card_threshold=$(printf '%s\n' "$card_judge" | sed -n 's/^threshold=//p')
                     card_run_at=$(printf '%s\n' "$card_judge" | sed -n 's/^run=//p')
                     case "$card_stale" in
+                        UNMEASURED)
+                            ;;
                         1)
                             bad "morning card did not run since $card_threshold"
                             failed_card=1
@@ -1280,10 +1315,6 @@ fi
 # nothing here went red. Each probe below is one of the places that stall showed up. "No reading"
 # is red in all of them — an unreadable queue, jobs file or container must never look like an
 # empty one.
-#
-# The readers are Python files written out first, not heredocs inside $( ): macOS /bin/sh is bash 3.2,
-# which cannot parse an unbalanced quote or paren (the regexes below) in a heredoc inside $( ).
-d7_tmp="$(mktemp -d)"
 
 # (d7a) The oldest waiting distill item. The queue is the hand-off between the SessionEnd hooks and
 # the hermes ingest worker (agents/shared/distill_queue.py queue_dir(): <MARK_DIR>/queue); a worker
@@ -1330,55 +1361,18 @@ if [ ! -d "$HERMES_HOME" ]; then
     warn "hermes job failures: 모름 — $HERMES_HOME does not exist, so no job was checked (not the same as working)"
 else
     cron_jobs_json="$HERMES_HOME/cron/jobs.json"
-    cat >"$d7_tmp/cron.py" <<'PY'
-import json, os, re, sys
-
-jobs_path, out_root = sys.argv[1], sys.argv[2]
-try:
-    with open(jobs_path, encoding="utf-8") as fh:
-        jobs = json.load(fh).get("jobs", [])
-except FileNotFoundError:
-    # Same reading as the morning-card check above: a hermes home with no job record at all is 모름.
-    print("ABSENT")
-    sys.exit(0)
-except (OSError, ValueError, AttributeError) as exc:
-    print(f"UNREADABLE\t{type(exc).__name__}")
-    sys.exit(0)
-failed_status = re.compile(r"^\*\*Status:\*\*\s*script failed", re.MULTILINE)
-error_line = re.compile(r"Error|Exception")
-enabled = judged = 0
-for job in jobs:
-    if not job.get("enabled"):
-        continue
-    enabled += 1
-    job_dir = os.path.join(out_root, str(job.get("id", "")))
-    try:
-        files = [os.path.join(job_dir, n) for n in os.listdir(job_dir)]
-        files = sorted((f for f in files if os.path.isfile(f)),
-                       key=lambda f: (os.path.getmtime(f), f), reverse=True)[:3]
-    except OSError:
-        continue
-    if len(files) < 3:
-        continue
-    judged += 1
-    texts = []
-    for path in files:
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                texts.append(fh.read())
-        except OSError:
-            break
-    if len(texts) < 3 or not all(failed_status.search(t) for t in texts):
-        continue
-    after = texts[0].split("stderr:", 1)[-1].splitlines()
-    lines = [ln.strip() for ln in after if ln.strip()]
-    first = next((ln for ln in lines if error_line.search(ln)), lines[0] if lines else "no stderr")
-    print(f"FAIL\t{job.get('name', '?')}\t{job.get('id', '?')}\t{first[:200]}")
-print(f"COUNT\t{enabled}\t{judged}")
-PY
-    cron_verdict=$(uv run --locked --project "$BORING_HOME" python "$d7_tmp/cron.py" "$cron_jobs_json" "$HERMES_HOME/cron/output")
-    cron_rc=$?
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
+        failed_cron=1
+        cron_verdict="UNMEASURED"
+        cron_rc=0
+    else
+        cron_verdict=$("$DRUDGE_BIN" doctor-probe cron-failures "$cron_jobs_json" "$HERMES_HOME/cron/output")
+        cron_rc=$?
+    fi
     case "$cron_verdict" in
+        UNMEASURED)
+            ;;
         ABSENT*)
             warn "hermes job failures: 모름 — no job record at $cron_jobs_json, so no job was checked (not the same as working)"
             ;;
@@ -1443,40 +1437,20 @@ EOF
         shared_bad=1
     fi
 fi
-cat >"$d7_tmp/hooks.py" <<'PY'
-import json, os, re, sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        doc = json.load(fh)
-    hooks = doc.get("hooks", {}) or {}
-    commands = [h.get("command", "") for groups in hooks.values() for g in groups for h in g.get("hooks", [])]
-except (OSError, ValueError, AttributeError, TypeError) as exc:
-    print(f"UNREADABLE\t{type(exc).__name__}")
-    sys.exit(0)
-absolute = re.compile(r"""(?:^|(?<=[\s'"=(]))(/(?:[\w.@+-]+/)*[\w.@+-]+)""")
-seen = set()
-for cmd in commands:
-    for path in absolute.findall(cmd):
-        if path in seen:
-            continue
-        seen.add(path)
-        if "/.claude/worktrees/" in path:
-            print(f"WORKTREE\t{path}")
-        elif not os.path.exists(path):
-            # The command may test the path itself and fall back (`S=<path>; [[ -r $S ]] && … || …`);
-            # then a missing path is the designed fallback, not a dead pointer. Say so, don't redden.
-            quoted = re.escape(path)
-            var = re.search(r"(\w+)=[\"']?" + quoted, cmd)
-            probe = r"-[efrxs]\s+[\"']?"
-            guarded = re.search(probe + quoted, cmd) or (
-                var and re.search(probe + r"\$\{?" + var.group(1) + r"\b", cmd))
-            print(f"{'GUARDED' if guarded else 'MISSING'}\t{path}")
-print(f"COUNT\t{len(seen)}")
-PY
-hook_paths=$(uv run --locked --project "$BORING_HOME" python "$d7_tmp/hooks.py" "$settings")
-hook_rc=$?
+# A command that names a path and tests for it itself (`S=<path>; [[ -r $S ]] && … || …`) falls
+# back by design: the probe says GUARDED for it, and that is a note, not a dead pointer.
+if [ -n "$drudge_why" ]; then
+    note_no_drudge
+    shared_bad=1
+    hook_paths="UNMEASURED"
+    hook_rc=0
+else
+    hook_paths=$("$DRUDGE_BIN" doctor-probe hook-paths "$settings")
+    hook_rc=$?
+fi
 case "$hook_paths" in
+    UNMEASURED)
+        ;;
     UNREADABLE*)
         bad "cannot measure hook paths — $settings is missing or not JSON (${hook_paths#UNREADABLE	})"
         shared_bad=1
@@ -1506,7 +1480,6 @@ if [ "$shared_bad" -eq 1 ]; then
 else
     ok "shared paths: boring-agent mounts ($agent_mount_n bind) are real, filled, non-worktree folders"
 fi
-rm -rf "$d7_tmp"
 
 if [ "$FIX" -eq 1 ]; then
     echo

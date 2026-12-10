@@ -1,0 +1,707 @@
+//! `drudge events <record|recent-resolution-failures|stale-gates|sink-mode>` — the four probes
+//! `scripts/doctor.sh` ran through `src/ohmyboring/adapters/events.py`, answered by the engine.
+//!
+//! Same stdout bytes and exit codes as the Python (`tests/events_parity.rs` runs both against a
+//! fake engine and a fake `gh`). The row a `record` writes is the one the hooks write
+//! ([`crate::hook::events`]); the reads follow `events.py` line by line, Python's slice and
+//! truthiness quirks included, because the doctor lines are built from them.
+
+use crate::hook::pyfmt::{py_str, splitlines, strip, truthy};
+use crate::hook::{Env, Outcome, events};
+use chrono::{DateTime, Duration as Span, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use serde_json::{Map, Value};
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::time::{Duration, Instant};
+
+const DEFAULT_RECENT_HOURS: i64 = 24;
+const GATE_WORKFLOW: &str = "ci.yml";
+const GATE_JOB: &str = "eval-gate";
+const DEFAULT_GATE_STALE_DAYS: i64 = 7;
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `events._parse_field`: `key=value`, the key stripped and non-empty, the value read as JSON
+/// when it is JSON (an empty one stays `""`), else kept as the text it was.
+pub fn parse_field(raw: &str) -> Result<(String, Value), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("field must be key=value: {raw}"));
+    };
+    let key = strip(key);
+    if key.is_empty() {
+        return Err(format!("field key is empty: {raw}"));
+    }
+    let text = strip(value);
+    let coerced = if text.is_empty() {
+        Value::String(String::new())
+    } else {
+        serde_json::from_str(text).unwrap_or_else(|_| Value::String(value.to_owned()))
+    };
+    Ok((key.to_owned(), coerced))
+}
+
+fn crash(msg: &str) -> Outcome {
+    Outcome {
+        stdout: String::new(),
+        stderr: format!("[events] {msg}\n"),
+        exit: 1,
+    }
+}
+
+/// `--record COMPONENT EVENT STATUS [--field k=v]…`: `dict(args.field)` keeps the first place of a
+/// repeated key and the last value; a field named like a positional is Python's `TypeError`.
+pub async fn record(
+    env: &Env,
+    component: &str,
+    event: &str,
+    status: &str,
+    fields: &[(String, Value)],
+) -> Outcome {
+    let mut unique: Vec<(String, Value)> = Vec::new();
+    for (key, value) in fields {
+        match unique.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value.clone(),
+            None => unique.push((key.clone(), value.clone())),
+        }
+    }
+    if let Some((key, _)) = unique
+        .iter()
+        .find(|(k, _)| matches!(k.as_str(), "component" | "event" | "status"))
+    {
+        return crash(&format!(
+            "append_event() got multiple values for argument '{key}'"
+        ));
+    }
+    let named: Vec<(&str, Value)> = unique
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let mut out = Outcome::default();
+    if let Err(e) = events::append(env, component, event, status, &named, &mut out).await {
+        out.warn(&format!("[events] write failed: {e}"));
+        out.exit = 1;
+    }
+    out
+}
+
+/// `--sink-mode`.
+pub fn sink_mode(env: &Env) -> Outcome {
+    Outcome {
+        stdout: format!("{}\n", events::sink_mode(env)),
+        ..Outcome::default()
+    }
+}
+
+// ───────────────────────── timestamps ─────────────────────────
+
+fn digits(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// The clock part of an ISO time: `HH`, `HHMM`, `HHMMSS`, `HH:MM`, `HH:MM:SS`, each with an optional
+/// fraction (more than six digits are cut at six, as `fromisoformat` does).
+fn parse_clock(text: &str) -> Option<NaiveTime> {
+    let (main, frac) = match text.split_once('.') {
+        Some((m, f)) => (m, Some(f)),
+        None => (text, None),
+    };
+    let (h, m, s) = if main.contains(':') {
+        let mut it = main.split(':');
+        let h = digits(it.next()?)?;
+        let m = it.next().map_or(Some(0), digits)?;
+        let s = it.next().map_or(Some(0), digits)?;
+        if it.next().is_some() {
+            return None;
+        }
+        (h, m, s)
+    } else {
+        match main.len() {
+            2 => (digits(main)?, 0, 0),
+            4 => (digits(&main[..2])?, digits(&main[2..])?, 0),
+            6 => (
+                digits(&main[..2])?,
+                digits(&main[2..4])?,
+                digits(&main[4..])?,
+            ),
+            _ => return None,
+        }
+    };
+    let micros = match frac {
+        None => 0,
+        Some(f) => {
+            digits(f)?;
+            let cut: String = f.chars().chain(std::iter::repeat('0')).take(6).collect();
+            digits(&cut)?
+        }
+    };
+    NaiveTime::from_hms_micro_opt(h, m, s, micros)
+}
+
+/// `+HH`, `+HH:MM`, `+HHMM` (seconds ignored): seconds east of UTC.
+fn parse_offset(text: &str) -> Option<i64> {
+    let sign = match text.chars().next()? {
+        '+' => 1,
+        '-' => -1,
+        _ => return None,
+    };
+    let body = &text[1..];
+    let (h, m) = if body.contains(':') {
+        let mut it = body.split(':');
+        (digits(it.next()?)?, it.next().map_or(Some(0), digits)?)
+    } else {
+        match body.len() {
+            2 => (digits(body)?, 0),
+            4 | 6 => (digits(&body[..2])?, digits(&body[2..4])?),
+            _ => return None,
+        }
+    };
+    (h < 24 && m < 60).then(|| sign * (i64::from(h) * 3600 + i64::from(m) * 60))
+}
+
+/// `events._parse_ts`: ISO text → an instant in UTC (no offset reads as UTC); `None` when it is
+/// empty or will not parse.
+pub fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
+    if value.is_empty() {
+        return None;
+    }
+    let text = value.replace('Z', "+00:00");
+    let (date, rest) =
+        if text.len() >= 10 && text.is_char_boundary(10) && text.as_bytes()[4] == b'-' {
+            (
+                NaiveDate::parse_from_str(&text[..10], "%Y-%m-%d").ok()?,
+                &text[10..],
+            )
+        } else if text.len() >= 8 && text.is_char_boundary(8) {
+            (
+                NaiveDate::parse_from_str(&text[..8], "%Y%m%d").ok()?,
+                &text[8..],
+            )
+        } else {
+            return None;
+        };
+    if rest.is_empty() {
+        return Some(date.and_time(NaiveTime::MIN).and_utc());
+    }
+    let mut chars = rest.chars();
+    chars.next()?;
+    let tail = chars.as_str();
+    let split = tail.find(['+', '-']).unwrap_or(tail.len());
+    let clock = parse_clock(&tail[..split])?;
+    let offset = if split == tail.len() {
+        0
+    } else {
+        parse_offset(&tail[split..])?
+    };
+    let naive: NaiveDateTime = date.and_time(clock);
+    Some(naive.and_utc() - Span::seconds(offset))
+}
+
+// ───────────────────────── the engine read ─────────────────────────
+
+/// Already vetted by `recent_resolution_failures`, so a bad value cannot reach the fallback.
+fn timeout(env: &Env) -> Duration {
+    events::sink_timeout(env).map_or(Duration::from_millis(500), Duration::from_secs_f64)
+}
+
+/// `events._normalize_engine_event`.
+fn normalize(entry: &Map<String, Value>) -> Map<String, Value> {
+    let mut event = Map::new();
+    if let Some(Value::Object(attributes)) = entry.get("attributes") {
+        event.extend(attributes.clone());
+    }
+    event.extend(entry.clone());
+    if event.contains_key("event_name") && !event.contains_key("event") {
+        let name = event["event_name"].clone();
+        event.insert("event".to_owned(), name);
+    }
+    if event.contains_key("observed_at") && !event.contains_key("ts") {
+        let at = event["observed_at"].clone();
+        event.insert("ts".to_owned(), at);
+    }
+    event
+}
+
+/// `events._fetch_engine_events(limit, event_name=…)`: `None` = the sink is off or the read failed
+/// (one stderr line says why, except for a reply that is JSON of the wrong shape).
+async fn fetch_engine_events(
+    env: &Env,
+    limit: u32,
+    event_name: &str,
+    out: &mut Outcome,
+) -> Option<Vec<Map<String, Value>>> {
+    let url = events::sink_url(env)?;
+    let limit_text = limit.to_string();
+    let query = reqwest::Url::parse_with_params(
+        "http://q/",
+        [("limit", limit_text.as_str()), ("event", event_name)],
+    )
+    .ok()?
+    .query()?
+    .to_owned();
+    let span = timeout(env);
+    let client = reqwest::Client::builder()
+        .connect_timeout(span)
+        .read_timeout(span)
+        .build()
+        .ok()?;
+    let reply = async {
+        let resp = client
+            .get(format!("{url}?{query}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP Error {}: {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or_default()
+            ));
+        }
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Value>(text).map_err(|e| e.to_string())
+    }
+    .await;
+    let body = match reply {
+        Ok(body) => body,
+        Err(why) => {
+            out.warn(&format!("[event-log] DB read failed: {why}"));
+            return None;
+        }
+    };
+    let entries = body.get("entries")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .rev()
+            .filter_map(Value::as_object)
+            .map(normalize)
+            .collect(),
+    )
+}
+
+/// `events.iter_events()`: the spool's JSON-object lines; `Err` = a read that raised.
+fn spool_events(env: &Env) -> Result<Vec<Map<String, Value>>, String> {
+    let path = events::spool_path(env);
+    if !std::path::Path::new(&path).exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("{path} is not UTF-8: {e}"))?;
+    Ok(splitlines(&text)
+        .into_iter()
+        .filter(|line| !strip(line).is_empty())
+        .filter_map(|line| match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        })
+        .collect())
+}
+
+fn text_of(event: &Map<String, Value>, key: &str) -> String {
+    event
+        .get(key)
+        .filter(|v| truthy(v))
+        .map(py_str)
+        .unwrap_or_default()
+}
+
+fn is_failure(event: &Map<String, Value>) -> bool {
+    event.get("verifier_status").and_then(Value::as_str) == Some("failed")
+        || event.get("status").and_then(Value::as_str) == Some("failed")
+}
+
+/// `",".join(event.get("missing_fields") or [])`: `None` where Python's `join` raises.
+fn join_missing(value: Option<&Value>) -> Option<String> {
+    let Some(v) = value.filter(|v| truthy(v)) else {
+        return Some(String::new());
+    };
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .map(|i| i.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .map(|s| s.join(",")),
+        Value::String(s) => Some(s.chars().map(String::from).collect::<Vec<_>>().join(",")),
+        Value::Object(map) => Some(map.keys().cloned().collect::<Vec<_>>().join(",")),
+        _ => None,
+    }
+}
+
+fn env_int(env: &Env, name: &str, default: i64) -> Result<i64, String> {
+    match env.nonempty(name) {
+        None => Ok(default),
+        Some(raw) => strip(raw)
+            .replace('_', "")
+            .parse::<i64>()
+            .map_err(|_| format!("{name}={raw:?} is not an integer")),
+    }
+}
+
+/// `--recent-resolution-failures [--max N] [--hours H]`.
+pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>) -> Outcome {
+    let hours = match hours {
+        Some(h) => h,
+        None => match env_int(env, "BORING_EVENT_RECENT_HOURS", DEFAULT_RECENT_HOURS) {
+            Ok(h) => h,
+            Err(e) => return crash(&e),
+        },
+    };
+    let Some(cutoff) = Span::try_hours(hours).and_then(|s| Utc::now().checked_sub_signed(s)) else {
+        return crash("hours out of range");
+    };
+    if events::sink_url(env).is_some()
+        && let Err(e) = events::sink_timeout(env)
+    {
+        return crash(&e);
+    }
+    let mut out = Outcome::default();
+    let rows = match fetch_engine_events(env, 1000, "distill_resolution", &mut out).await {
+        Some(rows) => rows,
+        None => match spool_events(env) {
+            Ok(rows) => rows,
+            Err(e) => return crash(&e),
+        },
+    };
+    let mut latest: Vec<((String, String), usize)> = Vec::new();
+    let mut anonymous: Vec<usize> = Vec::new();
+    for (idx, event) in rows.iter().enumerate() {
+        if event.get("event").and_then(Value::as_str) != Some("distill_resolution") {
+            continue;
+        }
+        if let Some(ts) = parse_ts(&text_of(event, "ts"))
+            && ts < cutoff
+        {
+            continue;
+        }
+        let session = ["session_id", "run_id"]
+            .iter()
+            .find_map(|k| event.get(*k).filter(|v| truthy(v)));
+        let Some(session) = session else {
+            if is_failure(event) {
+                anonymous.push(idx);
+            }
+            continue;
+        };
+        let key = (py_str(session), text_of(event, "resolution"));
+        match latest.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = idx,
+            None => latest.push((key, idx)),
+        }
+    }
+    let mut failures: Vec<usize> = anonymous
+        .into_iter()
+        .chain(
+            latest
+                .into_iter()
+                .map(|(_, i)| i)
+                .filter(|i| is_failure(&rows[*i])),
+        )
+        .collect();
+    failures.sort_unstable();
+    // `failures[-limit:]`: 0 is the whole list, a negative limit drops that many from the front.
+    let start = match max {
+        n if n > 0 => failures
+            .len()
+            .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX)),
+        0 => 0,
+        n => failures
+            .len()
+            .min(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)),
+    };
+    let failures = &failures[start..];
+    let log = events::spool_path(env);
+    if failures.is_empty() {
+        out.stdout = format!("resolution_quality recent_failures=0 log={log}\n");
+        return out;
+    }
+    out.stdout = format!(
+        "resolution_quality recent_failures={} log={log}\n",
+        failures.len()
+    );
+    for &idx in failures {
+        let event = &rows[idx];
+        let shown = |key: &str| event.get(key).map_or_else(String::new, py_str);
+        let Some(missing) = join_missing(event.get("missing_fields")) else {
+            out.stderr.push_str("[events] can only join an iterable\n");
+            out.exit = 1;
+            return out;
+        };
+        let _ = writeln!(
+            out.stdout,
+            "  session={} resolution={} remember={} missing={missing}",
+            shown("session_id"),
+            shown("resolution"),
+            shown("remember_status"),
+        );
+    }
+    out.exit = 1;
+    out
+}
+
+// ───────────────────────── the eval gate ─────────────────────────
+
+/// `gh` argv tail → (return code, output). The seam the unit tests replace.
+pub type GhCall<'a> = &'a dyn Fn(&[String]) -> (i32, String);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateState {
+    Fresh(i64),
+    Stale(i64),
+    Failed(String, i64),
+    Unmeasurable(String),
+}
+
+fn py_list_repr(args: &[String]) -> String {
+    let items: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// `events._run_gh`: `gh` from PATH, 30 seconds. A start failure or a timeout is (127, why).
+#[must_use]
+pub fn run_gh(args: &[String]) -> (i32, String) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut child = match std::process::Command::new("gh")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let why = match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    "FileNotFoundError: [Errno 2] No such file or directory: 'gh'".to_owned()
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    "PermissionError: [Errno 13] Permission denied: 'gh'".to_owned()
+                }
+                _ => format!("OSError: {e}"),
+            };
+            return (127, why);
+        }
+    };
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= GH_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut full = vec!["gh".to_owned()];
+                full.extend_from_slice(args);
+                return (
+                    127,
+                    format!(
+                        "TimeoutExpired: Command '{}' timed out after 30 seconds",
+                        py_list_repr(&full)
+                    ),
+                );
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return (127, format!("OSError: {e}")),
+        }
+    };
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|s| -s))
+        .unwrap_or(-1);
+    let (out, err) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    if code == 0 {
+        (code, out)
+    } else {
+        (code, strip(&err).to_owned())
+    }
+}
+
+fn gh_json(gh: GhCall<'_>, args: &[String]) -> Result<Value, String> {
+    let (code, out) = gh(args);
+    if code != 0 {
+        return Err(format!(
+            "gh failed ({code}): {}",
+            out.chars().take(120).collect::<String>()
+        ));
+    }
+    serde_json::from_str(&out).map_err(|_| "gh output is not JSON".to_owned())
+}
+
+/// `events._parse_gate_job`: `None` = this run says nothing about the gate, keep walking.
+fn parse_gate_job(jobs: &Value, now: DateTime<Utc>, limit: i64) -> Option<GateState> {
+    let first = jobs
+        .get("jobs")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .filter_map(Value::as_object)
+                .find(|j| j.get("name").and_then(Value::as_str) == Some(GATE_JOB))
+        })?;
+    let conclusion = first
+        .get("conclusion")
+        .filter(|v| truthy(v))
+        .map(py_str)
+        .unwrap_or_default();
+    if conclusion != "success" && conclusion != "failure" {
+        return None;
+    }
+    let Some(done) = parse_ts(&text_of(first, "completed_at")) else {
+        return Some(GateState::Unmeasurable(format!(
+            "job {GATE_JOB} has no completed_at"
+        )));
+    };
+    // `timedelta.days` floors, so a completion in the future reads as a negative day count.
+    let micros = (now - done).num_microseconds().unwrap_or(i64::MAX);
+    let days = micros.div_euclid(86_400_000_000);
+    if conclusion != "success" {
+        return Some(GateState::Failed(conclusion, days));
+    }
+    Some(if days > limit {
+        GateState::Stale(days)
+    } else {
+        GateState::Fresh(days)
+    })
+}
+
+/// `events.eval_gate_state`: the newest finished `ci.yml` runs on main, the first whose
+/// `eval-gate` job succeeded or failed.
+pub fn eval_gate_state(gh: GhCall<'_>, now: DateTime<Utc>, limit: i64) -> GateState {
+    let runs_path = format!(
+        "repos/{{owner}}/{{repo}}/actions/workflows/{GATE_WORKFLOW}/runs?branch=main&status=completed&per_page=20"
+    );
+    let runs = match gh_json(gh, &["api".to_owned(), runs_path]) {
+        Ok(runs) => runs,
+        Err(why) => return GateState::Unmeasurable(why),
+    };
+    let ids: Vec<String> = runs
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_object)
+                .filter_map(|r| r.get("id").filter(|v| truthy(v)).map(py_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in &ids {
+        let path = format!("repos/{{owner}}/{{repo}}/actions/runs/{id}/jobs");
+        let jobs = match gh_json(gh, &["api".to_owned(), path]) {
+            Ok(jobs) => jobs,
+            Err(why) => return GateState::Unmeasurable(why),
+        };
+        if let Some(state) = parse_gate_job(&jobs, now, limit) {
+            return state;
+        }
+    }
+    GateState::Unmeasurable(format!(
+        "no run of the last {} has a finished {GATE_JOB} job",
+        ids.len()
+    ))
+}
+
+/// `events.gate_line`: (ok, line).
+#[must_use]
+pub fn gate_line(state: &GateState, limit: i64) -> (bool, String) {
+    match state {
+        GateState::Fresh(days) => (
+            true,
+            format!("gate={GATE_JOB} fresh ({days}d ago, <= {limit}d)"),
+        ),
+        GateState::Stale(days) => (
+            false,
+            format!("gate={GATE_JOB} stale: last success {days}d ago (> {limit}d)"),
+        ),
+        GateState::Failed(conclusion, days) => (
+            false,
+            format!("gate={GATE_JOB} {conclusion} in latest main run ({days}d ago)"),
+        ),
+        GateState::Unmeasurable(reason) => (
+            false,
+            format!("gate={GATE_JOB} 못 잼 (unmeasurable): {reason}"),
+        ),
+    }
+}
+
+/// `--stale-gates`: the line, exit 0 when the gate is fresh and 1 otherwise.
+pub fn stale_gates(env: &Env, gh: GhCall<'_>, now: DateTime<Utc>) -> Outcome {
+    let limit = match env_int(env, "BORING_GATE_STALE_DAYS", DEFAULT_GATE_STALE_DAYS) {
+        Ok(l) => l,
+        Err(e) => return crash(&e),
+    };
+    let (ok, line) = gate_line(&eval_gate_state(gh, now, limit), limit);
+    Outcome {
+        stdout: format!("{line}\n"),
+        stderr: String::new(),
+        exit: i32::from(!ok),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_are_json_when_they_can_be() {
+        assert_eq!(parse_field("n=3").unwrap(), ("n".into(), Value::from(3)));
+        assert_eq!(
+            parse_field(" k = x y").unwrap().1,
+            Value::String(" x y".into())
+        );
+        assert_eq!(parse_field("e=  ").unwrap().1, Value::String(String::new()));
+        assert!(parse_field("novalue").is_err());
+        assert!(parse_field(" =1").is_err());
+    }
+
+    #[test]
+    fn timestamps_read_like_fromisoformat() {
+        let utc = |s: &str| parse_ts(s).map(|t| t.to_rfc3339());
+        assert_eq!(
+            utc("2026-12-10T08:00:00Z").as_deref(),
+            Some("2026-12-10T08:00:00+00:00")
+        );
+        assert_eq!(
+            utc("2026-12-10T17:00:00+09:00").as_deref(),
+            Some("2026-12-10T08:00:00+00:00")
+        );
+        assert_eq!(
+            utc("2026-12-10 08:00:00.5").as_deref(),
+            Some("2026-12-10T08:00:00.500+00:00")
+        );
+        assert_eq!(
+            utc("2026-12-10").as_deref(),
+            Some("2026-12-10T00:00:00+00:00")
+        );
+        assert_eq!(utc("not a time"), None);
+        assert_eq!(utc(""), None);
+    }
+
+    #[test]
+    fn a_missing_gh_is_a_measurement_failure_not_a_pass() {
+        let gone = |_: &[String]| (127, "FileNotFoundError: gone".to_owned());
+        let state = eval_gate_state(&gone, Utc::now(), 7);
+        assert_eq!(
+            gate_line(&state, 7),
+            (
+                false,
+                "gate=eval-gate 못 잼 (unmeasurable): gh failed (127): FileNotFoundError: gone"
+                    .to_owned()
+            )
+        );
+    }
+}

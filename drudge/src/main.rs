@@ -197,6 +197,84 @@ enum Cmd {
         #[command(subcommand)]
         sub: HookCmd,
     },
+    /// Workflow-event probes doctor runs (replaces adapters/events.py's --record, --sink-mode,
+    /// --recent-resolution-failures and --stale-gates). Opens no database
+    Events {
+        #[command(subcommand)]
+        sub: EventsCmd,
+    },
+    /// The pieces scripts/doctor.sh used to run as inline Python. Opens no database
+    DoctorProbe {
+        #[command(subcommand)]
+        sub: ProbeCmd,
+    },
+}
+
+fn field_arg(raw: &str) -> Result<(String, serde_json::Value), String> {
+    drudge::events_cli::parse_field(raw)
+}
+
+#[derive(Subcommand)]
+enum EventsCmd {
+    /// Write one event the way the hooks do: the door's /events, and the spool when it is due
+    Record {
+        component: String,
+        event: String,
+        status: String,
+        /// key=value; the value is JSON when it parses as JSON, else text
+        #[arg(long = "field", value_parser = field_arg)]
+        fields: Vec<(String, serde_json::Value)>,
+    },
+    /// Distill-resolution failures of the last hours (exit 1 when there are any)
+    RecentResolutionFailures {
+        #[arg(long, default_value_t = 3, allow_negative_numbers = true)]
+        max: i64,
+        #[arg(long, allow_negative_numbers = true)]
+        hours: Option<i64>,
+    },
+    /// Is the CI eval-gate job still running (reads GitHub through `gh`)
+    StaleGates,
+    /// db | spool | both
+    SinkMode,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Ttl {
+    Pending,
+    Retry,
+}
+
+#[derive(Subcommand)]
+enum ProbeCmd {
+    /// First SessionEnd command naming distill-session.py (exit 2 = settings unreadable)
+    SessionEndCommand { settings: String },
+    /// Marker TTL seconds from boring.json `collect`, env on top
+    CollectTtl {
+        #[arg(value_enum)]
+        which: Ttl,
+    },
+    /// Id of hermes's morning-card job
+    CardJob { jobs: String },
+    /// stale/threshold/run lines for the newest card output
+    CardJudge {
+        /// output file name without .md
+        stem: String,
+        /// %Y-%m-%dT%H:%M:%S%z; empty or absent = the clock
+        now: Option<String>,
+    },
+    /// Hermes jobs whose last three runs all failed
+    CronFailures { jobs: String, output_dir: String },
+    /// Absolute paths the Claude hook commands name
+    HookPaths { settings: String },
+}
+
+/// Write what a probe found, as the Python it replaces did: stderr first, then stdout, then exit.
+fn finish(outcome: &drudge::hook::Outcome) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
+    let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
+    let _ = std::io::stdout().flush();
+    std::process::exit(outcome.exit);
 }
 
 #[derive(Subcommand)]
@@ -251,6 +329,48 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
         let _ = std::io::stdout().flush();
         std::process::exit(outcome.exit);
+    }
+    // Doctor's probes read files, the spool and `gh`; like the hook they must not wait on (or fail
+    // with) the engine's own config.
+    if let Cmd::Events { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            EventsCmd::Record {
+                component,
+                event,
+                status,
+                fields,
+            } => drudge::events_cli::record(&env, component, event, status, fields).await,
+            EventsCmd::RecentResolutionFailures { max, hours } => {
+                drudge::events_cli::recent_resolution_failures(&env, *max, *hours).await
+            }
+            EventsCmd::StaleGates => {
+                drudge::events_cli::stale_gates(&env, &drudge::events_cli::run_gh, Utc::now())
+            }
+            EventsCmd::SinkMode => drudge::events_cli::sink_mode(&env),
+        };
+        finish(&outcome);
+    }
+    if let Cmd::DoctorProbe { sub } = &cli.cmd {
+        use drudge::doctor_probe as probe;
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            ProbeCmd::SessionEndCommand { settings } => probe::session_end_command(settings),
+            ProbeCmd::CollectTtl { which } => probe::collect_ttl(
+                &env,
+                match which {
+                    Ttl::Pending => "pending",
+                    Ttl::Retry => "retry",
+                },
+            ),
+            ProbeCmd::CardJob { jobs } => probe::card_job(jobs),
+            ProbeCmd::CardJudge { stem, now } => {
+                probe::card_judge(stem, now.as_deref().unwrap_or_default())
+            }
+            ProbeCmd::CronFailures { jobs, output_dir } => probe::cron_failures(jobs, output_dir),
+            ProbeCmd::HookPaths { settings } => probe::hook_paths(settings),
+        };
+        finish(&outcome);
     }
     // BORING_VECTOR: default off = wiki first-class (no Postgres connection, simple). Turn on to enable pgvector (vector+graph).
     // unset/off → don't open Store → start engine/CLI without Postgres. (aligned with the wiki-primary trend)
@@ -709,6 +829,8 @@ async fn main() -> Result<()> {
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }
+        | Cmd::Events { .. }
+        | Cmd::DoctorProbe { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {
             let store = store.as_ref().context(VEC_OFF)?;
