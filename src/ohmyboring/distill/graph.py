@@ -9,7 +9,17 @@ from langgraph.graph.state import CompiledStateGraph
 
 from ohmyboring.distill import polish as polish_engine
 from ohmyboring.distill import settings
-from ohmyboring.distill.nodes import draft, language, note, polish, remember, repair, skip, verify
+from ohmyboring.distill.nodes import (
+    draft,
+    draft_chunks,
+    language,
+    note,
+    polish,
+    remember,
+    repair,
+    skip,
+    verify,
+)
 from ohmyboring.distill.resolution import evidence_tokens_unreachable
 from ohmyboring.distill.state import DistillState
 
@@ -20,6 +30,7 @@ Node = Callable[[DistillState], dict[str, Any]]
 class Steps:
     no_evidence: Node
     draft: Node
+    draft_chunks: Node
     skip: Node
     retry_language: Node
     prepare: Node
@@ -38,7 +49,14 @@ class Steps:
 def _at_start(state: DistillState) -> str:
     if evidence_tokens_unreachable(state["text"], settings.distill_resolution()):
         return "no_evidence"
-    return "draft"
+    limit = state.get("chunk_chars")
+    return "draft_chunks" if limit and len(state["text"]) > limit else "draft"
+
+
+def _after_draft_chunks(state: DistillState) -> str:
+    if state["parsed"] is None:
+        return END
+    return "skip" if state["parsed"].get("skip") else "verify"
 
 
 def _after_draft(state: DistillState) -> str:
@@ -55,6 +73,8 @@ def _after_prepare(state: DistillState) -> str:
 
 
 def _after_verify(state: DistillState) -> str:
+    if state.get("chunked"):
+        return "remember" if state["verified"] else "give_up"
     return "polish" if state["verified"] else "repair_call"
 
 
@@ -83,6 +103,7 @@ def build(steps: Steps) -> CompiledStateGraph:
     for name in (
         "no_evidence",
         "draft",
+        "draft_chunks",
         "skip",
         "retry_language",
         "prepare",
@@ -101,6 +122,7 @@ def build(steps: Steps) -> CompiledStateGraph:
 
     graph.add_conditional_edges(START, _at_start)
     graph.add_conditional_edges("draft", _after_draft)
+    graph.add_conditional_edges("draft_chunks", _after_draft_chunks)
     graph.add_edge("retry_language", "prepare")
     graph.add_conditional_edges("prepare", _after_prepare)
     graph.add_conditional_edges("verify", _after_verify)
@@ -119,6 +141,7 @@ graph = build(
     Steps(
         no_evidence=skip.no_evidence,
         draft=draft.draft,
+        draft_chunks=draft_chunks.draft_chunks,
         skip=skip.skip,
         retry_language=language.retry_language,
         prepare=note.prepare,

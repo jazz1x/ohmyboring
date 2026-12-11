@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use drudge::{
-    ask, audit, code_index, config, frontmatter, graph, ingest, llm, retrieve, serve, store, vault,
+    ask, audit, code_index, config, entity_apply, frontmatter, graph, ingest, label_judge, llm,
+    retention, retrieve, serve, steward, store, vault, vector::VectorIndex,
 };
 use std::path::PathBuf;
 
@@ -57,11 +58,111 @@ enum Cmd {
         #[arg(long)]
         repository: Option<String>,
     },
+    /// Fill anchor_hash/anchor_symbol of open claims that have an anchor but no hash (roots come from code_index.sources only)
+    AnchorBackfill {
+        /// Judge and print the same report, write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect the isolated source-code corpus
     CodeStatus {
         /// Stable repository id (default: every indexed repository)
         #[arg(long)]
         repository: Option<String>,
+    },
+    /// Copy the vectors from pgvector into SurrealDB (vector.surreal in boring.json), replacing what
+    /// is there, then print per table the row count and key-set hash of both sides
+    VectorFill,
+    /// Read-only (the doctor line): on backend=surreal, compare pgvector and SurrealDB per table
+    /// by row count and key-set hash and fail when they differ; on pgvector say it does not apply
+    VectorCheck,
+    /// On backend=surreal: every enabled source's files on disk against the sha Surreal holds for
+    /// them; fails when a file differs, is not indexed, or is indexed but gone. `code-sync` writes
+    /// Surreal directly. On pgvector it does not apply
+    CodeCheck,
+    /// On backend=surreal: one copy pass of the four log tables (event_log, query_log,
+    /// recall_label, sync_state) from pg into SurrealDB, then every pg row against Surreal's row
+    /// value by value; fails when they differ. The sync loop runs the same pass. On pgvector it
+    /// does not apply
+    LogCopy,
+    /// On backend=surreal: swap-in rebuild of every HNSW index whose rows changed since the last
+    /// swap (define a new-named index, confirm it built, remove the old one); fails when any table
+    /// failed, the old index staying. On pgvector it does not apply
+    VectorSwap,
+    /// Raw session retention: archive old transcripts, delete ancient archives and stale markers
+    /// (dry-run unless --apply; the ~/.cache/boring-distill markers say what was distilled)
+    Retention {
+        /// actually archive/delete instead of printing the plan
+        #[arg(long)]
+        apply: bool,
+        /// with --apply: skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Vault note hygiene: canonical `project:` slug and no placeholder tags, each rewritten note
+    /// backed up to `<note>.md.bak`; owner-written notes are only reported (dry-run unless --fix)
+    Steward {
+        /// vault root (default: $BORING_VAULT_DIR, then $BORING_HOME/vault, then ~/oh-my-boring/vault)
+        #[arg(long)]
+        vault: Option<String>,
+        /// actually rewrite instead of printing the plan
+        #[arg(long)]
+        fix: bool,
+        /// with --fix: skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// print the folder-name check line instead (`-` = checkout roots not configured, empty =
+        /// no split, else `project(n)→repo/repo, …`); non-zero exit when the scan itself failed
+        #[arg(long, conflicts_with_all = ["fix", "yes"])]
+        folder_splits: bool,
+        /// with --folder-splits: colon-separated checkout roots (default: boring.json checkout_roots)
+        #[arg(long, requires = "folder_splits")]
+        checkout_roots: Option<String>,
+    },
+    /// Ask the local model whether each injected recall hit would have helped and store the
+    /// verdicts through the door (replaces `scripts/label-recall.py --judge`)
+    LabelJudge {
+        /// queries to sample
+        #[arg(long, default_value_t = 5)]
+        queries: i64,
+        /// hits per query
+        #[arg(long, default_value_t = 3)]
+        hits: i64,
+        /// query_log rows to scan
+        #[arg(long, default_value_t = 200)]
+        scan: i64,
+        /// judge but store nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Add the concepts a model picked (JSONL {source_path, picked:[slug]}) to each note's
+    /// frontmatter `concepts:`, recording them under `concepts_proposed:`. The next sync reads the
+    /// edges; the graph is not written here
+    EntityApply {
+        /// picks JSONL file
+        picks: String,
+        /// vault root (default: $BORING_VAULT_DIR, then $BORING_HOME/vault, then ~/oh-my-boring/vault);
+        /// a note that does not resolve (symlinks followed) under its wiki folder is refused
+        #[arg(long)]
+        vault: Option<String>,
+        /// count what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Take back exactly what `concepts_proposed:` lists (a picks file names the notes, or --all
+    /// walks the vault wiki folder)
+    EntityRevert {
+        /// picks JSONL file naming the notes
+        picks: Option<String>,
+        /// vault root, same default as entity-apply; its wiki folder is the guard (and what --all walks)
+        #[arg(long)]
+        vault: Option<String>,
+        /// every note in the vault wiki folder
+        #[arg(long)]
+        all: bool,
+        /// count what would change, write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Delete orphan semantic nodes (remove edge-unreferenced legacy remnants)
     Gc,
@@ -72,6 +173,9 @@ enum Cmd {
         /// vault root (default: $BORING_VAULT_DIR or $HOME/oh-my-boring/vault)
         #[arg(long)]
         vault: Option<String>,
+        /// visit every wiki note instead of only the ones a change can reach
+        #[arg(long)]
+        full: bool,
     },
     /// HTTP resident daemon — ingest/ask/graph/audit API + background scheduler
     Serve,
@@ -87,6 +191,112 @@ enum Cmd {
         #[command(subcommand)]
         sub: VaultCmd,
     },
+    /// Claude Code UserPromptSubmit hook: payload JSON on stdin, hook output on stdout, the door
+    /// (BORING_DOOR_URL) over HTTP. Opens no database and reads no boring.json config
+    Hook {
+        #[command(subcommand)]
+        sub: HookCmd,
+    },
+    /// Workflow-event probes doctor runs (replaces adapters/events.py's --record, --sink-mode,
+    /// --recent-resolution-failures and --stale-gates). Opens no database
+    Events {
+        #[command(subcommand)]
+        sub: EventsCmd,
+    },
+    /// The pieces scripts/doctor.sh used to run as inline Python. Opens no database
+    DoctorProbe {
+        #[command(subcommand)]
+        sub: ProbeCmd,
+    },
+}
+
+fn field_arg(raw: &str) -> Result<(String, serde_json::Value), String> {
+    drudge::events_cli::parse_field(raw)
+}
+
+#[derive(Subcommand)]
+enum EventsCmd {
+    /// Write one event the way the hooks do: the door's /events, and the spool when it is due
+    Record {
+        component: String,
+        event: String,
+        status: String,
+        /// key=value; the value is JSON when it parses as JSON, else text
+        #[arg(long = "field", value_parser = field_arg)]
+        fields: Vec<(String, serde_json::Value)>,
+    },
+    /// Distill-resolution failures of the last hours (exit 1 when there are any)
+    RecentResolutionFailures {
+        #[arg(long, default_value_t = 3, allow_negative_numbers = true)]
+        max: i64,
+        #[arg(long, allow_negative_numbers = true)]
+        hours: Option<i64>,
+    },
+    /// Is the CI eval-gate job still running (reads GitHub through `gh`)
+    StaleGates,
+    /// db | spool | both
+    SinkMode,
+    /// Spool rows of the kinds the verdict reads, split by its window (reads the spool only)
+    VerdictSpoolLoss,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Ttl {
+    Pending,
+    Retry,
+}
+
+#[derive(Subcommand)]
+enum ProbeCmd {
+    /// First SessionEnd command naming distill-session.py (exit 2 = settings unreadable)
+    SessionEndCommand { settings: String },
+    /// Marker TTL seconds from boring.json `collect`, env on top
+    CollectTtl {
+        #[arg(value_enum)]
+        which: Ttl,
+    },
+    /// Id of hermes's morning-card job
+    CardJob { jobs: String },
+    /// stale/threshold/run lines for the newest card output
+    CardJudge {
+        /// output file name without .md
+        stem: String,
+        /// %Y-%m-%dT%H:%M:%S%z; empty or absent = the clock
+        now: Option<String>,
+    },
+    /// Hermes jobs whose last three runs all failed
+    CronFailures { jobs: String, output_dir: String },
+    /// Absolute paths the Claude hook commands name
+    HookPaths { settings: String },
+    /// Ledger rows recorded twice: the last 7 days (the alarm) and the verdict window (the record)
+    DuplicateInjections {
+        /// the ledger file; default $BORING_INJECTION_LEDGER or ~/.cache/boring-distill/injections.jsonl
+        ledger: Option<String>,
+    },
+    /// The injection verdict's one-time progress gate (reads the engine's /events)
+    Midpoint,
+    /// Hooks of ours registered twice in an agent config
+    HookRegistrations {
+        #[arg(long)]
+        boring_home: String,
+    },
+}
+
+/// Write what a probe found, as the Python it replaces did: stderr first, then stdout, then exit.
+fn finish(outcome: &drudge::hook::Outcome) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
+    let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
+    let _ = std::io::stdout().flush();
+    std::process::exit(outcome.exit);
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Recall notes that fit the prompt and inject them (replaces hooks/recall.py)
+    Recall,
+    /// Inject the standing rules whose trigger words the prompt contains (replaces hooks/rules.py)
+    Rules,
 }
 
 #[derive(Subcommand)]
@@ -118,9 +328,80 @@ async fn main() -> Result<()> {
     const VEC_OFF: &str = "BORING_VECTOR=off — this command requires the vector backend (pgvector). The daemon (serve) runs in wiki-recall mode when off.";
 
     let cli = Cli::parse();
+    // A hook runs on every prompt and must not wait on (or fail with) the engine's own config.
+    if let Cmd::Hook { sub } = &cli.cmd {
+        use std::io::{Read as _, Write as _};
+        let mut stdin = String::new();
+        // Python's `json.load(sys.stdin)` failing to read is the same "invalid stdin" path.
+        let _ = std::io::stdin().read_to_string(&mut stdin);
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
+            HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
+        };
+        let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
+        let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
+        let _ = std::io::stdout().flush();
+        std::process::exit(outcome.exit);
+    }
+    // Doctor's probes read files, the spool and `gh`; like the hook they must not wait on (or fail
+    // with) the engine's own config.
+    if let Cmd::Events { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            EventsCmd::Record {
+                component,
+                event,
+                status,
+                fields,
+            } => drudge::events_cli::record(&env, component, event, status, fields).await,
+            EventsCmd::RecentResolutionFailures { max, hours } => {
+                drudge::events_cli::recent_resolution_failures(&env, *max, *hours).await
+            }
+            EventsCmd::StaleGates => {
+                drudge::events_cli::stale_gates(&env, &drudge::events_cli::run_gh, Utc::now())
+            }
+            EventsCmd::SinkMode => drudge::events_cli::sink_mode(&env),
+            EventsCmd::VerdictSpoolLoss => drudge::events_cli::verdict_spool_loss(&env),
+        };
+        finish(&outcome);
+    }
+    if let Cmd::DoctorProbe { sub } = &cli.cmd {
+        use drudge::doctor_probe as probe;
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            ProbeCmd::SessionEndCommand { settings } => probe::session_end_command(settings),
+            ProbeCmd::CollectTtl { which } => probe::collect_ttl(
+                &env,
+                match which {
+                    Ttl::Pending => "pending",
+                    Ttl::Retry => "retry",
+                },
+            ),
+            ProbeCmd::CardJob { jobs } => probe::card_job(jobs),
+            ProbeCmd::CardJudge { stem, now } => {
+                probe::card_judge(stem, now.as_deref().unwrap_or_default())
+            }
+            ProbeCmd::CronFailures { jobs, output_dir } => probe::cron_failures(jobs, output_dir),
+            ProbeCmd::HookPaths { settings } => probe::hook_paths(settings),
+            ProbeCmd::DuplicateInjections { ledger } => {
+                #[allow(clippy::cast_precision_loss)]
+                let now = Utc::now().timestamp_micros() as f64 / 1e6;
+                drudge::ledger_probe::duplicate_injections(&env, ledger.as_deref(), now)
+            }
+            ProbeCmd::Midpoint => drudge::midpoint_probe::midpoint(&env, Utc::now()).await,
+            ProbeCmd::HookRegistrations { boring_home } => {
+                drudge::hook_registrations::hook_registrations(&env, boring_home)
+            }
+        };
+        finish(&outcome);
+    }
     // BORING_VECTOR: default off = wiki first-class (no Postgres connection, simple). Turn on to enable pgvector (vector+graph).
     // unset/off → don't open Store → start engine/CLI without Postgres. (aligned with the wiki-primary trend)
     let cfg = config::BoringConfig::load(None)?;
+    if let Some(notice) = cfg.vector.effective().backend_error {
+        eprintln!("[config] {notice}");
+    }
 
     let cmd = match cli.cmd {
         Cmd::CodeSync { repository } => {
@@ -143,7 +424,14 @@ async fn main() -> Result<()> {
                     .map_or_else(String::new, |id| format!(" repository '{id}'"))
             );
             let dsn = config::pg_dsn();
-            let mut code_store = code_index::CodeIndexStore::connect(&dsn)?;
+            let surreal = match cfg.vector.effective().backend {
+                config::VectorBackend::Surreal => Some(store::SurrealClient::new(
+                    cfg.vector.surreal.settings(&config::env_set)?,
+                )?),
+                config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => None,
+            };
+            // backend=surreal: sync_repository writes Surreal directly; pg stays untouched.
+            let mut code_store = code_index::CodeIndexStore::connect(&dsn)?.with_surreal(surreal);
             code_store.initialize().await?;
             for source in selected {
                 let report = code_index::sync_repository(&mut code_store, source).await?;
@@ -159,9 +447,42 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::CodeCheck => {
+            let surreal = match cfg.vector.effective().backend {
+                config::VectorBackend::Surreal => Some(store::SurrealClient::new(
+                    cfg.vector.surreal.settings(&config::env_set)?,
+                )?),
+                config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => None,
+            };
+            let Some(client) = surreal else {
+                println!("backend=pgvector — 해당 없음 (대조는 backend=surreal 일 때만)");
+                return Ok(());
+            };
+            let sources: Vec<_> = cfg
+                .code_index
+                .sources
+                .iter()
+                .filter(|source| source.enabled())
+                .collect();
+            let report = code_index::code_check(client, &config::pg_dsn(), &sources).await?;
+            for line in &report.lines {
+                println!("{line}");
+            }
+            anyhow::ensure!(
+                report.same,
+                "code-check: 디스크 파일과 surreal 의 sha 가 다름 — code-sync 를 다시 돌릴 것"
+            );
+            return Ok(());
+        }
         Cmd::CodeStatus { repository } => {
             let dsn = config::pg_dsn();
-            let code_store = code_index::CodeIndexStore::connect(&dsn)?;
+            let surreal = match cfg.vector.effective().backend {
+                config::VectorBackend::Surreal => Some(store::SurrealClient::new(
+                    cfg.vector.surreal.settings(&config::env_set)?,
+                )?),
+                config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => None,
+            };
+            let code_store = code_index::CodeIndexStore::connect(&dsn)?.with_surreal(surreal);
             let statuses = code_store.status(repository.as_deref()).await?;
             if let Some(requested) = repository.as_deref() {
                 anyhow::ensure!(
@@ -187,6 +508,78 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::Retention { apply, yes } => {
+            let home = std::env::var("HOME").context("HOME is unset; cannot locate ~/.cache")?;
+            let places = retention::Places::resolve(&cfg.session_end_source_dirs(), &home);
+            let policy = retention::Policy::from_env(&|name| std::env::var(name).ok());
+            return retention::run(&places, &policy, retention::Mode { apply, yes });
+        }
+        Cmd::Steward {
+            vault,
+            fix,
+            yes,
+            folder_splits,
+            checkout_roots,
+        } => {
+            let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
+            if folder_splits {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let roots = steward::checkout_roots(&cfg, checkout_roots.as_deref(), &home);
+                println!(
+                    "{}",
+                    steward::folder_splits_line(&cfg, &wiki, roots.as_deref())?
+                );
+                return Ok(());
+            }
+            return steward::run(&cfg, &wiki, steward::Mode { fix, yes });
+        }
+        Cmd::LabelJudge {
+            queries,
+            hits,
+            scan,
+            dry_run,
+        } => {
+            let args = label_judge::Args {
+                queries,
+                hits,
+                scan,
+                dry_run,
+            };
+            let code = label_judge::run(args, &cfg, &drudge::hook::Env::from_process()).await?;
+            std::process::exit(code);
+        }
+        Cmd::EntityApply {
+            picks,
+            vault,
+            dry_run,
+        } => {
+            let text = std::fs::read_to_string(&picks).with_context(|| format!("read {picks}"))?;
+            let parsed = entity_apply::parse_picks(&text)?;
+            let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
+            let report = entity_apply::run(&parsed, &wiki, entity_apply::Mode::Apply, dry_run)?;
+            println!("entity-apply{}", report.line(dry_run));
+            anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
+            return Ok(());
+        }
+        Cmd::EntityRevert {
+            picks,
+            vault,
+            all,
+            dry_run,
+        } => {
+            let wiki = steward::wiki_dir(vault.as_deref(), &|name| std::env::var(name).ok())?;
+            let parsed = match (picks.as_deref(), all) {
+                (Some(p), false) => entity_apply::parse_picks(
+                    &std::fs::read_to_string(p).with_context(|| format!("read {p}"))?,
+                )?,
+                (None, true) => entity_apply::notes_in(&wiki)?,
+                _ => anyhow::bail!("pass either a picks file or --all"),
+            };
+            let report = entity_apply::run(&parsed, &wiki, entity_apply::Mode::Revert, dry_run)?;
+            println!("entity-revert{}", report.line(dry_run));
+            anyhow::ensure!(report.failed == 0, "{} note(s) failed", report.failed);
+            return Ok(());
+        }
         Cmd::Version => {
             // Empty means the build could not resolve a commit (no .git, no BUILD_SHA), which is
             // a different statement from a stale sha and must not be dressed up as one.
@@ -206,7 +599,22 @@ async fn main() -> Result<()> {
     let store: Option<store::Store> = if vector_on {
         let dsn = config::pg_dsn();
         // embed_dim (boring.json) sizes the vector columns — the kernel's only model knob.
-        Some(store::Store::open(&dsn, cfg.embed_dim as usize).await?)
+        let opened = store::Store::open(&dsn, cfg.embed_dim as usize).await?;
+        let route = match cfg.vector.effective().backend {
+            config::VectorBackend::Surreal => {
+                let settings = cfg.vector.surreal.settings(&config::env_set)?;
+                eprintln!(
+                    "[vector] backend=surreal ({}); {}",
+                    settings.url,
+                    config::SURREAL_PINNED_NOTES.join("; ")
+                );
+                store::VectorRoute::Surreal(store::SurrealClient::new(settings)?)
+            }
+            config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => {
+                store::VectorRoute::Pgvector
+            }
+        };
+        Some(opened.with_vector_route(route))
     } else {
         None
     };
@@ -238,20 +646,19 @@ async fn main() -> Result<()> {
                     source_path: (*id).to_owned(),
                     ..Default::default()
                 };
-                // chunk.source_path REFERENCES document(source_path) — call upsert_document
-                // first to guarantee the parent record so the FK is satisfied.
+                // The ingest write path, so backend=surreal stores where vector_search reads.
+                let mut conn = store.conn().await?;
+                let tx = conn.transaction().await.context("begin selftest write")?;
                 store
-                    .upsert_document(&front, "selftest", std::time::SystemTime::now())
+                    .write_note_on(
+                        &tx,
+                        &front,
+                        "selftest",
+                        std::time::SystemTime::now(),
+                        vec![((*text).to_owned(), emb)],
+                    )
                     .await?;
-                store
-                    .upsert_chunk(&store::Doc {
-                        id: (*id).into(),
-                        content: (*text).into(),
-                        embedding: emb,
-                        front,
-                        chunk_idx: 0,
-                    })
-                    .await?;
+                tx.commit().await.context("commit selftest write")?;
             }
 
             let query = "how to use vectors and graphs in a database";
@@ -265,7 +672,7 @@ async fn main() -> Result<()> {
             }
             // GOAL check: the 'db' document must rank first (semantically closest to the query)
             match hits.first() {
-                Some(h) if h.id == "doc:db" => {
+                Some(h) if h.id == "doc:db#0" => {
                     println!("✅ ranking correct (doc:db #1) — vector search OK");
                 }
                 Some(h) => println!("⚠️ #1 is not doc:db: {} — check embedding/distance", h.id),
@@ -363,8 +770,93 @@ async fn main() -> Result<()> {
                 ss.tools, ss.concepts, ss.uses, ss.about
             );
         }
-        Cmd::CodeSync { .. } | Cmd::CodeStatus { .. } | Cmd::Version => {}
-        Cmd::Link { vault } => {
+        Cmd::VectorFill => {
+            let store = store.as_ref().context(VEC_OFF)?;
+            let settings = cfg.vector.surreal.settings(&config::env_set)?;
+            let client = store::SurrealClient::new(settings)?;
+            let tables = client.fill_from(store).await?;
+            for table in &tables {
+                println!("{}", table.line());
+            }
+            anyhow::ensure!(
+                tables.iter().all(store::FillTable::same),
+                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름"
+            );
+        }
+        Cmd::VectorCheck => match cfg.vector.effective().backend {
+            config::VectorBackend::Surreal => {
+                let store = store.as_ref().context(VEC_OFF)?;
+                let settings = cfg.vector.surreal.settings(&config::env_set)?;
+                let client = store::SurrealClient::new(settings)?;
+                let tables = client.compare(store).await?;
+                for table in &tables {
+                    println!("{}", table.line());
+                }
+                let values = client.claim_row_diff(store).await?;
+                println!("{}", values.line());
+                anyhow::ensure!(
+                    tables.iter().all(store::FillTable::same) && values.same(),
+                    "vector-check: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름 — vector-fill 을 다시 돌릴 것"
+                );
+            }
+            config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => {
+                println!("backend=pgvector — 해당 없음 (대조는 backend=surreal 일 때만)");
+            }
+        },
+        Cmd::LogCopy => match cfg.vector.effective().backend {
+            config::VectorBackend::Surreal => {
+                let store = store.as_ref().context(VEC_OFF)?;
+                let settings = cfg.vector.surreal.settings(&config::env_set)?;
+                let client = store::SurrealClient::new(settings)?;
+                let started = std::time::Instant::now();
+                for copied in client.copy_logs(store).await? {
+                    println!("{}", copied.line());
+                }
+                println!("pass {} ms", started.elapsed().as_millis());
+                let checks = client.check_logs(store).await?;
+                for check in &checks {
+                    println!("{}", check.line());
+                }
+                anyhow::ensure!(
+                    checks.iter().all(store::LogCheck::same),
+                    "log-copy: pg 와 surreal 의 행 수 또는 값이 다름"
+                );
+            }
+            config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => {
+                println!("backend=pgvector — 해당 없음 (사본은 backend=surreal 일 때만)");
+            }
+        },
+        Cmd::VectorSwap => match cfg.vector.effective().backend {
+            config::VectorBackend::Surreal => {
+                let settings = cfg.vector.surreal.settings(&config::env_set)?;
+                let swaps = store::SurrealClient::new(settings)?
+                    .swap_if_changed()
+                    .await?;
+                for swap in &swaps {
+                    println!("{}", swap.line());
+                }
+                anyhow::ensure!(
+                    !swaps.iter().any(store::Swap::failed),
+                    "vector-swap: 실패한 테이블이 있음 — 위 줄 참조"
+                );
+            }
+            config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => {
+                println!("backend=pgvector — 해당 없음 (swap 은 backend=surreal 일 때만)");
+            }
+        },
+        Cmd::CodeSync { .. }
+        | Cmd::CodeCheck
+        | Cmd::CodeStatus { .. }
+        | Cmd::Retention { .. }
+        | Cmd::Steward { .. }
+        | Cmd::LabelJudge { .. }
+        | Cmd::EntityApply { .. }
+        | Cmd::EntityRevert { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Events { .. }
+        | Cmd::DoctorProbe { .. }
+        | Cmd::Version => {}
+        Cmd::Link { vault, full } => {
             let store = store.as_ref().context(VEC_OFF)?;
             let vault_root = vault
                 .or_else(|| config::env_set("BORING_VAULT_DIR"))
@@ -374,8 +866,15 @@ async fn main() -> Result<()> {
                         std::env::var("HOME").unwrap_or_default()
                     )
                 });
-            let n = vault::project_links(store, std::path::Path::new(&vault_root), 6).await?;
+            let n = vault::project_links(store, std::path::Path::new(&vault_root), 6, full).await?;
             println!("graph→obsidian: updated relates_to of {n} wiki notes");
+        }
+        Cmd::AnchorBackfill { dry_run } => {
+            let store = store.as_ref().context(VEC_OFF)?;
+            let sources = &cfg.code_index.sources;
+            let tally = drudge::anchor_backfill::run(store, sources, dry_run).await?;
+            println!("{}", tally.render(dry_run));
+            println!("{}", drudge::anchor_backfill::root_line(sources));
         }
         Cmd::Gc => {
             let store = store.as_ref().context(VEC_OFF)?;
@@ -390,7 +889,10 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Config => {
-            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg.settings_view(&config::env_set)?)?
+            );
         }
         Cmd::Serve => {
             let ol = llm::Llm::from_config(&cfg);
@@ -401,7 +903,7 @@ async fn main() -> Result<()> {
             let store = store.as_ref().context(VEC_OFF)?;
             let summary = store.compact().await?;
             println!(
-                "compact done — vacuum {}ms, reindex {}ms, prune_query_log {}, gc(tool {} concept {} claim nodes {} claim edges {}), total {}ms",
+                "compact done — vacuum {}ms, reindex {}ms, prune_query_log {}, gc(tool {} concept {} claim nodes {} claim edges {}), skipped_lock_timeout {:?}, total {}ms",
                 summary.report.vacuum_ms,
                 summary.report.reindex_ms,
                 summary.report.prune_query_log,
@@ -409,6 +911,7 @@ async fn main() -> Result<()> {
                 summary.report.gc_concept,
                 summary.report.gc_claim_nodes,
                 summary.report.gc_claim_edges,
+                summary.report.skipped_lock_timeout,
                 summary.total_ms,
             );
         }

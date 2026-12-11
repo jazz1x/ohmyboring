@@ -154,6 +154,30 @@ class Advice(BaseModel):
     evidence: list[Evidence] = Field(min_length=1)
 
 
+class SealedValue(BaseModel):
+    """The value a claim replaced: its text, the note it came from, when it was sealed (ISO UTC)."""
+
+    value: str
+    note: str
+    superseded_at: str
+
+
+class ValuePair(BaseModel):
+    """One current claim of a row's note and what it replaced — `prior` is None when the engine
+    found no sealed earlier value (Absent)."""
+
+    subject: str
+    predicate: str
+    value: str
+    prior: SealedValue | None = None
+
+
+class PairsUnread(BaseModel):
+    """The engine's /claim-priors could not be read — the row says so instead of drawing Absent."""
+
+    reason: str
+
+
 class Proposal(BaseModel):
     """One thing the card advises: a bottleneck sentence, a today-do-this sentence, and the
     evidence (past notes, quoted and located) that grounds them. `subject` is the register
@@ -173,6 +197,8 @@ class Proposal(BaseModel):
     bottleneck: str = Field(min_length=MIN_BOTTLENECK_CHARS)
     advice: str = Field(min_length=MIN_ADVICE_CHARS)
     evidence: list[Evidence] = Field(min_length=1)
+    pairs: list[ValuePair] = []
+    pairs_unread: bool = False
 
 
 class ResolvedNote(BaseModel):
@@ -312,6 +338,9 @@ class ProposedVerdict(BaseModel):
     works: list[str] = []
     # Why the agent judged so — one assistant sentence, verbatim from the transcript.
     reason: str = ""
+    # The note's current claims with what each replaced, newest first; [] = not looked up.
+    pairs: list[ValuePair] = []
+    pairs_unread: bool = False
 
 
 class Rejected(BaseModel):
@@ -319,6 +348,10 @@ class Rejected(BaseModel):
     logs the reason and keeps listening."""
 
     reason: str
+
+
+#: What a repair row merges: claim subjects (split-subjects) or concept names (concept-variants).
+RepairKind = Literal["subject", "concept"]
 
 
 class CardPress(BaseModel):
@@ -338,6 +371,9 @@ class RepairPress(CardPress):
 
     lane: Literal["repair"] = "repair"
     subject: str
+    #: "concept" — the row merges concept names (POST /repairs/concept-variants), not claim
+    #: subjects; an old button value without the key is a claim-subject row.
+    kind: RepairKind = "subject"
 
 
 class AdvicePress(CardPress):
@@ -444,6 +480,7 @@ class ExecuteRepair(BaseModel):
 
     effect: Literal["execute_repair"] = "execute_repair"
     subject: str
+    kind: RepairKind = "subject"
 
 
 #: One element of card_press.effects' answer — which collaborator, with what arguments.
@@ -507,6 +544,10 @@ class Repair(BaseModel):
     rows: int
     notes: int
     judgment: RepairJudgment | None = None
+    #: "concept" rows come from GET /repairs/concept-variants: `subject` is the canonical's
+    #: label, `variants` every member's label (canonical first), `canonical` the key the merge
+    #: is asked by. The suffix rule is deterministic, so the row carries the rule's judgment.
+    kind: RepairKind = "subject"
 
 
 class RepairDone(BaseModel):
@@ -517,6 +558,9 @@ class RepairDone(BaseModel):
     reread_notes: int
     remaining_variants: int | None = None
     owner_held: list[str] = []
+    #: A concept merge deletes no claim rows (deleted_rows is a true 0) — it rewrites notes.
+    kind: RepairKind = "subject"
+    rewritten_notes: int | None = None
 
 
 class RepairFailed(BaseModel):

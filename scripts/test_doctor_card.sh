@@ -16,6 +16,8 @@ mkdir -p "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/
 : > "$boring/agents/shared/agent_wiring.py"
 printf '#!/bin/sh\necho "verify-llm ok"\n' > "$boring/scripts/verify-llm.sh"
 chmod +x "$boring/scripts/verify-llm.sh"
+. "$ROOT/scripts/lib/fake_host_cli.sh"
+install_host_cli "$boring"
 
 stub_url="http://127.0.0.1:7865"
 python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' 7865 &
@@ -59,7 +61,8 @@ cat > "$tmp/fakebin/docker" <<'SH'
 case "${1:-} ${2:-}" in
   "compose version") echo "Docker Compose version v2.27.0"; exit 0 ;;
   "compose ps") echo "boring-drudge Up"; exit 0 ;;
-  "compose exec") exit 0 ;;
+  # (d5f) graph A·B query: one row notes|linked|concepts|single, so only the card line can flip readiness.
+  "compose exec") [ "${4:-}" = boring-postgres ] && { cat >/dev/null; echo "100|80|50|20"; }; exit 0 ;;
 esac
 [ "${1:-}" = logs ] && { echo "INFO ready"; exit 0; }
 # (d7c) boring-agent's bind mounts: one real, filled folder of the fixture home.
