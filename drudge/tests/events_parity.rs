@@ -1028,3 +1028,144 @@ async fn sink_mode_reads_like_events_py() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     println!("PASS events parity sink-mode: {} cases", table.len());
 }
+
+// ───────────────────────── --verdict-spool-loss ─────────────────────────
+
+fn spool_row(event: &str, session: &str, ts: &str) -> String {
+    format!(r#"{{"event": "{event}", "session_id": "{session}", "ts": "{ts}"}}"#)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_spool_loss_reads_like_events_py() {
+    let h = Harness::new().await;
+    let lines = |rows: &[&str]| Some(rows.join("\n") + "\n");
+    let row = spool_row;
+    // Window: [2026-12-03, 2026-12-09) on the owner's +09:00 calendar.
+    let table: Vec<(&str, Option<String>)> = vec![
+        ("no-spool-file", None),
+        ("empty-spool", Some(String::new())),
+        (
+            "all-three-kinds-inside-and-a-kind-the-verdict-does-not-read",
+            lines(&[
+                &row("injection_uptake", "a", "2026-12-05T01:00:00+09:00"),
+                &row("distill_resolution", "b", "2026-12-05T02:00:00+09:00"),
+                &row("session_end", "c", "2026-12-05T03:00:00+09:00"),
+                &row("doctor", "d", "2026-12-05T04:00:00+09:00"),
+            ]),
+        ),
+        (
+            "until-midnight-the-second-before-is-inside",
+            lines(&[&row("session_end", "a", "2026-12-08T23:59:59+09:00")]),
+        ),
+        (
+            "until-midnight-itself-is-outside",
+            lines(&[&row("session_end", "a", "2026-12-09T00:00:00+09:00")]),
+        ),
+        (
+            "until-midnight-written-in-utc",
+            lines(&[
+                &row("session_end", "in", "2026-12-08T14:59:59Z"),
+                &row("session_end", "out", "2026-12-08T15:00:00Z"),
+            ]),
+        ),
+        (
+            "since-midnight-is-inside-and-the-second-before-is-not",
+            lines(&[
+                &row("session_end", "in", "2026-12-03T00:00:00+09:00"),
+                &row("session_end", "out", "2026-12-02T23:59:59+09:00"),
+            ]),
+        ),
+        (
+            "since-midnight-written-in-utc",
+            lines(&[
+                &row("injection_uptake", "in", "2026-12-02T15:00:00+00:00"),
+                &row("injection_uptake", "out", "2026-12-02T14:59:59+00:00"),
+            ]),
+        ),
+        (
+            "a-stamp-that-will-not-parse-counts-outside-and-is-undated",
+            lines(&[
+                &row("session_end", "a", "garbage"),
+                r#"{"event": "session_end", "session_id": "b"}"#,
+                r#"{"event": "session_end", "session_id": "c", "ts": null}"#,
+                r#"{"event": "session_end", "session_id": "d", "ts": 1796223600}"#,
+            ]),
+        ),
+        (
+            "an-unparseable-stamp-beside-a-dated-one",
+            lines(&[
+                &row("session_end", "a", "not a time"),
+                &row("session_end", "b", "2026-11-30T20:00:00+00:00"),
+                &row("session_end", "c", "2026-11-20T20:00:00+00:00"),
+            ]),
+        ),
+        (
+            "no-offset-reads-as-utc-and-a-date-alone-as-midnight",
+            lines(&[
+                &row("session_end", "a", "2026-12-02T15:00:00"),
+                &row("session_end", "b", "2026-12-08"),
+                &row("session_end", "c", "20261205"),
+            ]),
+        ),
+        (
+            "oldest-is-the-owners-calendar-day-not-utc",
+            lines(&[&row("injection_uptake", "a", "2026-11-30T20:00:00+00:00")]),
+        ),
+        (
+            "sessions-count-once-and-empty-ones-not-at-all",
+            lines(&[
+                &row("session_end", "a", "2026-12-05T01:00:00+09:00"),
+                &row("session_end", "a", "2026-12-05T02:00:00+09:00"),
+                &row("session_end", "", "2026-12-05T03:00:00+09:00"),
+                r#"{"event": "session_end", "ts": "2026-12-05T04:00:00+09:00"}"#,
+                r#"{"event": "session_end", "session_id": null, "ts": "2026-12-05T05:00:00+09:00"}"#,
+                r#"{"event": "session_end", "ts": "2026-12-05T06:00:00+09:00", "attributes": {"session_id": "viaattr"}}"#,
+                r#"{"event": "session_end", "ts": "2026-12-05T07:00:00+09:00", "attributes": {"session_id": "a"}}"#,
+                r#"{"event": "session_end", "session_id": 7, "ts": "2026-12-05T08:00:00+09:00"}"#,
+            ]),
+        ),
+        (
+            "an-attributes-that-is-not-an-object",
+            lines(&[
+                r#"{"event": "session_end", "ts": "2026-12-05T06:00:00+09:00", "attributes": [1]}"#,
+            ]),
+        ),
+        (
+            "an-attributes-that-is-empty-text-is-no-attributes",
+            lines(&[
+                r#"{"event": "session_end", "ts": "2026-12-05T06:00:00+09:00", "attributes": ""}"#,
+            ]),
+        ),
+        (
+            "lines-that-are-not-objects-are-skipped",
+            Some(format!(
+                "not json\n\n[1]\n\"text\"\n5\n{}\n",
+                row("session_end", "a", "2026-12-05T01:00:00+09:00")
+            )),
+        ),
+        (
+            "only-rows-of-other-kinds",
+            lines(&[
+                &row("doctor", "a", "2026-12-05T01:00:00+09:00"),
+                r#"{"component": "x"}"#,
+            ]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spool) in &table {
+        let spec = Spec {
+            py_args: strs(&["--verdict-spool-loss"]),
+            rs_args: strs(&["verdict-spool-loss"]),
+            spool_before: spool.clone(),
+            ..Spec::default()
+        };
+        if let Err(why) = h.compare(&format!("spool-loss-{name}"), &spec).await {
+            failures.push(why);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    println!(
+        "PASS events parity verdict-spool-loss: {} cases",
+        table.len()
+    );
+}

@@ -236,6 +236,8 @@ enum EventsCmd {
     StaleGates,
     /// db | spool | both
     SinkMode,
+    /// Spool rows of the kinds the verdict reads, split by its window (reads the spool only)
+    VerdictSpoolLoss,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -266,6 +268,18 @@ enum ProbeCmd {
     CronFailures { jobs: String, output_dir: String },
     /// Absolute paths the Claude hook commands name
     HookPaths { settings: String },
+    /// Ledger rows recorded twice: the last 7 days (the alarm) and the verdict window (the record)
+    DuplicateInjections {
+        /// the ledger file; default $BORING_INJECTION_LEDGER or ~/.cache/boring-distill/injections.jsonl
+        ledger: Option<String>,
+    },
+    /// The injection verdict's one-time progress gate (reads the engine's /events)
+    Midpoint,
+    /// Hooks of ours registered twice in an agent config
+    HookRegistrations {
+        #[arg(long)]
+        boring_home: String,
+    },
 }
 
 /// Write what a probe found, as the Python it replaces did: stderr first, then stdout, then exit.
@@ -348,6 +362,7 @@ async fn main() -> Result<()> {
                 drudge::events_cli::stale_gates(&env, &drudge::events_cli::run_gh, Utc::now())
             }
             EventsCmd::SinkMode => drudge::events_cli::sink_mode(&env),
+            EventsCmd::VerdictSpoolLoss => drudge::events_cli::verdict_spool_loss(&env),
         };
         finish(&outcome);
     }
@@ -369,6 +384,15 @@ async fn main() -> Result<()> {
             }
             ProbeCmd::CronFailures { jobs, output_dir } => probe::cron_failures(jobs, output_dir),
             ProbeCmd::HookPaths { settings } => probe::hook_paths(settings),
+            ProbeCmd::DuplicateInjections { ledger } => {
+                #[allow(clippy::cast_precision_loss)]
+                let now = Utc::now().timestamp_micros() as f64 / 1e6;
+                drudge::ledger_probe::duplicate_injections(&env, ledger.as_deref(), now)
+            }
+            ProbeCmd::Midpoint => drudge::midpoint_probe::midpoint(&env, Utc::now()).await,
+            ProbeCmd::HookRegistrations { boring_home } => {
+                drudge::hook_registrations::hook_registrations(&env, boring_home)
+            }
         };
         finish(&outcome);
     }

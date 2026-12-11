@@ -46,6 +46,29 @@ SH
     chmod +x "$1"
 }
 
+# Two answers a POSIX fixture cannot produce from files, scripted by env after a head script's own
+# lines (so a crash scene's `exit 101` still comes first):
+#   doctor-probe midpoint — the engine's event feed is not here; DOCTOR_MIDPOINT_RC picks the exit
+#     code (default 5, outside the gate's window, silent by contract; 3 is a shortfall).
+#   doctor-probe duplicate-injections — only while DOCTOR_LEDGER names a canned ledger; unset, the
+#     real probe reads the fixture's own ledger file.
+# Anything else falls through to the real binary.
+CANNED_PROBES='case "${1:-} ${2:-}" in
+  "doctor-probe midpoint")
+    [ "${3:-}" = --help ] && exit 0
+    [ "${DOCTOR_MIDPOINT_RC:-5}" = 3 ] && echo "[midpoint] fake shortfall"
+    [ "${DOCTOR_MIDPOINT_RC:-5}" = 2 ] && echo "[uptake-verdict] fake engine unreachable"
+    exit "${DOCTOR_MIDPOINT_RC:-5}" ;;
+  "doctor-probe duplicate-injections")
+    tail="in_window_duplicates=2 in_window_rows=98 in_window_sessions=1 out_of_window_duplicates=0 out_of_window_rows=0 oldest_out=- since=2026-09-18 until=2026-10-02"
+    case "${DOCTOR_LEDGER:-}" in
+      recent_dupes) echo "injection_ledger readable=1 recent_days=7 recent_duplicates=3 recent_rows=40 recent_sessions=1 $tail"; exit 1 ;;
+      unreadable) echo "injection_ledger readable=0 recent_days=7 recent_duplicates=0 recent_rows=0 recent_sessions=0 $tail"; exit 1 ;;
+      empty_week) echo "injection_ledger readable=1 recent_days=7 recent_duplicates=0 recent_rows=0 recent_sessions=0 $tail"; exit 1 ;;
+      closed_window) echo "injection_ledger readable=1 recent_days=7 recent_duplicates=0 recent_rows=40 recent_sessions=0 $tail"; exit 0 ;;
+    esac ;;
+esac'
+
 # write_host_cli <dest> <head-script-body>
 write_host_cli() {
     dest="$1"
@@ -57,6 +80,7 @@ write_host_cli() {
         printf '#!/bin/sh\n'
         printf 'PATH="%s/ghbin:$PATH"; export PATH\n' "$(cd "$(dirname "$dest")" && pwd)"
         printf '%s\n' "$head_body"
+        printf '%s\n' "$CANNED_PROBES"
         printf '%s\n' ': "${BORING_EVENT_SINK_URL:=http://127.0.0.1:1/events}"'
         printf '%s\n' 'export BORING_EVENT_SINK_URL'
         # guard.sh exports an isolated log that would swallow the fixture spool's rows.

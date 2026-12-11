@@ -774,7 +774,6 @@ fi
 
 # (d4) Recent resolution quality failures — these mean the write-door is reachable but
 # the distilled note was too shallow even after the one repair attempt.
-event_log_probe="$BORING_HOME/src/ohmyboring/adapters/events.py"
 if [ -n "$drudge_why" ]; then
     note_no_drudge; failed_resolution=1
 else
@@ -826,7 +825,11 @@ else
     failed_eventlog=1
 fi
 sink_mode=""
-if [ -z "$drudge_why" ]; then
+if [ -n "$drudge_why" ]; then
+    note_no_drudge
+    failed_eventlog=1
+    sink_mode="UNMEASURED"
+else
     sink_mode="$(BORING_EVENT_LOG="$event_spool" "$DRUDGE_BIN" events sink-mode 2>/dev/null)"
     sink_rc=$?
     if [ "$sink_rc" -gt 1 ]; then
@@ -841,7 +844,8 @@ if [ -f "$event_spool" ]; then
 fi
 case "$sink_mode" in
     db)
-        spool_loss="$(BORING_EVENT_LOG="$event_spool" uv run --locked --project "$BORING_HOME" python "$event_log_probe" --verdict-spool-loss 2>/dev/null || true)"
+        spool_loss="$(BORING_EVENT_LOG="$event_spool" "$DRUDGE_BIN" events verdict-spool-loss 2>/dev/null)"
+        spool_loss_rc=$?
         in_rows=0
         in_sessions=0
         out_rows=0
@@ -858,7 +862,10 @@ case "$sink_mode" in
                 until=*) until_day="${kv#until=}" ;;
             esac
         done
-        if [ -z "$spool_loss" ]; then
+        if [ "$spool_loss_rc" -gt 1 ]; then
+            bad "cannot measure the trapped-spool window split — drudge events verdict-spool-loss exited $spool_loss_rc"
+            failed_eventlog=1
+        elif [ -z "$spool_loss" ]; then
             warn "trapped-spool window split unreadable — the in-window loss check was skipped, not passed"
         elif [ "$in_rows" -gt 0 ]; then
             bad "EVENTS TRAPPED IN THE SPOOL — $event_spool holds $in_rows verdict-kind row(s) from $in_sessions session(s) inside the window [$since_day, $until_day) that the engine store never received. scripts/uptake-verdict.py reads the engine only, so those sessions are missing from the verdict population and from coverage at the same time — coverage cannot see the loss because its numerator and denominator vanish together (docs/PRD.md §2)."
@@ -927,8 +934,13 @@ fi
 # Any future double-fire (another adapter, a hand-added hook) lands the same way and is invisible
 # everywhere else.
 ledger_probe="$BORING_HOME/agents/shared/uptake_core.py"
-if [ -f "$ledger_probe" ] && [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
-    dup_split="$(uv run --locked --project "$BORING_HOME" python "$ledger_probe" --duplicate-injections 2>/dev/null || true)"
+if [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
+    dup_split=""
+    dup_rc=0
+    if [ -z "$drudge_why" ]; then
+        dup_split="$("$DRUDGE_BIN" doctor-probe duplicate-injections 2>/dev/null)"
+        dup_rc=$?
+    fi
     # Red is the rolling recent week. The PRD verdict window is closed (prd-section2-window,
     # 2026-10-12), so it is reported as information only.
     readable=0
@@ -951,7 +963,13 @@ if [ -f "$ledger_probe" ] && [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
             until=*) until_day="${kv#until=}" ;;
         esac
     done
-    if [ -z "$dup_split" ] || [ "$readable" != 1 ]; then
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
+        failed_hooks=1
+    elif [ "$dup_rc" -gt 1 ]; then
+        bad "injection ledger CANNOT BE MEASURED — drudge doctor-probe duplicate-injections exited $dup_rc, so double-recording over the last $rec_days days is unknown (not zero)"
+        failed_hooks=1
+    elif [ -z "$dup_split" ] || [ "$readable" != 1 ]; then
         bad "injection ledger CANNOT BE MEASURED — unreadable, so double-recording over the last $rec_days days is unknown (not zero)"
         failed_hooks=1
     elif [ "$rec_rows" -eq 0 ]; then
@@ -1103,36 +1121,64 @@ fi
 # (d5e) The same hook registered twice, read from the configs rather than from the damage.
 # (d5c) below finds a hook that FIRED twice, which means it only speaks after the duplicate has
 # written rows, and it stays silent forever for an adapter registered twice that never runs.
-if [ -f "$wiring" ]; then
-    if reg_out="$(uv run --locked --project "$BORING_HOME" python "$wiring" --check-registrations --boring-home "$BORING_HOME" 2>&1)"; then
-        ok "no hook of ours is registered twice (${reg_out##*checked_configs=})"
-    else
-        bad "HOOK REGISTRATION PROBLEM — $reg_out. A hook registered twice on one event fires twice, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2); a drudge hook with no binary exits 127 on every prompt."
-        failed_hooks=1
-    fi
+if [ -n "$drudge_why" ]; then
+    note_no_drudge
+    failed_hooks=1
+else
+    reg_out="$("$DRUDGE_BIN" doctor-probe hook-registrations --boring-home "$BORING_HOME" 2>&1)"
+    reg_rc=$?
+    case "$reg_rc" in
+        0) ok "no hook of ours is registered twice (${reg_out##*checked_configs=})" ;;
+        1)
+            bad "HOOK REGISTRATION PROBLEM — $reg_out. A hook registered twice on one event fires twice, which leaves the rate unchanged and halves the evidence behind the sample floor (PRD §2); a drudge hook with no binary exits 127 on every prompt."
+            failed_hooks=1
+            ;;
+        *)
+            bad "cannot measure hook registrations — drudge doctor-probe hook-registrations exited $reg_rc: $(printf '%s' "$reg_out" | head -n 1)"
+            failed_hooks=1
+            ;;
+    esac
 fi
 
 # (d5f) The window's one-time progress gate (docs/PRD.md §2). Registered there as prose on
 # 2026-09-02, which on its own fires nothing — "written in the PRD, absent from the code" is the
 # same class as the seven merges that never reached production.
 #
-# The dates and the floor live in `verdict_core` (the PRD-transcription test keeps them honest);
-# this only maps exit codes, so the shell owns no calendar. `failed_midpoint` is deliberately NOT
+# The dates and the floor live in `verdict_core` (the PRD-transcription test keeps them honest)
+# and in drudge/src/verdict_window.rs (a cargo test fails when the two differ); this only maps
+# exit codes, so the shell owns no calendar. `failed_midpoint` is deliberately NOT
 # `failed_hooks`: `--fix` runs `fix_hooks` on that flag and would "repair" perfectly healthy hook
 # registrations while swallowing the signal.
-verdict_cli="$BORING_HOME/scripts/uptake-verdict.py"
-if [ -f "$verdict_cli" ] && [ "${BORING_SKIP_MIDPOINT:-0}" != 1 ]; then
-    midpoint_out="$(uv run --locked --project "$BORING_HOME" python "$verdict_cli" --midpoint 2>&1)"
-    # Exit codes only. This used to read the message text to tell "floor met" from "not due", so
-    # the wording of a Korean sentence was the only thing separating them — rephrasing it would
-    # have silently turned one into the other.
-    case $? in
-        0) ok "midpoint: ${midpoint_out##*\[midpoint\] }" ;;
-        5) : ;;   # outside the gate's window: silent by contract, one-time gate
-        3) bad "MIDPOINT SHORTFALL — $midpoint_out"; failed_midpoint=1 ;;
-        4) warn "midpoint undetermined — $midpoint_out. Not a shortfall in the sample; a shortfall in what can be read." ;;
-        *) warn "midpoint check could not run — $midpoint_out" ;;
-    esac
+if [ "${BORING_SKIP_MIDPOINT:-0}" != 1 ]; then
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
+        failed_midpoint=1
+    else
+        midpoint_out="$("$DRUDGE_BIN" doctor-probe midpoint 2>&1)"
+        midpoint_rc=$?
+        # Exit codes only. This used to read the message text to tell "floor met" from "not due", so
+        # the wording of a Korean sentence was the only thing separating them — rephrasing it would
+        # have silently turned one into the other. 2 (engine unreachable) and 4 (nothing readable)
+        # are the warnings the gate has always promised; any other code is a probe that did not
+        # run, which is red.
+        case "$midpoint_rc" in
+            0) ok "midpoint: ${midpoint_out##*\[midpoint\] }" ;;
+            5) : ;;   # outside the gate's window: silent by contract, one-time gate
+            3) bad "MIDPOINT SHORTFALL — $midpoint_out"; failed_midpoint=1 ;;
+            4) warn "midpoint undetermined — $midpoint_out. Not a shortfall in the sample; a shortfall in what can be read." ;;
+            2)
+                # 2 is also how the argument parser refuses a subcommand it does not know, so a host
+                # CLI built before this probe would pass for an engine that is down.
+                if "$DRUDGE_BIN" doctor-probe midpoint --help >/dev/null 2>&1; then
+                    warn "midpoint check could not run — $midpoint_out"
+                else
+                    bad "cannot measure the midpoint — host CLI too old: $DRUDGE_BIN has no doctor-probe midpoint — cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml"
+                    failed_midpoint=1
+                fi
+                ;;
+            *) bad "cannot measure the midpoint — drudge doctor-probe midpoint exited $midpoint_rc: $(printf '%s' "$midpoint_out" | head -n 1)"; failed_midpoint=1 ;;
+        esac
+    fi
 fi
 
 # (d5d) Can the uptake detector see a use it is handed on a plate? Treatment and control both
