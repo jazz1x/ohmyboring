@@ -1,3 +1,7 @@
 # Tools the gates run, not modules the code imports — scripts/test_python_deps.py reads
 # requirements.txt only, so a linter listed here does not trip the "declared but unused" check.
 ruff==0.16.8
+# psycopg's compiled half. requirements.txt names psycopg without the [binary] extra (that file is
+# read literally by test_python_deps.py, which knows no extra), so a machine without libpq cannot
+# import it and guard.sh goes red there; the CI install line already takes this file.
+psycopg-binary==3.3.10

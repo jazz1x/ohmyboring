@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Changed
 
+- **doctor 의 중복 주입·중간점·스풀 손실·훅 중복 등록 점검도 drudge 가 답한다 (C-PORT-S7-2)** — `drudge doctor-probe duplicate-injections|midpoint|hook-registrations` 와 `drudge events verdict-spool-loss` 가 `uptake_core.py`·`uptake-verdict.py --midpoint`·`events.py`·`agent_wiring.py` 의 같은 줄·종료코드를 낸다(옛 Python 을 같은 입력으로 돌린 101 건 표). 못 잼(바이너리 없음·약속 밖 종료코드)은 이유와 함께 빨갛고 그 점검의 플래그를 세운다. 판정 창 날짜는 Rust 에 한 곳(`verdict_window.rs`)만 두고 cargo 시험이 `verdict_core.py` 와 다르면 빨갛다. S7-1 넘김 6건도 닫았다 — boring.json 의 NaN·Infinity 가 「빈 정책」으로 읽히던 것, `1_000` 형 TTL, 바이너리 없음일 때 sink-mode 의 플래그, 시험의 장면별 플래그 단언, 새 워크트리 guard 의 `psycopg-binary`.
 - **doctor 의 이벤트 점검과 인라인 Python 이 drudge 바이너리로 옮겨 간다 (C-PORT-S7-1)** — `doctor.sh` 가 `events.py` 의 `--record`·`--recent-resolution-failures`·`--stale-gates`·`--sink-mode` 와 SessionEnd 명령 찾기·`collect` TTL·morning-card 작업 id·카드 날짜 판정·d7 의 cron·hooks 읽기를 더는 Python 으로 돌리지 않는다. `drudge events …` 와 `drudge doctor-probe …` 가 같은 stdout·종료코드를 낸다. 바이너리가 없거나 옛것이면 그 점검들은 「못 잼」으로 빨갛고 이유(`cargo build --release`)를 한 줄로 한 번 적는다. strict 한 번에 남는 Python 은 `uptake_core.py` 4건·`uptake-verdict.py --midpoint`·`events.py --verdict-spool-loss`·`agent_wiring.py` 2건·codex `--status --strict` 이고 시험이 그 목록을 그대로 단언한다. doctor 이벤트에 `failed_midpoint` 칸이 빠져 있던 것도 채웠다.
 
 ### Fixed

@@ -91,6 +91,78 @@ pub fn sink_mode(env: &Env) -> Outcome {
     }
 }
 
+/// `--verdict-spool-loss`: spool rows of the kinds the verdict reads, split by its window. The
+/// names and dates are [`crate::verdict_window`]'s. A row whose `ts` will not parse cannot be
+/// placed inside the window and counts outside it, the side the open verdict cannot read.
+pub fn verdict_spool_loss(env: &Env) -> Outcome {
+    use crate::verdict_window::{
+        VERDICT_EVENT_NAMES, WINDOW_SINCE, WINDOW_UNTIL, day_start_epoch, instant, tz,
+    };
+    let rows = match spool_events(env) {
+        Ok(rows) => rows,
+        Err(e) => return crash(&e),
+    };
+    let (Some(since), Some(until)) = (
+        day_start_epoch(WINDOW_SINCE).and_then(|s| DateTime::from_timestamp(s, 0)),
+        day_start_epoch(WINDOW_UNTIL).and_then(|s| DateTime::from_timestamp(s, 0)),
+    ) else {
+        return crash("the window dates are not dates");
+    };
+    let (mut in_rows, mut out_rows) = (0usize, 0usize);
+    let mut sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for row in &rows {
+        if !row
+            .get("event")
+            .and_then(Value::as_str)
+            .is_some_and(|e| VERDICT_EVENT_NAMES.contains(&e))
+        {
+            continue;
+        }
+        let at = instant(row.get("ts"));
+        if at.is_some_and(|a| since <= a && a < until) {
+            in_rows += 1;
+            let sid = match row.get("session_id").filter(|v| truthy(v)) {
+                Some(v) => Some(v),
+                None => match row.get("attributes") {
+                    None => None,
+                    Some(v) if !truthy(v) => None,
+                    Some(Value::Object(m)) => m.get("session_id"),
+                    Some(_) => return crash("AttributeError: attributes is not an object"),
+                },
+            };
+            match sid {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s.is_empty() => {}
+                Some(Value::Array(_) | Value::Object(_)) => {
+                    return crash("TypeError: unhashable type");
+                }
+                Some(v) => {
+                    sessions.insert(v.to_string());
+                }
+            }
+            continue;
+        }
+        out_rows += 1;
+        if let Some(a) = at
+            && oldest.is_none_or(|o| a < o)
+        {
+            oldest = Some(a);
+        }
+    }
+    Outcome {
+        stdout: format!(
+            "verdict_spool in_window_rows={in_rows} in_window_sessions={} out_of_window_rows={out_rows} oldest={} since={WINDOW_SINCE} until={WINDOW_UNTIL}\n",
+            sessions.len(),
+            oldest.map_or_else(
+                || "undated".to_owned(),
+                |o| o.with_timezone(&tz()).date_naive().to_string()
+            ),
+        ),
+        ..Outcome::default()
+    }
+}
+
 // ───────────────────────── timestamps ─────────────────────────
 
 fn digits(s: &str) -> Option<u32> {
@@ -283,7 +355,7 @@ async fn fetch_engine_events(
 }
 
 /// `events.iter_events()`: the spool's JSON-object lines; `Err` = a read that raised.
-fn spool_events(env: &Env) -> Result<Vec<Map<String, Value>>, String> {
+pub(crate) fn spool_events(env: &Env) -> Result<Vec<Map<String, Value>>, String> {
     let path = events::spool_path(env);
     if !std::path::Path::new(&path).exists() {
         return Ok(Vec::new());

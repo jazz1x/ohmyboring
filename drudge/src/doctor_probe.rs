@@ -61,6 +61,71 @@ fn load_json(path: &str) -> Result<Value, Exc> {
     serde_json::from_str(&load_text(path)?).map_err(|_| "JSONDecodeError")
 }
 
+/// Python's `json` takes `NaN`, `Infinity` and numbers past a float's range; serde refuses the whole
+/// file over any of them. Each is swapped for `0.5` — a number no whole-number field accepts, as
+/// NaN is not accepted by one — and `None` when there was nothing to swap.
+fn python_only_numbers(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut swapped, mut in_string, mut escaped) = (false, false, false);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if in_string {
+            escaped = !escaped && c == '\\';
+            in_string = escaped || c != '"';
+            if !in_string {
+                escaped = false;
+            }
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let word = ["-Infinity", "Infinity", "NaN"]
+            .iter()
+            .find(|w| rest.starts_with(**w));
+        if let Some(word) = word {
+            out.push_str("0.5");
+            swapped = true;
+            rest = &rest[word.len()..];
+        } else if c == '-' || c.is_ascii_digit() {
+            let run = rest
+                .find(|ch: char| {
+                    !(ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E'))
+                })
+                .unwrap_or(rest.len());
+            let token = &rest[..run];
+            if token.parse::<f64>().is_ok_and(f64::is_infinite) {
+                out.push_str("0.5");
+                swapped = true;
+            } else {
+                out.push_str(token);
+            }
+            rest = &rest[run..];
+        } else {
+            in_string = c == '"';
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    swapped.then_some(out)
+}
+
+/// `float(text)` as Python reads it: `_` between two digits is allowed (`1_000`), `inf` and `nan`
+/// are numbers, surrounding space is not part of it.
+fn py_float(raw: &str) -> Option<f64> {
+    let text = strip(raw);
+    let bytes = text.as_bytes();
+    let bad_underscore = bytes.iter().enumerate().any(|(i, b)| {
+        *b == b'_'
+            && !(i > 0
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && bytes[i - 1].is_ascii_digit())
+    });
+    if bad_underscore {
+        return None;
+    }
+    text.replace('_', "").parse().ok()
+}
+
 /// `for x in value`: Python's iteration over a decoded JSON value. A dict yields its keys and a
 /// string its characters (both strings, which nothing downstream can `.get` on).
 fn py_iter(v: &Value) -> Result<Vec<Value>, Exc> {
@@ -110,7 +175,9 @@ fn first_distill_command(doc: &Value) -> Result<Option<String>, Exc> {
             let cmd = py_get(&hook, "command")?
                 .cloned()
                 .unwrap_or(Value::String(String::new()));
-            // `"distill-session.py" in cmd`: a list or dict is a membership test, not an error.
+            // `"distill-session.py" in cmd` on a list or dict is a membership test: no match when the
+            // name is not an element or key, and a TypeError here when it is (the original printed
+            // the container's repr, which is no command to replay).
             match cmd {
                 Value::String(s) if s.contains("distill-session.py") => return Ok(Some(s)),
                 Value::String(_) => {}
@@ -168,7 +235,15 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
     }
     let doc = match discover_config(env) {
         None => Value::Object(Map::new()),
-        Some(path) => match load_json(&path.to_string_lossy()) {
+        Some(path) => match load_json(&path.to_string_lossy()).or_else(|name| {
+            // A file serde cannot read but Python can is not an empty policy: its non-finite
+            // number is what the field check below reports.
+            load_text(&path.to_string_lossy())
+                .ok()
+                .and_then(|text| python_only_numbers(&text))
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .ok_or(name)
+        }) {
             Ok(doc) => doc,
             Err(name) => {
                 let tail = if name == "JSONDecodeError" || name == "UnicodeDecodeError" {
@@ -239,9 +314,8 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
             let Some(raw) = env.get(name).filter(|r| !strip(r).is_empty()) else {
                 continue;
             };
-            let number: f64 = strip(raw)
-                .parse()
-                .map_err(|_| format!("{name} must be a number, got {raw:?}"))?;
+            let number =
+                py_float(raw).ok_or_else(|| format!("{name} must be a number, got {raw:?}"))?;
             if number < 0.0 || (number == 0.0 && name.ends_with("_HOURS")) {
                 return Err(format!("{name} must be > 0, got {raw:?}"));
             }
@@ -260,7 +334,12 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
         pending_ttl_seconds: file_of("pending_ttl_seconds"),
         retry_ttl_seconds: from_file.get("retry_ttl_seconds").copied().flatten(),
     };
-    let (effective, _) = config.effective(&|name| env.nonempty(name).map(str::to_owned));
+    // `1_000` is 1000 to Python's `float`; the engine's own env reader stops at the underscore.
+    let (effective, _) = config.effective(&|name| {
+        env.nonempty(name).map(|raw| {
+            py_float(raw).map_or_else(|| raw.to_owned(), |_| strip(raw).replace('_', ""))
+        })
+    });
     let field = if which == "pending" {
         "pending_ttl_seconds"
     } else {
@@ -283,12 +362,17 @@ fn collect_value(env: &Env, which: &str, stderr: &mut String) -> Result<i64, Str
         return Err(format!("collect.{field} is NaN or infinite"));
     }
     let value = &effective[field];
-    // `int(value)` truncates a float.
+    if let Some(n) = value.as_i64() {
+        return Ok(n);
+    }
+    // `int(value)` truncates a float. Python's int has no ceiling, so a value past i64 is the one
+    // answer this cannot give: it is not guessed, and doctor reads it as unreadable.
     #[allow(clippy::cast_possible_truncation)]
     value
-        .as_i64()
-        .or_else(|| value.as_f64().map(|f| f as i64))
-        .ok_or_else(|| format!("collect.{field} is not a number"))
+        .as_f64()
+        .filter(|f| f.abs() < 9.2e18)
+        .map(|f| f as i64)
+        .ok_or_else(|| format!("collect.{field} does not fit in a 64-bit integer"))
 }
 
 // ───────────────────────── (a2e) morning card ─────────────────────────
