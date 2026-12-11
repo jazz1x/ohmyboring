@@ -55,7 +55,9 @@ SH
 # Anything else falls through to the real binary.
 CANNED_PROBES='case "${1:-} ${2:-}" in
   "doctor-probe midpoint")
+    [ "${3:-}" = --help ] && exit 0
     [ "${DOCTOR_MIDPOINT_RC:-5}" = 3 ] && echo "[midpoint] fake shortfall"
+    [ "${DOCTOR_MIDPOINT_RC:-5}" = 2 ] && echo "[uptake-verdict] fake engine unreachable"
     exit "${DOCTOR_MIDPOINT_RC:-5}" ;;
   "doctor-probe duplicate-injections")
     tail="in_window_duplicates=2 in_window_rows=98 in_window_sessions=1 out_of_window_duplicates=0 out_of_window_rows=0 oldest_out=- since=2026-09-18 until=2026-10-02"

@@ -2175,6 +2175,18 @@ fn midpoint_cases() -> Vec<V> {
             200,
             &entries(&[uptake("claude-code", "x", "2026-09-17T01:51:35+00:00")]),
         ),
+        // The date reads, so the window keeps the row; the instant does not, so the repair drops it.
+        m("mp-a-dated-stamp-that-is-no-instant-is-before-the-repair", "2026-12-08").page(
+            "injection_uptake",
+            200,
+            &entries(
+                &[
+                    sessions_of("claude-code", 9),
+                    vec![uptake("claude-code", "tenth", "2026-12-05 garbage")],
+                ]
+                .concat(),
+            ),
+        ),
         m("mp-window-edges-on-the-owners-calendar", "2026-12-08").page(
             "injection_uptake",
             200,
@@ -2256,6 +2268,7 @@ fn checkout(v: V, name: &str) -> V {
         "hooks/recall.py",
         "hooks/rules.py",
         "hooks/distill-session.py",
+        "agents/claude-code/session-start-recall.py",
     ] {
         v = v.file(&format!("{name}/{script}"), "");
     }
@@ -2343,6 +2356,27 @@ fn registration_cases() -> Vec<V> {
         with(
             "reg-two-checkouts-one-role",
             &prompt_hooks(&[RECALL, "python3 $W/second/hooks/recall.py"]),
+        ),
+        with(
+            "reg-two-checkouts-rules",
+            &prompt_hooks(&[
+                "python3 $W/boring/hooks/rules.py",
+                "python3 $W/second/hooks/rules.py",
+            ]),
+        ),
+        with(
+            "reg-two-checkouts-distill-session",
+            &prompt_hooks(&[
+                "python3 $W/boring/hooks/distill-session.py",
+                "python3 $W/second/hooks/distill-session.py",
+            ]),
+        ),
+        with(
+            "reg-two-checkouts-session-start-recall",
+            &prompt_hooks(&[
+                "python3 $W/boring/agents/claude-code/session-start-recall.py",
+                "python3 $W/second/agents/claude-code/session-start-recall.py",
+            ]),
         ),
         with(
             "reg-two-checkouts-one-role-drudge-and-python",

@@ -2096,4 +2096,23 @@ make_case "$TMP/midpoint" yes
 }
 echo "ok - a midpoint shortfall is in the doctor event as failed_midpoint=1"
 
+# Exit 2 has two owners: the probe's own "engine unreachable" (a warning) and the argument parser
+# of a host CLI that has doctor-probe but not midpoint (not measured, so red).
+make_case "$TMP/nm-mp-old" yes
+write_host_cli "$TMP/nm-mp-old/boring/drudge/target/release/drudge" '[ "${1:-} ${2:-}" = "doctor-probe midpoint" ] && { echo "error: unrecognized subcommand midpoint" >&2; exit 2; }
+case "${1:-}" in
+  version) exit 0 ;;
+  vector-check) echo "backend=pgvector — 해당 없음 (boring.json does not ask for surreal)"; exit 0 ;;
+esac'
+( run_strict "$TMP/nm-mp-old" "$TMP/nm-mp-old.out" ) && { cat "$TMP/nm-mp-old.out"; echo "FAIL: strict doctor passed with a host CLI that has no midpoint probe" >&2; exit 1; }
+not_measurable "a host CLI without the midpoint probe is red, not a warning" "$TMP/nm-mp-old" "cannot measure the midpoint — host CLI too old" any failed_midpoint
+make_case "$TMP/mp-down" yes
+( DOCTOR_MIDPOINT_RC=2 run_strict "$TMP/mp-down" "$TMP/mp-down.out" ) || { cat "$TMP/mp-down.out"; echo "FAIL: an unreachable engine at the midpoint is a warning, not a failure" >&2; exit 1; }
+grep -qF "! midpoint check could not run — [uptake-verdict] fake engine unreachable" "$TMP/mp-down.out" || {
+    cat "$TMP/mp-down.out"
+    echo "FAIL: the midpoint warning does not carry the probe's reason" >&2
+    exit 1
+}
+echo "ok - control: the midpoint probe's own exit 2 stays a warning with its reason"
+
 echo "doctor strict gate tests passed"

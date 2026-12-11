@@ -1166,7 +1166,16 @@ if [ "${BORING_SKIP_MIDPOINT:-0}" != 1 ]; then
             5) : ;;   # outside the gate's window: silent by contract, one-time gate
             3) bad "MIDPOINT SHORTFALL — $midpoint_out"; failed_midpoint=1 ;;
             4) warn "midpoint undetermined — $midpoint_out. Not a shortfall in the sample; a shortfall in what can be read." ;;
-            2) warn "midpoint check could not run — $midpoint_out" ;;
+            2)
+                # 2 is also how the argument parser refuses a subcommand it does not know, so a host
+                # CLI built before this probe would pass for an engine that is down.
+                if "$DRUDGE_BIN" doctor-probe midpoint --help >/dev/null 2>&1; then
+                    warn "midpoint check could not run — $midpoint_out"
+                else
+                    bad "cannot measure the midpoint — host CLI too old: $DRUDGE_BIN has no doctor-probe midpoint — cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml"
+                    failed_midpoint=1
+                fi
+                ;;
             *) bad "cannot measure the midpoint — drudge doctor-probe midpoint exited $midpoint_rc: $(printf '%s' "$midpoint_out" | head -n 1)"; failed_midpoint=1 ;;
         esac
     fi
