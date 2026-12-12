@@ -404,6 +404,13 @@ fn two_hit_row(sid: &str, ts: f64) -> String {
     .to_string()
 }
 
+/// A ledger row whose prompt carried `words` and whose one hit is `wiki-1603.md` (phrase `PHRASE`).
+fn prompted_row(words: &[&str]) -> String {
+    json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": words,
+           "hits": [hit("wiki-1603.md")], "controls": []})
+    .to_string()
+}
+
 /// Scoring inputs (the assistant's closing words against a fresh two-hit ledger row) and ledger
 /// shapes for the prune, each as a SessionEnd of the same session.
 fn scoring_scenes() -> Vec<Scene> {
@@ -452,6 +459,16 @@ fn scoring_scenes() -> Vec<Scene> {
             r.push(row_of("assistant", &format!("{PHRASE} is the answer"), "2026-12-01T10:02:30Z"));
             r
         }).ledger(vec![row()]),
+        // The user's own prompt (the ledger row's `prompt_words`) already said it: not a use.
+        scene("score_phrase_already_in_the_prompt_words")
+            .rows(using_rows(&format!("we do {PHRASE} now")))
+            .ledger(vec![prompted_row(&PHRASE.split(' ').collect::<Vec<_>>())]),
+        scene("score_source_name_already_in_the_prompt_words")
+            .rows(using_rows("see wiki-1603 for that"))
+            .ledger(vec![prompted_row(&["see", "wiki-1603", "please"])]),
+        scene("score_prompt_words_say_something_else")
+            .rows(using_rows(&format!("we do {PHRASE} now")))
+            .ledger(vec![prompted_row(&["unrelated", "words"])]),
         scene("score_phrase_in_a_tool_argument").rows(vec![
             row_of("user", &ko(700), "2026-12-01T10:00:00Z"),
             json!({"type":"assistant","timestamp":"2026-12-01T10:00:05Z","message":{"role":"assistant","content":[

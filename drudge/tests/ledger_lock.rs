@@ -74,8 +74,17 @@ fn survivors(path: &Path) -> (usize, usize, usize) {
     (kept, victim, torn)
 }
 
+/// The race is a window of microseconds between the append's buffered write and the lock release,
+/// so one round misses it about 3 times in 8 (measured by removing the `flush()` in
+/// `uptake_core._locked`); eight rounds miss it about once in 40,000.
 #[test]
 fn a_python_append_is_never_lost_to_a_rust_prune() {
+    for _ in 0..8 {
+        python_append_against_rust_prune();
+    }
+}
+
+fn python_append_against_rust_prune() {
     let dir = tempfile::tempdir().unwrap();
     let ledger_file = dir.path().join("injections.jsonl");
     std::fs::write(&ledger_file, "").unwrap();

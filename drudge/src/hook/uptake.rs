@@ -1123,6 +1123,37 @@ mod tests {
         assert_eq!(session_uptake(&[r], quoted).unwrap().used_prompts, 0);
     }
 
+    /// What the user's own prompt already said is not a use of the injection, whether it is a
+    /// stored phrase or the source's name (`prompt_words` of the ledger row).
+    #[test]
+    fn what_the_prompt_already_said_is_not_a_use() {
+        let phrase = "alpha beta gamma delta epsilon zeta eta theta";
+        let said = format!("[user] hi\n[assistant] see wiki-1603 and {phrase} here");
+        let with_prompt = |words: &[&str]| {
+            json!({"session_id": "s", "ts": 1.0, "prompt_words": words, "controls": [],
+                   "hits": [{"src": "wiki-1603.md", "path": "/v/wiki-1603.md", "phrases": [phrase]}]})
+        };
+        let used = |r: Value| session_uptake(&[r], &said).unwrap().used_prompts;
+        assert_eq!(used(with_prompt(&[])), 1, "control: nothing in the prompt");
+        let both: Vec<&str> = phrase.split(' ').chain(["wiki-1603"]).collect();
+        assert_eq!(
+            used(with_prompt(&both)),
+            0,
+            "name and phrase both in the prompt"
+        );
+        let name_only = used(json!({"session_id": "s", "ts": 1.0,
+            "prompt_words": ["wiki-1603"], "controls": [],
+            "hits": [{"src": "wiki-1603.md", "path": "/v/wiki-1603.md", "phrases": []}]}));
+        assert_eq!(name_only, 0, "the source name alone, said in the prompt");
+        let phrase_only = used(json!({"session_id": "s", "ts": 1.0,
+            "prompt_words": phrase.split(' ').collect::<Vec<_>>(), "controls": [],
+            "hits": [{"src": "other-9.md", "path": "/v/other-9.md", "phrases": [phrase]}]}));
+        assert_eq!(
+            phrase_only, 0,
+            "the stored phrase alone, said in the prompt"
+        );
+    }
+
     #[test]
     fn a_note_id_is_zero_filled_to_eleven_digits() {
         assert_eq!(
