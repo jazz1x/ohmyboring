@@ -1654,6 +1654,49 @@ def test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warn
         assert "does not know `hook distill`" in err.getvalue(), err.getvalue()
 
 
+def test_registered_in_one_checkout_installed_from_another_whose_binary_cannot_run_distill():
+    """The two conditions together: registrations point at checkout A, the install runs from B, and
+    B's binary is old (rc 2 on `hook distill`), absent, or the registration is already drudge form.
+    Both events keep A's command, nothing is dropped or added for distill, and the install warns."""
+    old_binary = '#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n'
+    for label, body, drudge_form in (
+        ("old binary", old_binary, False),
+        ("no binary", None, False),
+        ("old binary, drudge-form registration", old_binary, True),
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            checkout_a = _fake_checkout(Path(d) / "a")
+            checkout_b = _fake_checkout(Path(d) / "b")
+            binary = checkout_b / "drudge" / "target" / "release" / "drudge"
+            if body is None:
+                binary.unlink()
+            else:
+                binary.write_text(body, encoding="utf-8")
+                binary.chmod(0o755)
+            settings = Path(d) / "settings.json"
+            doc = _python_distill_settings(checkout_a)
+            if drudge_form:
+                command = f"{checkout_a}/drudge/target/release/drudge hook distill"
+                for groups in doc["hooks"].values():
+                    groups[0]["hooks"][0]["command"] = command
+            settings.write_text(json.dumps(doc), encoding="utf-8")
+            want = _distill_commands(settings)
+            err = io.StringIO()
+            out = io.StringIO()
+            with (
+                mock.patch.object(agent_wiring, "BORING_HOME", str(checkout_b)),
+                redirect_stderr(err),
+                redirect_stdout(out),
+            ):
+                agent_wiring.wire_claude_code(settings)
+                settled = settings.read_bytes()
+                again = agent_wiring.wire_claude_code(settings)
+            assert _distill_commands(settings) == want, (label, _distill_commands(settings))
+            assert again["changed"] is False and settings.read_bytes() == settled, label
+            assert "removed" not in out.getvalue(), (label, out.getvalue())
+            assert "distill" in err.getvalue() and "WARNING" in err.getvalue(), (label, err.getvalue())
+
+
 def test_registration_check_counts_distill_per_event_not_across_events():
     with tempfile.TemporaryDirectory() as d:
         checkout = _fake_checkout(Path(d) / "a")
@@ -1687,6 +1730,7 @@ if __name__ == "__main__":
     test_install_from_another_checkout_repoints_distill_in_place_and_keeps_precompact()
     test_install_with_a_drudge_distill_of_another_checkout_repoints_it_in_place()
     test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warns()
+    test_registered_in_one_checkout_installed_from_another_whose_binary_cannot_run_distill()
     test_registration_check_counts_distill_per_event_not_across_events()
     test_install_reports_failure()
     test_install_returns_success_when_ok()

@@ -162,7 +162,7 @@ pub fn session_end_command(settings: &str) -> Outcome {
 /// The command runs the distill hook: the Python script, or `<path>/drudge hook distill`.
 fn runs_distill(command: &str) -> bool {
     static DRUDGE_DISTILL: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"/drudge\s+hook\s+distill\b").ok());
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"/drudge['"]?\s+hook\s+distill\b"#).ok());
     command.contains("distill-session.py")
         || DRUDGE_DISTILL
             .as_ref()

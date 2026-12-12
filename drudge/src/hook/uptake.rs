@@ -215,6 +215,15 @@ fn text_or_empty<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, 
     }
 }
 
+/// `_words(x)`'s input: `x or ""`, so a falsy value is no text and any other value must be text.
+fn text_value(v: &Value) -> Result<&str, Crash> {
+    match v {
+        Value::String(s) => Ok(s),
+        v if !truthy(v) => Ok(""),
+        _ => Err(Crash("AttributeError: phrase is not text".to_owned())),
+    }
+}
+
 fn strings(items: &[Value]) -> Result<Vec<&str>, Crash> {
     items
         .iter()
@@ -238,10 +247,7 @@ fn hit_was_used(
         }
     }
     for stored in list(hit, "phrases")? {
-        let stored = stored
-            .as_str()
-            .ok_or_else(|| Crash("AttributeError: phrase is not text".to_owned()))?;
-        let phrase = words(stored).join(" ");
+        let phrase = words(text_value(stored)?).join(" ");
         if contains(assistant_padded, &phrase) && !contains(prompt_padded, &phrase) {
             return Ok(true);
         }
@@ -249,8 +255,54 @@ fn hit_was_used(
     Ok(false)
 }
 
+/// `" ".join(record.get("prompt_words") or [])`, padded. Python joins what it is given: a list of
+/// text, the characters of a text, the keys of an object; it only looks when a hit is scored.
 fn prompt_blob(record: &Map<String, Value>) -> Result<String, Crash> {
-    Ok(padded(&strings(list(record, "prompt_words")?)?.join(" ")))
+    let joined = match record.get("prompt_words") {
+        Some(Value::Array(items)) => strings(items)?.join(" "),
+        Some(Value::String(s)) => s.chars().map(String::from).collect::<Vec<_>>().join(" "),
+        Some(Value::Object(o)) => o.keys().map(String::as_str).collect::<Vec<_>>().join(" "),
+        Some(v) if truthy(v) => {
+            return Err(Crash("TypeError: can only join an iterable".to_owned()));
+        }
+        _ => String::new(),
+    };
+    Ok(padded(&joined))
+}
+
+/// [`prompt_blob`], read on the first hit that needs it and not before.
+fn prompt_once<'a>(
+    slot: &'a mut Option<String>,
+    record: &Map<String, Value>,
+) -> Result<&'a str, Crash> {
+    if slot.is_none() {
+        *slot = Some(prompt_blob(record)?);
+    }
+    Ok(slot.as_deref().unwrap_or(""))
+}
+
+/// `set(record.get("prompt_words") or [])` as the probes use it: only text can equal a word.
+fn prompt_set(record: &Map<String, Value>) -> Result<HashSet<String>, Crash> {
+    let unhashable = || Crash("TypeError: unhashable type".to_owned());
+    match record.get("prompt_words") {
+        Some(Value::Array(items)) => {
+            let mut set = HashSet::new();
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        set.insert(s.clone());
+                    }
+                    Value::Array(_) | Value::Object(_) => return Err(unhashable()),
+                    _ => {}
+                }
+            }
+            Ok(set)
+        }
+        Some(Value::String(s)) => Ok(s.chars().map(String::from).collect()),
+        Some(Value::Object(o)) => Ok(o.keys().cloned().collect()),
+        Some(v) if truthy(v) => Err(Crash("TypeError: object is not iterable".to_owned())),
+        _ => Ok(HashSet::new()),
+    }
 }
 
 /// `uptake_core.session_uptake`.
@@ -259,12 +311,13 @@ pub fn session_uptake(records: &[Value], transcript_text: &str) -> Result<Uptake
     let mut u = Uptake::default();
     for record in records {
         let record = object(record)?;
-        let prompt = prompt_blob(record)?;
+        let mut prompt = None;
         let hits = list(record, "hits")?;
         u.total_hits += i64::try_from(hits.len()).unwrap_or(i64::MAX);
         let mut used_here = 0;
         for h in hits {
-            if hit_was_used(object(h)?, &assistant, &prompt)? {
+            let blob = prompt_once(&mut prompt, record)?;
+            if hit_was_used(object(h)?, &assistant, blob)? {
                 used_here += 1;
             }
         }
@@ -276,7 +329,8 @@ pub fn session_uptake(records: &[Value], transcript_text: &str) -> Result<Uptake
         u.total_controls += i64::try_from(controls.len()).unwrap_or(i64::MAX);
         let mut used_control_here = 0;
         for c in controls {
-            if hit_was_used(object(c)?, &assistant, &prompt)? {
+            let blob = prompt_once(&mut prompt, record)?;
+            if hit_was_used(object(c)?, &assistant, blob)? {
                 used_control_here += 1;
             }
         }
@@ -313,8 +367,8 @@ fn argued_with(sentence: &str, names: &[String]) -> bool {
 /// notes the session was handed.
 fn replacements_named(
     sentence: &str,
-    path_by_name: &HashMap<String, String>,
-) -> Result<Vec<(String, String)>, Crash> {
+    path_by_name: &HashMap<String, Value>,
+) -> Result<Vec<(Value, Value)>, Crash> {
     let mut out = Vec::new();
     for form in rx(&SUPERSEDES)? {
         for m in form.captures_iter(sentence) {
@@ -322,9 +376,9 @@ fn replacements_named(
             let newer = m.name("newer").and_then(|g| path_by_name.get(g.as_str()));
             let older = m.name("older").and_then(|g| path_by_name.get(g.as_str()));
             if let (Some(newer), Some(older)) = (newer, older)
-                && !newer.is_empty()
-                && !older.is_empty()
-                && newer != older
+                && truthy(newer)
+                && truthy(older)
+                && !py_eq(newer, older)
             {
                 out.push((newer.clone(), older.clone()));
             }
@@ -358,11 +412,12 @@ pub fn is_recorded_sentence(sentence: &str) -> Result<bool, Crash> {
 }
 
 /// `uptake_core.note_path`.
-fn note_path(hit: &Map<String, Value>) -> Result<String, Crash> {
+///
+/// `hit.get("path") or f"/vault/wiki/{src}"`: any truthy path is the path, whatever it is.
+fn note_path(hit: &Map<String, Value>) -> Value {
     match hit.get("path") {
-        Some(Value::String(p)) if !p.is_empty() => Ok(p.clone()),
-        Some(v) if truthy(v) => Err(Crash("path is not text".to_owned())),
-        _ => Ok(format!(
+        Some(v) if truthy(v) => v.clone(),
+        _ => Value::String(format!(
             "/vault/wiki/{}",
             hit.get("src")
                 .map_or_else(String::new, super::pyfmt::py_str)
@@ -370,12 +425,46 @@ fn note_path(hit: &Map<String, Value>) -> Result<String, Crash> {
     }
 }
 
+/// `a == b` for two decoded values: numbers compare by value and `True` is `1`.
+fn py_eq(a: &Value, b: &Value) -> bool {
+    match (numeric(a), numeric(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn py_has(items: &[Value], v: &Value) -> bool {
+    items.iter().any(|i| py_eq(i, v))
+}
+
+fn py_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// A value used as a dict key: a list or an object is not hashable.
+fn path_key(v: &Value) -> Result<String, Crash> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(_) => Err(Crash("TypeError: unhashable type: 'list'".to_owned())),
+        Value::Object(_) => Err(Crash("TypeError: unhashable type: 'dict'".to_owned())),
+        other => Ok(other.to_string()),
+    }
+}
+
 /// What a session did with the notes it was handed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Consumption {
-    pub used: Vec<String>,
-    pub contested: Vec<String>,
-    pub supersedes: Vec<(String, String)>,
+    pub used: Vec<Value>,
+    pub contested: Vec<Value>,
+    pub supersedes: Vec<(Value, Value)>,
     /// `(kind, note path)` → the assistant sentence that carried the mark.
     pub reasons: HashMap<(&'static str, String), String>,
 }
@@ -398,11 +487,7 @@ fn echoing_sentences(
     }
     let phrases: Vec<String> = list(hit, "phrases")?
         .iter()
-        .map(|p| {
-            p.as_str()
-                .map(|s| words(s).join(" "))
-                .ok_or_else(|| Crash("AttributeError: phrase is not text".to_owned()))
-        })
+        .map(|p| text_value(p).map(|s| words(s).join(" ")))
         .collect::<Result<_, _>>()?;
     Ok(raw
         .iter()
@@ -422,21 +507,22 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
         .filter(|s| !s.is_empty())
         .collect();
     let sentences: Vec<String> = raw_sentences.iter().map(|s| words(s).join(" ")).collect();
-    let mut path_by_name: HashMap<String, String> = HashMap::new();
+    let mut path_by_name: HashMap<String, Value> = HashMap::new();
     let mut c = Consumption::default();
     for record in records {
         let record = object(record)?;
-        let prompt = prompt_blob(record)?;
+        let mut prompt = None;
         for hit in list(record, "hits")? {
+            let prompt = prompt_once(&mut prompt, record)?;
             let hit = object(hit)?;
-            let path = note_path(hit)?;
+            let path = note_path(hit);
             let names = source_names(text_or_empty(hit, "src")?)?;
             for n in &names {
                 path_by_name
                     .entry(n.clone())
                     .or_insert_with(|| path.clone());
             }
-            if hit_was_used(hit, &blob, &prompt)? && !c.used.contains(&path) {
+            if hit_was_used(hit, &blob, prompt)? && !py_has(&c.used, &path) {
                 let echoes = echoing_sentences(&raw_sentences, &sentences, hit, &names)?;
                 let mut in_work = Vec::new();
                 for e in &echoes {
@@ -447,23 +533,29 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
                 if !in_work.is_empty() || echoes.is_empty() {
                     c.used.push(path.clone());
                     c.reasons.insert(
-                        ("used", path.clone()),
+                        ("used", path_key(&path)?),
                         in_work.first().cloned().unwrap_or_default(),
                     );
                 }
             }
-            if !c.contested.contains(&path)
+            if !py_has(&c.contested, &path)
                 && let Some(i) = sentences.iter().position(|s| argued_with(s, &names))
             {
                 c.contested.push(path.clone());
-                c.reasons
-                    .insert(("contested", path.clone()), reason_text(&raw_sentences[i]));
+                c.reasons.insert(
+                    ("contested", path_key(&path)?),
+                    reason_text(&raw_sentences[i]),
+                );
             }
         }
     }
     for s in &sentences {
         for pair in replacements_named(s, &path_by_name)? {
-            if !c.supersedes.contains(&pair) {
+            if !c
+                .supersedes
+                .iter()
+                .any(|p| py_eq(&p.0, &pair.0) && py_eq(&p.1, &pair.1))
+            {
                 c.supersedes.push(pair);
             }
         }
@@ -474,7 +566,7 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
 /// One handed note in a session's `injection_uptake` event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoteEntry {
-    pub note: String,
+    pub note: Value,
     pub used: bool,
     pub handed_ts: Value,
 }
@@ -485,12 +577,13 @@ pub fn note_detail(
     transcript_text: &str,
 ) -> Result<(Vec<NoteEntry>, usize), Crash> {
     let used = consumption_detail(records, transcript_text)?.used;
-    let mut handed_at: Vec<(String, Value)> = Vec::new();
+    let mut handed_at: Vec<(Value, Value)> = Vec::new();
     for record in records {
         let record = object(record)?;
         for hit in list(record, "hits")? {
-            let path = note_path(object(hit)?)?;
-            if !handed_at.iter().any(|(p, _)| *p == path) {
+            let path = note_path(object(hit)?);
+            path_key(&path)?;
+            if !handed_at.iter().any(|(p, _)| py_eq(p, &path)) {
                 handed_at.push((path, record.get("ts").cloned().unwrap_or(Value::Null)));
             }
         }
@@ -498,7 +591,7 @@ pub fn note_detail(
     let mut entries: Vec<NoteEntry> = handed_at
         .into_iter()
         .map(|(note, ts)| NoteEntry {
-            used: used.contains(&note),
+            used: py_has(&used, &note),
             note,
             handed_ts: ts,
         })
@@ -674,8 +767,9 @@ async fn write_consumption(
     let observed_at = chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let to_arr =
-        |items: &[String]| super::pyfmt::J::Arr(items.iter().map(super::pyfmt::J::str).collect());
+    let to_arr = |items: &[Value]| {
+        super::pyfmt::J::Arr(items.iter().map(super::pyfmt::J::from_value).collect())
+    };
     let mut body = vec![
         ("session_id", super::pyfmt::J::str(session_id)),
         ("observed_at", super::pyfmt::J::str(&observed_at)),
@@ -691,7 +785,10 @@ async fn write_consumption(
                     .supersedes
                     .iter()
                     .map(|(n, o)| {
-                        super::pyfmt::J::Arr(vec![super::pyfmt::J::str(n), super::pyfmt::J::str(o)])
+                        super::pyfmt::J::Arr(vec![
+                            super::pyfmt::J::from_value(n),
+                            super::pyfmt::J::from_value(o),
+                        ])
                     })
                     .collect(),
             ),
@@ -708,10 +805,17 @@ async fn write_consumption(
     }
     for (kind, notes) in [("used", &detail.used), ("contested", &detail.contested)] {
         for note in notes {
-            let (path, reach) = note_fields(note)?;
+            let Value::String(text) = note else {
+                out.warn(&format!(
+                    "[distill-session] verdict_proposed event failed: expected string or bytes-like object, got '{}'",
+                    py_type(note)
+                ));
+                continue;
+            };
+            let (path, reach) = note_fields(text)?;
             let reason = detail
                 .reasons
-                .get(&(kind, note.clone()))
+                .get(&(kind, text.clone()))
                 .cloned()
                 .unwrap_or_default();
             let fields = [
@@ -846,15 +950,11 @@ async fn measure(
 pub fn sensitivity_probe(records: &[Value]) -> Result<(Option<bool>, String), Crash> {
     for record in records {
         let record = object(record)?;
-        let prompt: HashSet<&str> = strings(list(record, "prompt_words")?)?
-            .into_iter()
-            .collect();
+        let prompt = prompt_set(record)?;
         for hit in list(record, "hits")? {
             let hit_obj = object(hit)?;
             for phrase in list(hit_obj, "phrases")? {
-                let phrase = phrase
-                    .as_str()
-                    .ok_or_else(|| Crash("AttributeError: phrase is not text".to_owned()))?;
+                let phrase = text_value(phrase)?;
                 let ws = words(phrase);
                 if ws.is_empty() || ws.iter().any(|w| prompt.contains(w.as_str())) {
                     continue;
@@ -936,15 +1036,11 @@ pub fn pipeline_probe(
     }
     for record in records {
         let record = object(record)?;
-        let prompt: HashSet<&str> = strings(list(record, "prompt_words")?)?
-            .into_iter()
-            .collect();
+        let prompt = prompt_set(record)?;
         for hit in list(record, "hits")? {
             let hit_obj = object(hit)?;
             for phrase in list(hit_obj, "phrases")? {
-                let phrase = phrase
-                    .as_str()
-                    .ok_or_else(|| Crash("AttributeError: phrase is not text".to_owned()))?;
+                let phrase = text_value(phrase)?;
                 let ws = words(phrase);
                 if ws.is_empty() || ws.iter().any(|w| prompt.contains(w.as_str())) {
                     continue;
@@ -1021,10 +1117,11 @@ pub fn cross_session_rate(
         ] {
             for record in records {
                 let record = object(record)?;
-                let prompt = prompt_blob(record)?;
+                let mut prompt = None;
                 for hit in list(record, "hits")? {
                     *total_n += 1;
-                    if hit_was_used(object(hit)?, &blob, &prompt)? {
+                    let prompt = prompt_once(&mut prompt, record)?;
+                    if hit_was_used(object(hit)?, &blob, prompt)? {
                         *used_n += 1;
                     }
                 }

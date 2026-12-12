@@ -12,6 +12,7 @@ use super::{Crash, Env, HARNESS_PREFIXES, env_int};
 use chrono::{Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _};
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 /// What a read produced: the text and how many unreadable lines were left out of it.
@@ -236,10 +237,30 @@ pub(crate) fn parse_line(line: &str) -> Option<Value> {
     if !crate::ledger_probe::has_nonfinite_literal(line) {
         return None;
     }
-    serde_json::from_str::<Value>(&null_nonfinite(line)).ok()
+    serde_json::from_str::<Value>(&null_nonfinite(line, false)).ok()
 }
 
-fn null_nonfinite(line: &str) -> String {
+/// [`parse_line`] for a transcript row, where `NaN`, `Infinity` and `-Infinity` stay visible as
+/// a marker object that [`super::pyfmt`] prints the way Python prints the float (`nan`, `inf`,
+/// `-inf`) instead of `None`.
+pub(crate) fn parse_transcript_line(line: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(line) {
+        return Some(v);
+    }
+    if !crate::ledger_probe::has_nonfinite_literal(line) {
+        return None;
+    }
+    serde_json::from_str::<Value>(&null_nonfinite(line, true)).ok()
+}
+
+fn null_nonfinite(line: &str, marked: bool) -> String {
+    let put = |out: &mut String, shown: &str| {
+        if marked {
+            let _ = write!(out, "{{\"{}\":\"{shown}\"}}", super::pyfmt::NONFINITE_KEY);
+        } else {
+            out.push_str("null");
+        }
+    };
     let mut out = String::with_capacity(line.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -255,10 +276,13 @@ fn null_nonfinite(line: &str) -> String {
             out.push(c);
             rest = &rest[1..];
         } else if let Some(tail) = rest.strip_prefix("NaN") {
-            out.push_str("null");
+            put(&mut out, "nan");
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("-Infinity") {
+            put(&mut out, "-inf");
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix("Infinity") {
-            out.push_str("null");
+            put(&mut out, "inf");
             rest = tail;
         } else {
             out.push(c);
@@ -429,7 +453,7 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
     for line in read_lines(path)? {
-        let Some(row) = parse_line(&line) else {
+        let Some(row) = parse_transcript_line(&line) else {
             continue;
         };
         let Value::Object(obj) = row else {
@@ -667,13 +691,16 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     let cap = tool_arg_chars(env, "CODEX_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
     for line in read_lines(path)? {
-        let Some(row) = parse_line(&line) else {
+        let Some(row) = parse_transcript_line(&line) else {
             continue;
         };
         let Value::Object(obj) = row else {
             return crash("AttributeError: row has no attribute 'get'");
         };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "response_item" && kind != "event_msg" {
+            continue;
+        }
         let empty = Map::new();
         let payload = match obj.get("payload") {
             None => &empty,

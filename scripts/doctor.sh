@@ -361,11 +361,13 @@ if [ -f "$settings" ]; then
     # on this host, a symlink target elsewhere, and `boring` in the doctor test fixture.
     # recall is registered as `<home>/drudge/target/release/drudge hook recall`; the Python script
     # form is what installs made before the port left behind, and it still runs.
-    if grep -qE "hooks/distill-session\.py|drudge hook distill" "$settings" && grep -qE "hooks/recall\.py|drudge hook recall" "$settings"; then
+    # A path in quotes closes them between `drudge` and `hook` (in the file as `\"`), so up to two
+    # non-word characters may sit there.
+    if grep -qE 'hooks/distill-session\.py|drudge[^[:alnum:][:space:]]{0,2}[[:space:]]+hook[[:space:]]+distill' "$settings" && grep -qE 'hooks/recall\.py|drudge[^[:alnum:][:space:]]{0,2}[[:space:]]+hook[[:space:]]+recall' "$settings"; then
         ok "Claude Code hooks wired in $settings"
         # A registered `drudge hook` whose binary is missing exits 127 on every prompt while the
         # registration still reads as wired — so the registered binary itself has to run.
-        for registered in $(grep -oE '[^" ]*/drudge hook (recall|rules|distill)' "$settings" | sed 's/ hook .*//' | sort -u); do
+        for registered in $(grep -oE '[^" ]*/drudge[^[:alnum:][:space:]]{0,2} hook (recall|rules|distill)' "$settings" | sed -E 's/[^[:alnum:]]{0,2} hook .*//' | sort -u); do
             drudge_hook_bin="$registered"
             case "$drudge_hook_bin" in "~/"*) drudge_hook_bin="$HOME/${drudge_hook_bin#\~/}" ;; esac
             if [ ! -x "$drudge_hook_bin" ]; then
@@ -424,9 +426,11 @@ PY
     printf '%s' '{"session_id":"doctor-probe","hook_event_name":"SessionEnd"}' > "$sandbox/expected.json"
     probe_known=1
     distill_target="distill-session.py"
-    if printf '%s' "$hook_cmd" | grep -qE '/drudge[[:space:]]+hook[[:space:]]+distill'; then
+    if printf '%s' "$hook_cmd" | grep -qE "/drudge[\"']?[[:space:]]+hook[[:space:]]+distill"; then
         distill_target="drudge hook distill"
-        distill_bin=$(printf '%s' "$hook_cmd" | grep -oE "[^ \"']*/drudge[[:space:]]+hook[[:space:]]+distill" | head -1 | sed -E 's/[[:space:]]+hook[[:space:]]+distill$//')
+        # A path in quotes may hold spaces, so it is read between its quotes first.
+        distill_bin=$(printf '%s' "$hook_cmd" | sed -nE "s/.*[\"']([^\"']*\/drudge)[\"'][[:space:]]+hook[[:space:]]+distill.*/\1/p" | head -1)
+        [ -n "$distill_bin" ] || distill_bin=$(printf '%s' "$hook_cmd" | grep -oE "[^ \"']*/drudge[[:space:]]+hook[[:space:]]+distill" | head -1 | sed -E 's/[[:space:]]+hook[[:space:]]+distill$//')
         case "$distill_bin" in "~/"*) distill_bin="$HOME/${distill_bin#\~/}" ;; esac
         if ! "$distill_bin" hook distill --help </dev/null >/dev/null 2>&1; then
             bad "registered binary $distill_bin does not know \`hook distill\` (built before the port, or missing) — every session end exits non-zero and nothing is distilled (build: cargo build --release --manifest-path \"$BORING_HOME/drudge/Cargo.toml\")"
@@ -438,6 +442,7 @@ PY
         # Every occurrence, not the first: a command that names the script twice would otherwise
         # keep one live invocation of the real distiller.
         probe_cmd=$(printf '%s' "$hook_cmd" \
+            | sed -E "s|[\"'][^\"']*/drudge[\"'][[:space:]]+hook[[:space:]]+distill|$sh_sentinel|g" \
             | sed -E "s|[^ \"']*/drudge[[:space:]]+hook[[:space:]]+distill|$sh_sentinel|g" \
             | sed "s|[^ \"']*distill-session\.py|$sentinel|g")
         printf '%s' '{"session_id":"doctor-probe","hook_event_name":"SessionEnd"}' \

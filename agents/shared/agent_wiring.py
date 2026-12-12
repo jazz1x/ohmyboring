@@ -141,13 +141,13 @@ def _drudge_bin_runs(binary: str | None = None) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def _drudge_knows_hook(name: str, binary: str | None = None) -> bool:
+def _drudge_knows_hook(name: str) -> bool:
     """True when the binary runs AND knows `hook <name>`: an older build has the file but exits 2
     on a hook it was built before (clap's unknown-subcommand code), and registering that command
     would fail every session. `--help` answers 0 without reading stdin or touching anything."""
-    if not _drudge_bin_runs(binary):
+    if not _drudge_bin_runs():
         return False
-    path = os.path.expanduser(binary or _drudge_bin())
+    path = os.path.expanduser(_drudge_bin())
     try:
         done = subprocess.run(
             [path, "hook", name, "--help"],
@@ -325,7 +325,21 @@ def _already_wired(settings: dict, command: str) -> bool:
     return False
 
 
-def _drop_duplicate_hooks(settings: dict, commands) -> int:
+def _registers_role(settings: dict, role: str) -> bool:
+    """True when any checkout registers `role`, in either form."""
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if isinstance(h, dict) and _command_roles(h.get("command") or "", (role,)):
+                    return True
+    return False
+
+
+def _drop_duplicate_hooks(settings: dict, commands, spare_roles: tuple[str, ...] = ()) -> int:
     """Keep one registration per hook role, rooted at this checkout; report removals.
 
     The installer created these before it could see past path spellings, and they stay until
@@ -358,7 +372,10 @@ def _drop_duplicate_hooks(settings: dict, commands) -> int:
                     kept.append(h)
                     continue
                 existing = h.get("command") or ""
-                if any(root != current for root, _ in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)):
+                if any(
+                    root != current and role not in spare_roles
+                    for root, role in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)
+                ):
                     removed += 1
                     continue
                 # Per event: one script under SessionEnd and PreCompact fires once per event.
@@ -418,12 +435,21 @@ def wire_claude_code(path: Path | None = None) -> dict:
             f"Build it: cargo build --release --manifest-path {BORING_HOME}/drudge/Cargo.toml",
             file=sys.stderr,
         )
-    dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall))
+    # distill sits under two events and the installer only knows one, so while this checkout's
+    # binary cannot take the role, a registration from any checkout is left exactly as it is.
+    distill_role = _DRUDGE_HOOK_ROLES["distill"]
+    distill_parked = "distill" in stale and _registers_role(settings, distill_role)
+    spare = (distill_role,) if distill_parked else ()
+    dropped = _drop_duplicate_hooks(
+        settings,
+        (recall, rules, start_recall) if distill_parked else (distill, recall, rules, start_recall),
+        spare,
+    )
     if dropped:
         print(f"[omb-wire] removed {dropped} duplicate hook registration(s)")
         changed = True
 
-    if not _already_wired(settings, distill):
+    if not distill_parked and not _already_wired(settings, distill):
         settings["hooks"].setdefault("SessionEnd", []).append(
             {
                 "matcher": "",

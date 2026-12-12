@@ -887,6 +887,46 @@ JSON
   }
   echo "ok - a drudge-registered SessionEnd hook is probed with a shell sentinel" )
 
+# (a1b) the same registration with the binary path in quotes (`"<binary>" hook distill`, in the file
+# as \"): doctor still finds the command, asks the binary and probes it, as for the bare path.
+( make_case "$TMP/distill-drudge-quoted" yes
+  mkdir -p "$TMP/distill-drudge-quoted/hookbin"
+  printf '#!/bin/sh\nexit 0\n' >"$TMP/distill-drudge-quoted/hookbin/drudge"
+  chmod +x "$TMP/distill-drudge-quoted/hookbin/drudge"
+  cat >"$TMP/distill-drudge-quoted/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"\"$TMP/distill-drudge-quoted/hookbin/drudge\" hook distill","timeout":130,"async":true}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"\"$TMP/distill-drudge-quoted/hookbin/drudge\" hook recall"}]}]}}
+JSON
+  run_strict "$TMP/distill-drudge-quoted" "$TMP/distill-drudge-quoted.out" || {
+      cat "$TMP/distill-drudge-quoted.out"
+      echo "FAIL: a SessionEnd hook registered as '\"drudge\" hook distill' that delivers stdin must pass" >&2
+      exit 1
+  }
+  grep -qF "✓ SessionEnd hook delivers its stdin to drudge hook distill" "$TMP/distill-drudge-quoted.out" || {
+      cat "$TMP/distill-drudge-quoted.out"
+      echo "FAIL: the quoted drudge registration was not probed" >&2
+      exit 1
+  }
+  echo "ok - a drudge hook registered with a quoted binary path is probed like the bare one" )
+
+( make_case "$TMP/distill-drudge-quoted-old" yes
+  mkdir -p "$TMP/distill-drudge-quoted-old/hookbin"
+  printf '#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n' >"$TMP/distill-drudge-quoted-old/hookbin/drudge"
+  chmod +x "$TMP/distill-drudge-quoted-old/hookbin/drudge"
+  cat >"$TMP/distill-drudge-quoted-old/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"\"$TMP/distill-drudge-quoted-old/hookbin/drudge\" hook distill"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"\"$TMP/distill-drudge-quoted-old/hookbin/drudge\" hook recall"}]}]}}
+JSON
+  if run_strict "$TMP/distill-drudge-quoted-old" "$TMP/distill-drudge-quoted-old.out"; then
+      cat "$TMP/distill-drudge-quoted-old.out"
+      echo "FAIL: a quoted registered binary that does not know 'hook distill' must fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF 'does not know `hook distill`' "$TMP/distill-drudge-quoted-old.out" || {
+      cat "$TMP/distill-drudge-quoted-old.out"
+      echo "FAIL: the quoted binary that predates 'hook distill' must be named" >&2
+      exit 1
+  }
+  echo "ok - a quoted binary that does not know 'hook distill' fails readiness" )
+
 ( make_case "$TMP/distill-drudge-old" yes
   mkdir -p "$TMP/distill-drudge-old/hookbin"
   printf '#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n' >"$TMP/distill-drudge-old/hookbin/drudge"

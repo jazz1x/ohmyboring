@@ -178,6 +178,9 @@ pub fn py_prefix(s: &str, n: i64) -> String {
 /// `repr(v)` of a JSON-decoded value.
 #[must_use]
 pub fn py_repr_value(v: &Value) -> String {
+    if let Some(shown) = nonfinite(v) {
+        return shown.to_owned();
+    }
     match v {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
@@ -202,6 +205,17 @@ pub fn py_repr_value(v: &Value) -> String {
     }
 }
 
+/// The one key of the marker object a transcript row's `NaN` / `Infinity` / `-Infinity` becomes
+/// (`transcript::parse_transcript_line`); serde has no value for them.
+pub const NONFINITE_KEY: &str = "\u{e000}float";
+
+fn nonfinite(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) if o.len() == 1 => o.get(NONFINITE_KEY).and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 /// Python truthiness of a JSON value.
 #[must_use]
 pub fn truthy(v: &Value) -> bool {
@@ -218,6 +232,9 @@ pub fn truthy(v: &Value) -> bool {
 /// `str(v)` as an f-string would print a JSON-decoded value.
 #[must_use]
 pub fn py_str(v: &Value) -> String {
+    if let Some(shown) = nonfinite(v) {
+        return shown.to_owned();
+    }
     match v {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),

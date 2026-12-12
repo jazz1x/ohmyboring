@@ -939,6 +939,131 @@ async fn rust_scoring_and_pruning_answer_like_the_python_ones() {
     check(all).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn korean_forms_long_hit_lists_and_ledger_rows_of_odd_types_answer_like_python() {
+    let row = || two_hit_row("s-main", now() - 100.0);
+    let said =
+        |name: &'static str, text: String| scene(name).rows(using_rows(&text)).ledger(vec![row()]);
+    let all = vec![
+        // "wiki-1603 " is ten characters, so the sentence is 400, 401 and 399 characters long.
+        said("v_korean_reason_399", format!("wiki-1603 {}", "가".repeat(389))),
+        said("v_korean_reason_400", format!("wiki-1603 {}", "가".repeat(390))),
+        said("v_korean_reason_401", format!("wiki-1603 {}", "가".repeat(391))),
+        said("v_korean_contested", "wiki-1603 은 틀렸다 지금은 다르다".to_owned()),
+        said("v_korean_supersede", "wiki-1603 대신 wiki-1700 을 쓴다".to_owned()),
+        said("v_korean_supersede_malgo", "wiki-1603 말고 wiki-1700".to_owned()),
+        said("v_particle_attached_name", "wiki-1603은 이번에 썼다".to_owned()),
+        said("v_particle_attached_name_md", "wiki-1603.md를 참고".to_owned()),
+        said("v_korean_reason_200", format!("wiki-1603 {}", "가".repeat(200))),
+        said("v_korean_reason_450", format!("wiki-1603 {}", "가".repeat(450))),
+        scene("v_cap_over_50").rows(using_rows(&(0..60).map(|i| format!("wiki-{}", 3000 + i)).collect::<Vec<_>>().join(" "))).ledger(vec![
+            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
+                   "hits": (0..60).map(|i| json!({"src": format!("wiki-{}.md", 3000 + i), "path": format!("/vault/wiki/wiki-{}.md", 3000 + i), "phrases": []})).collect::<Vec<_>>(),
+                   "controls": []}).to_string()]),
+        scene("v_phrases_null").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
+            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
+                   "hits": [{"src": "a.md", "path": "/v/a.md", "phrases": [null, PHRASE]}], "controls": []}).to_string()]),
+        scene("v_prompt_words_string").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
+            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": "how do",
+                   "hits": [hit("wiki-1603.md")], "controls": []}).to_string()]),
+        scene("v_prompt_words_bad_no_hits").ledger(vec![
+            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": [1], "hits": []}).to_string()]),
+        scene("v_path_int").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
+            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
+                   "hits": [{"src": "a.md", "path": 5, "phrases": [PHRASE]}], "controls": []}).to_string()]),
+        scene("v_neg_infinity_row").rows({
+            let mut r = long_rows();
+            r.push(r#"{"type":"user","timestamp":"2026-12-01T10:02:00Z","x":-Infinity,"message":{"role":"user","content":"NEGINF_MARKER words here"}}"#.to_owned());
+            r
+        }),
+        scene("v_nan_in_todo_status").rows({
+            let mut r = long_rows();
+            r.push(r#"{"type":"assistant","timestamp":"2026-12-01T10:02:00Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"TodoWrite","input":{"todos":[{"status":NaN,"content":"c"}]}}]}}"#.to_owned());
+            r
+        }),
+    ];
+    check(all).await;
+}
+
+/// The Korean scenes above must reach the branches they are named for, or equal answers prove
+/// nothing: both hooks name the replaced note, and a 401-character sentence is cut to 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_korean_scenes_reach_the_supersedes_and_the_reason_cap() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let say = |name: &'static str, text: String| {
+        scene(name)
+            .rows(using_rows(&text))
+            .ledger(vec![two_hit_row("s-main", now() - 100.0)])
+    };
+    for (name, text) in [
+        ("w_instead", "wiki-1700 대신 wiki-1603 을 쓴다"),
+        ("w_not", "wiki-1700 말고 wiki-1603"),
+    ] {
+        let (py, rs) = both(
+            &say(name, text.to_owned()),
+            &engine,
+            &door,
+            &dead,
+            work.path(),
+        )
+        .await;
+        for out in [&py, &rs] {
+            let sent = out.requests.iter().find(|(path, _)| path == "/consumption");
+            let supersedes = sent.map(|(_, body)| body["supersedes"].clone());
+            assert!(
+                supersedes
+                    .as_ref()
+                    .is_some_and(|s| s.as_array().is_some_and(|a| !a.is_empty())),
+                "{name}: no supersedes pair reached the engine: {supersedes:?}"
+            );
+        }
+    }
+    for (name, filler, want) in [
+        ("w_399", 389, 399),
+        ("w_400", 390, 400),
+        ("w_401", 391, 400),
+    ] {
+        let text = format!("wiki-1603 {}", "가".repeat(filler));
+        let (py, rs) = both(&say(name, text), &engine, &door, &dead, work.path()).await;
+        for out in [&py, &rs] {
+            let reason = out
+                .requests
+                .iter()
+                .find_map(|(_, body)| {
+                    body["event"]
+                        .eq("verdict_proposed")
+                        .then(|| body["reason"].clone())
+                })
+                .and_then(|r| r.as_str().map(|s| s.chars().count()));
+            assert_eq!(reason, Some(want), "{name}");
+        }
+    }
+}
+
+/// A queue file holds the session's words: both hooks leave it readable by the owner only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_file_is_mode_0600_from_both_hooks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let plain = scene("mode_plain");
+    let _ = both(&plain, &engine, &door, &dead, work.path()).await;
+    for side in ["py", "rs"] {
+        let queue = work
+            .path()
+            .join(format!("mode_plain-{side}"))
+            .join(".cache/boring-distill/queue");
+        let files: Vec<_> = std::fs::read_dir(&queue)
+            .unwrap_or_else(|e| panic!("{side}: no queue folder {}: {e}", queue.display()))
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{side}: {files:?}");
+        let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{side}: {} is {mode:o}", files[0].display());
+    }
+}
+
 async fn check(all: Vec<Scene>) {
     let (engine, door, dead) = fake_engine().await;
     let work = tempfile::tempdir().unwrap();
