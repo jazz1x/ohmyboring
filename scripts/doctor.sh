@@ -367,14 +367,23 @@ if [ -f "$settings" ]; then
         ok "Claude Code hooks wired in $settings"
         # A registered `drudge hook` whose binary is missing exits 127 on every prompt while the
         # registration still reads as wired — so the registered binary itself has to run.
-        for registered in $(grep -oE '[^" ]*/drudge[^[:alnum:][:space:]]{0,2} hook (recall|rules|distill)' "$settings" | sed -E 's/[^[:alnum:]]{0,2} hook .*//' | sort -u); do
+        # The path is read whole in three spellings, as the JSON file holds them: bare, in single
+        # quotes, and in double quotes (`\"…\"` in the file). A quoted path may hold spaces, so the
+        # list goes through `read` one line a path (word splitting cut `'/p/drudge'` to `'/p/drudge`).
+        sq="'"
+        reg_re="(\\\\\"[^\"\\\\]*/drudge\\\\\"|${sq}[^${sq}]*/drudge${sq}|[^\" ${sq}\\\\]*/drudge)[[:space:]]+hook (recall|rules|distill)"
+        registered_list=$(grep -oE "$reg_re" "$settings" | sed -E -e 's/^\\"(.*)\\"[[:space:]]+hook .*$/\1/' -e "s/^${sq}(.*)${sq}[[:space:]]+hook .*\$/\\1/" -e 's/[[:space:]]+hook (recall|rules|distill)$//' | sort -u)
+        while IFS= read -r registered; do
+            [ -n "$registered" ] || continue
             drudge_hook_bin="$registered"
             case "$drudge_hook_bin" in "~/"*) drudge_hook_bin="$HOME/${drudge_hook_bin#\~/}" ;; esac
             if [ ! -x "$drudge_hook_bin" ]; then
                 bad "registered hook binary $registered is missing or not executable — every prompt runs it and gets exit 127 (build: cargo build --release --manifest-path \"$BORING_HOME/drudge/Cargo.toml\")"
                 failed_hooks=1
             fi
-        done
+        done <<EOF
+$registered_list
+EOF
     else
         bad "Claude Code hooks missing in $settings — run install.sh"; failed_hooks=1
     fi

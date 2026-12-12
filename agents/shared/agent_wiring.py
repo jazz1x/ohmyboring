@@ -339,6 +339,27 @@ def _registers_role(settings: dict, role: str) -> bool:
     return False
 
 
+def _repoint_dead_role(settings: dict, role: str, command: str) -> int:
+    """Rewrite, in place, every registration of `role` whose checkout no longer exists."""
+    moved = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                existing = h.get("command") or ""
+                if existing != command and any(
+                    not root.exists() for root, _ in _command_roles(existing, (role,))
+                ):
+                    h["command"] = command
+                    moved += 1
+    return moved
+
+
 def _drop_duplicate_hooks(settings: dict, commands, spare_roles: tuple[str, ...] = ()) -> int:
     """Keep one registration per hook role, rooted at this checkout; report removals.
 
@@ -379,7 +400,12 @@ def _drop_duplicate_hooks(settings: dict, commands, spare_roles: tuple[str, ...]
                     removed += 1
                     continue
                 # Per event: one script under SessionEnd and PreCompact fires once per event.
-                own = {(event, script) for script in _hook_scripts(existing) & ours}
+                # A spared role belongs to another checkout, so its scripts are not in `ours`;
+                # the same registration twice under one event is still one too many.
+                spared = bool(spare_roles) and any(
+                    role in spare_roles for _, role in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)
+                )
+                own = {(event, script) for script in _hook_scripts(existing) if spared or script in ours}
                 if own and own & seen:
                     removed += 1
                     continue
@@ -437,14 +463,18 @@ def wire_claude_code(path: Path | None = None) -> dict:
         )
     # distill sits under two events and the installer only knows one, so while this checkout's
     # binary cannot take the role, a registration from any checkout is left exactly as it is.
+    # The one exception is a registration whose checkout is gone: its command can never run, so it
+    # is swapped in place for this checkout's Python hook, which keeps a live distill under each
+    # event it was on.
     distill_role = _DRUDGE_HOOK_ROLES["distill"]
     distill_parked = "distill" in stale and _registers_role(settings, distill_role)
     spare = (distill_role,) if distill_parked else ()
-    dropped = _drop_duplicate_hooks(
-        settings,
-        (recall, rules, start_recall) if distill_parked else (distill, recall, rules, start_recall),
-        spare,
-    )
+    if distill_parked:
+        revived = _repoint_dead_role(settings, distill_role, distill)
+        if revived:
+            print(f"[omb-wire] moved {revived} dead distill registration(s) to this checkout")
+            changed = True
+    dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall), spare)
     if dropped:
         print(f"[omb-wire] removed {dropped} duplicate hook registration(s)")
         changed = True

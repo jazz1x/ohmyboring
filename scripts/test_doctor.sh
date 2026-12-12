@@ -927,6 +927,59 @@ JSON
   }
   echo "ok - a quoted binary that does not know 'hook distill' fails readiness" )
 
+# (a1) reads the registered binary's path out of settings.json whole: single quotes, double quotes
+# (`\"` in the file) and a space inside the quotes. It read `'/p/drudge' hook distill` as `'/p/drudge`
+# (a false "missing") and cut a spaced path at its first space.
+for variant in single single-space double-space; do
+  ( case_dir="$TMP/a1-quoting-$variant"
+    make_case "$case_dir" yes
+    case "$variant" in *-space) bindir="$case_dir/hook bin" ;; *) bindir="$case_dir/hookbin" ;; esac
+    mkdir -p "$bindir"
+    printf '#!/bin/sh\nexit 0\n' >"$bindir/drudge"
+    chmod +x "$bindir/drudge"
+    case "$variant" in
+      single*) q="'$bindir/drudge'" ;;
+      *) q="\\\"$bindir/drudge\\\"" ;;
+    esac
+    cat >"$case_dir/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"$q hook distill","timeout":130,"async":true}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$q hook recall"}]}]}}
+JSON
+    # Strict pass is asserted for the unspaced path only: the hook-paths probe (a separate reader,
+    # `drudge doctor-probe hook-paths`) splits a command at spaces and still names a spaced path
+    # missing. That is not this loop's; the spaced cases assert what this loop says.
+    run_strict "$case_dir" "$case_dir.out" || case "$variant" in
+        *-space) : ;;
+        *)
+            cat "$case_dir.out"
+            echo "FAIL: ($variant) a registered binary that runs must pass strict doctor" >&2
+            exit 1
+            ;;
+    esac
+    grep -qF "✓ Claude Code hooks wired" "$case_dir.out" || {
+        cat "$case_dir.out"
+        echo "FAIL: ($variant) the registration was not read as wired" >&2
+        exit 1
+    }
+    if grep -qF 'registered hook binary' "$case_dir.out"; then
+        cat "$case_dir.out"
+        echo "FAIL: ($variant) a registered binary that runs was reported missing" >&2
+        exit 1
+    fi
+    # control: the same registration with the binary gone is still caught, and the whole path named.
+    rm "$bindir/drudge"
+    if run_strict "$case_dir" "$case_dir.gone.out"; then
+        cat "$case_dir.gone.out"
+        echo "FAIL: ($variant) a registered binary that is gone must fail strict doctor" >&2
+        exit 1
+    fi
+    grep -qF "registered hook binary $bindir/drudge is missing" "$case_dir.gone.out" || {
+        cat "$case_dir.gone.out"
+        echo "FAIL: ($variant) the missing binary must be named with its whole path" >&2
+        exit 1
+    }
+    echo "ok - a registered binary path in $variant quoting is read whole" )
+done
+
 ( make_case "$TMP/distill-drudge-old" yes
   mkdir -p "$TMP/distill-drudge-old/hookbin"
   printf '#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n' >"$TMP/distill-drudge-old/hookbin/drudge"

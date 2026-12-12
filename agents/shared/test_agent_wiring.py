@@ -1697,6 +1697,73 @@ def test_registered_in_one_checkout_installed_from_another_whose_binary_cannot_r
             assert "distill" in err.getvalue() and "WARNING" in err.getvalue(), (label, err.getvalue())
 
 
+def _install_with_old_binary(d: str, doc_for, label: str):
+    """Install from checkout B whose binary exits 2 on `hook distill`, over the settings `doc_for`
+    builds from (a checkout A path, B). Returns (settings file, B, output, error text)."""
+    checkout_a = Path(d) / "a"
+    checkout_b = _fake_checkout(Path(d) / "b")
+    binary = checkout_b / "drudge" / "target" / "release" / "drudge"
+    binary.write_text('#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n', encoding="utf-8")
+    binary.chmod(0o755)
+    settings = Path(d) / "settings.json"
+    settings.write_text(json.dumps(doc_for(checkout_a, checkout_b)), encoding="utf-8")
+    err, out = io.StringIO(), io.StringIO()
+    with (
+        mock.patch.object(agent_wiring, "BORING_HOME", str(checkout_b)),
+        redirect_stderr(err),
+        redirect_stdout(out),
+    ):
+        agent_wiring.wire_claude_code(settings)
+        settled = settings.read_bytes()
+        again = agent_wiring.wire_claude_code(settings)
+    assert again["changed"] is False and settings.read_bytes() == settled, label
+    return settings, checkout_b, out.getvalue(), err.getvalue()
+
+
+def test_a_distill_registered_in_a_deleted_checkout_becomes_this_checkouts_python_hook_in_place():
+    """A is gone, B's binary cannot run distill: the dead registration (either form) must not be the
+    only one left. Each event gets exactly one, this checkout's Python distill."""
+    for label, drudge_form in (("python form", False), ("drudge form", True)):
+        with tempfile.TemporaryDirectory() as d:
+
+            def doc_for(a, b, drudge_form=drudge_form):
+                doc = _python_distill_settings(a)  # `a` was never created: a deleted checkout
+                if drudge_form:
+                    for groups in doc["hooks"].values():
+                        groups[0]["hooks"][0]["command"] = f"{a}/drudge/target/release/drudge hook distill"
+                return doc
+
+            settings, b, _, err = _install_with_old_binary(d, doc_for, label)
+            want = f"{sys.executable} {b}/hooks/distill-session.py"
+            assert _distill_commands(settings) == {"SessionEnd": [want], "PreCompact": [want]}, (
+                label,
+                _distill_commands(settings),
+            )
+            assert "WARNING" in err, label
+
+
+def test_the_same_python_distill_twice_under_one_event_is_cut_to_one_when_the_binary_is_old():
+    """Same checkout, same script, twice under SessionEnd: one stays, PreCompact is untouched.
+    Checked for this checkout's own registration and for a live other checkout's."""
+    for label, owner in (("this checkout", "b"), ("another live checkout", "a")):
+        with tempfile.TemporaryDirectory() as d:
+
+            def doc_for(a, b, owner=owner):
+                _fake_checkout(a)  # A exists, so its registration is left alone
+                doc = _python_distill_settings(a if owner == "a" else b)
+                doc["hooks"]["SessionEnd"].append(json.loads(json.dumps(doc["hooks"]["SessionEnd"][0])))
+                return doc
+
+            settings, b, out, _ = _install_with_old_binary(d, doc_for, label)
+            root = Path(d) / owner
+            want = f"{sys.executable} {root}/hooks/distill-session.py"
+            assert _distill_commands(settings) == {"SessionEnd": [want], "PreCompact": [want]}, (
+                label,
+                _distill_commands(settings),
+            )
+            assert "removed 1 duplicate" in out, (label, out)
+
+
 def test_registration_check_counts_distill_per_event_not_across_events():
     with tempfile.TemporaryDirectory() as d:
         checkout = _fake_checkout(Path(d) / "a")
@@ -1731,6 +1798,8 @@ if __name__ == "__main__":
     test_install_with_a_drudge_distill_of_another_checkout_repoints_it_in_place()
     test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warns()
     test_registered_in_one_checkout_installed_from_another_whose_binary_cannot_run_distill()
+    test_a_distill_registered_in_a_deleted_checkout_becomes_this_checkouts_python_hook_in_place()
+    test_the_same_python_distill_twice_under_one_event_is_cut_to_one_when_the_binary_is_old()
     test_registration_check_counts_distill_per_event_not_across_events()
     test_install_reports_failure()
     test_install_returns_success_when_ok()
