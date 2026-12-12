@@ -280,6 +280,15 @@ enum ProbeCmd {
         #[arg(long)]
         boring_home: String,
     },
+    /// Can the uptake scorer see a phrase handed back to it (exit 1 = it is blind)
+    UptakeSensitivity {
+        /// the ledger file; default $BORING_INJECTION_LEDGER or ~/.cache/boring-distill/injections.jsonl
+        ledger: Option<String>,
+    },
+    /// Does the scorer see uses that are not there (exit 1 = the cross-session rate is too high)
+    UptakeSelfCheck { ledger: Option<String> },
+    /// Does a phrase survive the transcript reader and the scorer (exit 1 = it does not)
+    UptakePipeline { ledger: Option<String> },
 }
 
 /// Write what a probe found, as the Python it replaces did: stderr first, then stdout, then exit.
@@ -297,6 +306,9 @@ enum HookCmd {
     Recall,
     /// Inject the standing rules whose trigger words the prompt contains (replaces hooks/rules.py)
     Rules,
+    /// SessionEnd / PreCompact: score what the session did with its injections, queue its text
+    /// for the ingest worker (replaces agents/claude-code/distill-session.py)
+    Distill,
 }
 
 #[derive(Subcommand)]
@@ -338,6 +350,7 @@ async fn main() -> Result<()> {
         let outcome = match sub {
             HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
+            HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
         };
         let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
@@ -392,6 +405,15 @@ async fn main() -> Result<()> {
             ProbeCmd::Midpoint => drudge::midpoint_probe::midpoint(&env, Utc::now()).await,
             ProbeCmd::HookRegistrations { boring_home } => {
                 drudge::hook_registrations::hook_registrations(&env, boring_home)
+            }
+            ProbeCmd::UptakeSensitivity { ledger } => {
+                drudge::uptake_probe::sensitivity(&env, ledger.as_deref())
+            }
+            ProbeCmd::UptakeSelfCheck { ledger } => {
+                drudge::uptake_probe::self_check(&env, ledger.as_deref())
+            }
+            ProbeCmd::UptakePipeline { ledger } => {
+                drudge::uptake_probe::pipeline(&env, ledger.as_deref())
             }
         };
         finish(&outcome);

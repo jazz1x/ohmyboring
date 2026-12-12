@@ -148,49 +148,8 @@ if [ -n "${DOCTOR_UV_CALLS:-}" ] && [ -z "${DOCTOR_VIA_UV:-}" ]; then
 fi
 case "${1:-}" in
   */uptake_core.py)
-    # doctor asks whether the uptake detector can still see a use handed to it verbatim. A zero
-    # rate from a blind scorer looks exactly like a zero rate from an unused channel, and
-    # docs/PRD.md §2 will not read "not working" off one.
-    if [ "${2:-}" = --sensitivity-probe ]; then
-        if [ "${DOCTOR_UPTAKE_BLIND:-0}" = 1 ]; then
-            echo "uptake_sensitivity=blind rows=12 reason=a phrase was handed back and not counted"
-            exit 1
-        fi
-        echo "uptake_sensitivity=ok rows=12 reason=phrase from wiki-0001.md was detected"
-        exit 0
-    fi
-    if [ "${2:-}" = --pipeline-probe ]; then
-        if [ "${DOCTOR_UPTAKE_PIPELINE_BLIND:-0}" = 1 ]; then
-            echo "uptake_pipeline_probe=blind reason=a.jsonl read back with no turn markers at all"
-            exit 1
-        fi
-        if [ "${DOCTOR_UPTAKE_PIPELINE_UNKNOWN:-0}" = 1 ]; then
-            echo "uptake_pipeline_probe=unknown reason=no_ledger_session_has_a_transcript"
-            exit 0
-        fi
-        echo "uptake_pipeline_probe=ok reason=phrase from wiki-0001.md survived a.jsonl → extract → scorer"
-        exit 0
-    fi
-    # The other half of §2's instrument check: each transcript scored against a session's hits it
-    # never received. A rate that reaches the treatment rate means the scorer is reading topic
-    # overlap, so doctor has to be able to fail on it — and to tell "could not run" apart from
-    # "ran clean", which is why the unknown case is modelled too.
-    if [ "${2:-}" = --self-check ]; then
-        if [ "${DOCTOR_UPTAKE_CONTAMINATED:-0}" = 1 ]; then
-            echo "uptake_self_check=contaminated cross=40/100 rate=0.4000 treatment=45/100"
-            exit 1
-        fi
-        if [ "${DOCTOR_UPTAKE_SELF_CRASH:-0}" = 1 ]; then
-            echo "ImportError: cannot import name 'UTC' from 'datetime'" >&2
-            exit 1
-        fi
-        if [ "${DOCTOR_UPTAKE_SELF_UNKNOWN:-0}" = 1 ]; then
-            echo "uptake_self_check=unknown cross=0/0 reason=too_few_sessions_or_transcripts"
-            exit 0
-        fi
-        echo "uptake_self_check=ok cross=0/2145 rate=0.0000 treatment=180/2145"
-        exit 0
-    fi
+    # The three scorer checks are drudge doctor-probe subcommands now (scripts/lib/fake_host_cli.sh
+    # models their blind and crash answers); doctor reaching Python for one is the regression.
     echo "fake python3: unmodelled uptake_core call: $*" >&2
     exit 7
     ;;
@@ -282,9 +241,6 @@ make_case() {
     mkdir -p "$home/.claude" "$home/.cache/boring-distill/queue" "$boring/vault/wiki" "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/adapters" "$boring/scripts"
     touch "$boring/agents/codex/collect-sessions.py"
     touch "$boring/agents/shared/agent_wiring.py"
-    # Without this file doctor skips the three Python ledger probes, and a check no fixture can
-    # reach is a check that can be deleted without a single test going red.
-    touch "$boring/agents/shared/uptake_core.py"
     # The double-recording probe reads this ledger: forty prompts over the last hour, none twice.
     ledger_now="$(date +%s)"
     n=0
@@ -906,6 +862,73 @@ JSON
   }
   echo "ok - a SessionEnd command that backgrounds stdin away fails readiness" )
 
+# (a1b) with the hook registered as `<binary> hook distill`: the binary is swapped for a POSIX-sh
+# sentinel (no Python runs), and the binary is asked whether it knows the hook at all.
+( make_case "$TMP/distill-drudge" yes
+  mkdir -p "$TMP/distill-drudge/hookbin"
+  printf '#!/bin/sh\nexit 0\n' >"$TMP/distill-drudge/hookbin/drudge"
+  chmod +x "$TMP/distill-drudge/hookbin/drudge"
+  cat >"$TMP/distill-drudge/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge/hookbin/drudge hook distill","timeout":130,"async":true}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge/hookbin/drudge hook recall"}]}]}}
+JSON
+  run_strict "$TMP/distill-drudge" "$TMP/distill-drudge.out" || {
+      cat "$TMP/distill-drudge.out"
+      echo "FAIL: a SessionEnd hook registered as 'drudge hook distill' that delivers stdin must pass" >&2
+      exit 1
+  }
+  grep -qF "✓ SessionEnd hook delivers its stdin to drudge hook distill" "$TMP/distill-drudge.out" || {
+      cat "$TMP/distill-drudge.out"
+      echo "FAIL: the drudge-registered SessionEnd hook was not probed" >&2
+      exit 1
+  }
+  [ ! -s "$TMP/distill-drudge/uv.calls" ] || ! grep -q "sentinel" "$TMP/distill-drudge/uv.calls" || {
+      echo "FAIL: the drudge-registered probe ran a Python sentinel" >&2
+      exit 1
+  }
+  echo "ok - a drudge-registered SessionEnd hook is probed with a shell sentinel" )
+
+( make_case "$TMP/distill-drudge-old" yes
+  mkdir -p "$TMP/distill-drudge-old/hookbin"
+  printf '#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n' >"$TMP/distill-drudge-old/hookbin/drudge"
+  chmod +x "$TMP/distill-drudge-old/hookbin/drudge"
+  cat >"$TMP/distill-drudge-old/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge-old/hookbin/drudge hook distill"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge-old/hookbin/drudge hook recall"}]}]}}
+JSON
+  if run_strict "$TMP/distill-drudge-old" "$TMP/distill-drudge-old.out"; then
+      cat "$TMP/distill-drudge-old.out"
+      echo "FAIL: a registered binary that does not know 'hook distill' must fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF 'does not know `hook distill`' "$TMP/distill-drudge-old.out" || {
+      cat "$TMP/distill-drudge-old.out"
+      echo "FAIL: the binary that predates 'hook distill' must be named" >&2
+      exit 1
+  }
+  event_row "$TMP/distill-drudge-old" failed | grep -qF '"failed_hookprobe": 1' || {
+      echo "FAIL: the doctor event does not carry failed_hookprobe=1 for a binary that does not know the hook" >&2
+      exit 1
+  }
+  echo "ok - a binary that does not know 'hook distill' fails readiness with failed_hookprobe" )
+
+( make_case "$TMP/distill-drudge-bg" yes
+  mkdir -p "$TMP/distill-drudge-bg/hookbin"
+  printf '#!/bin/sh\nexit 0\n' >"$TMP/distill-drudge-bg/hookbin/drudge"
+  chmod +x "$TMP/distill-drudge-bg/hookbin/drudge"
+  cat >"$TMP/distill-drudge-bg/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge-bg/hookbin/drudge hook distill >/dev/null 2>&1 &"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$TMP/distill-drudge-bg/hookbin/drudge hook recall"}]}]}}
+JSON
+  if run_strict "$TMP/distill-drudge-bg" "$TMP/distill-drudge-bg.out"; then
+      cat "$TMP/distill-drudge-bg.out"
+      echo "FAIL: a drudge hook backgrounded away from its stdin must fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF "✗ SessionEnd hook drops its stdin" "$TMP/distill-drudge-bg.out" || {
+      cat "$TMP/distill-drudge-bg.out"
+      echo "FAIL: the dropped stdin of a drudge registration must be named" >&2
+      exit 1
+  }
+  echo "ok - a drudge hook that backgrounds stdin away fails readiness" )
+
 ( make_case "$TMP/sessionend-absent" yes
   cat >"$TMP/sessionend-absent/home/.claude/settings.json" <<'JSON'
 {"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 ~/oh-my-boring/hooks/recall.py"}]}]}}
@@ -1309,12 +1332,12 @@ esac
 
 ( make_case "$TMP/uptake-crash" yes
   DOCTOR_UPTAKE_SELF_CRASH=1 run_strict "$TMP/uptake-crash" "$TMP/uptake-crash.out" || true
-  grep -q "UPTAKE SELF-CHECK FAILED — ImportError: cannot import name 'UTC'" "$TMP/uptake-crash.out" || {
+  grep -q "cannot measure the uptake self-check — drudge doctor-probe uptake-self-check exited 101: thread main panicked" "$TMP/uptake-crash.out" || {
       cat "$TMP/uptake-crash.out"
-      echo "FAIL: a crashed self-check must say why, not 'FAILED — .'" >&2
+      echo "FAIL: a crashed self-check must say it could not measure and why, not 'FAILED — .'" >&2
       exit 1
   }
-  echo "ok - a crashed uptake self-check names its error"
+  echo "ok - a crashed uptake self-check is red as cannot-measure, naming its error"
 )
 
 # "Could not run" is not "ran clean". Too few sessions to pair is a warning, because failing on it
@@ -1879,19 +1902,26 @@ d7_red "(d7c) hooks: settings.json unreadable is no reading" "$TMP/h-unreadable"
 # ---- C-PORT-S7: the event probes and the inline snippets are answered by the drudge binary. ----
 
 # One strict run makes exactly the Python calls the contract lists as remaining, and no others.
-# The (a1b) sentinel is Python too, but it runs through the registered hook command in a sandbox,
-# not through doctor's own `uv run`, so it is held apart below.
+# The (a1b) sentinel runs through the registered hook command in a sandbox, not through doctor's
+# own `uv run`; with the SessionEnd hook registered as `drudge hook distill` it is a POSIX-sh
+# script and no Python at all, so the list holds two lines.
 cat >"$TMP/remaining_python.txt" <<'LIST'
 agent_wiring.py --list-hermes-scripts
 collect-sessions.py --status --strict
-python3 sentinel.py
-uptake_core.py --pipeline-probe
-uptake_core.py --self-check
-uptake_core.py --sensitivity-probe
 LIST
 # The scene needs every moved snippet to run: a hermes home with an enabled morning-card job and
 # today's output file (card-job, card-judge), and an enabled job with three output files
 # (cron-failures judges it). Without it those three print "모름" and never execute.
+# SessionEnd and UserPromptSubmit registered the way the installer writes them once the binary
+# knows `hook distill`: `<binary> hook <name>`, the binary a stub that answers every `hook …` with 0.
+make_drudge_registration() { # <case-dir>
+    mkdir -p "$1/hookbin"
+    printf '#!/bin/sh\nexit 0\n' >"$1/hookbin/drudge"
+    chmod +x "$1/hookbin/drudge"
+    cat >"$1/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"$1/hookbin/drudge hook distill","timeout":130,"async":true}]}],"PreCompact":[{"hooks":[{"type":"command","command":"$1/hookbin/drudge hook distill","timeout":130,"async":true}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$1/hookbin/drudge hook recall"}]}]}}
+JSON
+}
 make_rp_hermes() { # <hermes-dir>
     card_id=f1f703aac9b2ec3f
     night_id=cc33a556631a
@@ -1915,6 +1945,7 @@ rp_executed() { # <out> — the three hermes-side moved snippets really ran
 }
 make_case "$TMP/rp" yes
 make_rp_hermes "$TMP/rp/hermes"
+make_drudge_registration "$TMP/rp"
 ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/rp" "$TMP/rp.out" ) || {
     cat "$TMP/rp.out"
     echo "FAIL: the remaining-python scene must itself be a passing strict run" >&2
@@ -1926,7 +1957,7 @@ if ! diff "$TMP/remaining_python.txt" "$TMP/rp.calls.sorted"; then
     echo "FAIL: strict doctor's uv/python calls differ from the contract's remaining_python (diff above: < expected, > ran)" >&2
     exit 1
 fi
-echo "ok - strict doctor runs exactly the 5 remaining uv calls plus the sentinel, with every snippet executed"
+echo "ok - strict doctor runs exactly the 2 remaining python calls, with every snippet executed"
 
 # Violation: each call moved this slice (and one from the last) put back to Python must show up in
 # that list, so the assertion can go red for every one of them.
@@ -1939,6 +1970,7 @@ back_to_python() { # <name> <doctor.sh text that is the drudge call> <the Python
         exit 1
     }
     make_case "$TMP/rp-mut-$1" yes
+    make_drudge_registration "$TMP/rp-mut-$1"
     ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" DOCTOR_SH="$TMP/mut/doctor.sh" run_strict "$TMP/rp-mut-$1" "$TMP/rp-mut-$1.out" ) || true
     LC_ALL=C sort "$TMP/rp-mut-$1/uv.calls" >"$TMP/rp-mut-$1.calls.sorted"
     if diff "$TMP/remaining_python.txt" "$TMP/rp-mut-$1.calls.sorted" >/dev/null; then
@@ -1955,7 +1987,19 @@ back_to_python verdict-spool-loss \
     'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/src/ohmyboring/adapters/events.py" --verdict-spool-loss 2>/dev/null'
 back_to_python duplicate-injections \
     '"\$DRUDGE_BIN" doctor-probe duplicate-injections 2>/dev/null' \
-    'uv run --locked --project "$BORING_HOME" python "$ledger_probe" --duplicate-injections 2>/dev/null'
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/agents/shared/uptake_core.py" --duplicate-injections 2>/dev/null'
+back_to_python sentinel \
+    'HOME="\$sandbox" sh -c "\$probe_cmd"' \
+    'HOME="$sandbox" sh -c "python3 $sentinel"'
+back_to_python uptake-sensitivity \
+    '"\$DRUDGE_BIN" doctor-probe uptake-sensitivity 2>/dev/null' \
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/agents/shared/uptake_core.py" --sensitivity-probe 2>/dev/null'
+back_to_python uptake-self-check \
+    '"\$DRUDGE_BIN" doctor-probe uptake-self-check 2>&1' \
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/agents/shared/uptake_core.py" --self-check 2>\&1'
+back_to_python uptake-pipeline \
+    '"\$DRUDGE_BIN" doctor-probe uptake-pipeline 2>/dev/null' \
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/agents/shared/uptake_core.py" --pipeline-probe 2>/dev/null'
 back_to_python hook-registrations \
     '"\$DRUDGE_BIN" doctor-probe hook-registrations --boring-home "\$BORING_HOME" 2>&1' \
     'uv run --locked --project "$BORING_HOME" python "$wiring" --check-registrations --boring-home "$BORING_HOME" 2>\&1'
@@ -1979,7 +2023,7 @@ not_measurable() { # <label> <case-dir> <expected reason fragment> <once|any> [f
     case "$4" in
         once) [ "$n" = 1 ] || { cat "$2.out"; echo "FAIL: $1 — the no-binary line must appear once, saw $n" >&2; exit 1; } ;;
     esac
-    [ ! -s "$2/uv.calls" ] || ! grep -qE "^(events.py --(stale-gates|sink-mode|record|recent|verdict)|uptake_core.py --duplicate-injections|uptake-verdict.py|agent_wiring.py --check-registrations)" "$2/uv.calls" || {
+    [ ! -s "$2/uv.calls" ] || ! grep -qE "^(events.py --(stale-gates|sink-mode|record|recent|verdict)|uptake_core.py --(duplicate-injections|sensitivity-probe|self-check|pipeline-probe)|uptake-verdict.py|agent_wiring.py --check-registrations)" "$2/uv.calls" || {
         echo "FAIL: $1 — doctor fell back to Python for a probe that moved" >&2
         exit 1
     }
@@ -2011,7 +2055,7 @@ not_measurable "an abnormal exit of one probe is red with its reason" "$TMP/nm-a
 
 # rc 1 is the old snippet's uncaught exception and keeps its reading; a crash (101 = Rust panic)
 # must not fall through to that reading as 모름.
-for crash in "events sink-mode" "doctor-probe card-job" "doctor-probe card-judge" "events verdict-spool-loss" "doctor-probe duplicate-injections" "doctor-probe hook-registrations" "doctor-probe midpoint"; do
+for crash in "events sink-mode" "doctor-probe card-job" "doctor-probe card-judge" "events verdict-spool-loss" "doctor-probe duplicate-injections" "doctor-probe hook-registrations" "doctor-probe midpoint" "doctor-probe uptake-sensitivity" "doctor-probe uptake-self-check" "doctor-probe uptake-pipeline"; do
     c="$TMP/nm-crash-${crash#* }"
     case "$crash" in
         "events sink-mode"|"events verdict-spool-loss") flag=failed_eventlog ;;
@@ -2052,6 +2096,23 @@ ignore_rc "events verdict-spool-loss" spool_loss_rc
 ignore_rc "doctor-probe duplicate-injections" dup_rc
 ignore_rc "doctor-probe hook-registrations" reg_rc
 ignore_rc "doctor-probe midpoint" midpoint_rc
+ignore_rc "doctor-probe uptake-sensitivity" sens_rc
+ignore_rc "doctor-probe uptake-self-check" check_rc
+ignore_rc "doctor-probe uptake-pipeline" pipe_rc
+
+# Exit 2 is what clap answers an unknown subcommand with, so no probe can promise it: a host CLI that
+# predates the uptake probes must be red as "cannot measure", never read as blind or as a pass.
+for old in uptake-sensitivity uptake-self-check uptake-pipeline; do
+    c="$TMP/nm-rc2-$old"
+    make_case "$c" yes
+    write_host_cli "$c/boring/drudge/target/release/drudge" "[ \"\${1:-} \${2:-}\" = \"doctor-probe $old\" ] && exit 2
+case \"\${1:-}\" in
+  version) exit 0 ;;
+  vector-check) echo \"backend=pgvector — 해당 없음 (boring.json does not ask for surreal)\"; exit 0 ;;
+esac"
+    ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$c" "$c.out" ) && { cat "$c.out"; echo "FAIL: strict doctor passed with $old exiting 2" >&2; exit 1; }
+    not_measurable "an exit 2 of $old is red as cannot-measure" "$c" "drudge doctor-probe $old exited 2" any failed_hooks
+done
 
 # Every no-host-CLI branch raises the flag of the check it speaks for: each note_no_drudge is
 # followed, within two lines, by a failed_* assignment (or shared_bad, which becomes failed_shared). A run with no binary cannot write the

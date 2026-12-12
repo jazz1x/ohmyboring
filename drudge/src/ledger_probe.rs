@@ -33,7 +33,7 @@ fn crashed(why: &Raised) -> Outcome {
 }
 
 /// `for line in open(path, encoding="utf-8")`: universal newlines, a missing last newline is fine.
-fn file_lines(text: &str) -> Vec<String> {
+pub(crate) fn file_lines(text: &str) -> Vec<String> {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = unified.split('\n').map(str::to_owned).collect();
     if lines.last().is_some_and(String::is_empty) {

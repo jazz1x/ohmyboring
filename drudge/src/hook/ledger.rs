@@ -14,13 +14,16 @@ use std::io::Write as _;
 use std::sync::LazyLock;
 
 /// Words per fingerprint phrase / phrases per hit (`uptake_core.PHRASE_WORDS`, `MAX_PHRASES`).
-const PHRASE_WORDS: usize = 8;
-const MAX_PHRASES: usize = 4;
+pub const PHRASE_WORDS: usize = 8;
+pub const MAX_PHRASES: usize = 4;
 /// The snippet cap the fingerprint reads (`_fingerprints`: `[:280]`).
 const FINGERPRINT_CHARS: usize = 280;
 const PROMPT_WORDS_MAX: usize = 400;
 
-static WORD: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| Regex::new(r"[\w./:-]+"));
+/// Python's `\w` over `str` is letters, numbers and `_` — not the `regex` crate's `\w`, which also
+/// counts combining marks and leaves out `²` and the like.
+static WORD: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"[\p{L}\p{N}_./:-]+"));
 
 /// `uptake_core.ledger_path()`.
 #[must_use]

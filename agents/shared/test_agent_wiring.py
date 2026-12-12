@@ -980,9 +980,9 @@ def test_claude_code_hook_commands_pin_the_installing_interpreter():
             h["command"] for groups in data["hooks"].values() for group in groups for h in group["hooks"]
         ]
         assert len(commands) == 4
-        # recall and rules are the engine binary now; the other two are scripts and stay pinned.
+        # recall, rules and distill are the engine binary now; the one script left stays pinned.
         scripts = [c for c in commands if "drudge hook" not in c]
-        assert len(scripts) == 2
+        assert len(scripts) == 1
         for command in scripts:
             assert command.split(" ", 1)[0] == sys.executable
         assert os.path.isabs(sys.executable)
@@ -1263,8 +1263,8 @@ def test_wire_claude_code_repoints_roles_registered_from_another_checkout():
         ]
         assert len(commands) == 4, commands
         for role in agent_wiring._CLAUDE_CODE_ROLE_SCRIPTS:
-            if role in ("hooks/recall.py", "hooks/rules.py"):
-                name = role.removeprefix("hooks/").removesuffix(".py")
+            if role in agent_wiring._DRUDGE_HOOK_ROLES.values():
+                name = {r: n for n, r in agent_wiring._DRUDGE_HOOK_ROLES.items()}[role]
                 want = f"{checkout_a}/drudge/target/release/drudge hook {name}"
                 assert [c for c in commands if c.endswith(f"drudge hook {name}")] == [want], (role, commands)
                 assert not [c for c in commands if c.endswith(f"/{role}")], (role, commands)
@@ -1536,7 +1536,158 @@ def test_drop_duplicate_hooks_removes_a_role_registered_from_a_deleted_checkout(
         assert dead not in commands, commands
 
 
+def _python_distill_settings(checkout: Path, events=("SessionEnd", "PreCompact")) -> dict:
+    """What a machine installed before the port has: the Python distill under each event, with the
+    timeout and async the installer wrote."""
+    command = f"{sys.executable} {checkout}/hooks/distill-session.py"
+    return {
+        "hooks": {
+            event: [
+                {
+                    "matcher": "",
+                    "hooks": [{"type": "command", "command": command, "timeout": 130, "async": True}],
+                }
+            ]
+            for event in events
+        }
+    }
+
+
+def _distill_commands(settings_file: Path) -> dict:
+    data = json.loads(settings_file.read_text(encoding="utf-8"))
+    return {
+        event: [h["command"] for g in groups for h in g["hooks"] if "distill" in h["command"]]
+        for event, groups in data["hooks"].items()
+        if any("distill" in h["command"] for g in groups for h in g["hooks"])
+    }
+
+
+def test_install_twice_moves_distill_under_both_events_to_drudge_in_place():
+    """SessionEnd and PreCompact each run the Python distill; the install rewrites both in place
+    (timeout 130 and async stay), adds nothing beside them, and a second run changes nothing."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        settings = Path(d) / "settings.json"
+        settings.write_text(json.dumps(_python_distill_settings(checkout)), encoding="utf-8")
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)):
+            first = agent_wiring.wire_claude_code(settings)
+            second = agent_wiring.wire_claude_code(settings)
+        assert first["changed"] is True
+        assert second["changed"] is False, "a second run must add nothing"
+        want = f"{checkout}/drudge/target/release/drudge hook distill"
+        assert _distill_commands(settings) == {"SessionEnd": [want], "PreCompact": [want]}
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        for event in ("SessionEnd", "PreCompact"):
+            entry = next(h for g in data["hooks"][event] for h in g["hooks"])
+            assert (entry["timeout"], entry["async"]) == (130, True), (event, entry)
+        assert "distill-session.py" not in settings.read_text(encoding="utf-8")
+
+
+def test_install_from_another_checkout_repoints_distill_in_place_and_keeps_precompact():
+    """The registration is in checkout A while the install runs from B: both events end up on B's
+    command, and PreCompact, which the installer never creates, does not disappear."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout_a = _fake_checkout(Path(d) / "a")
+        checkout_b = _fake_checkout(Path(d) / "b")
+        settings = Path(d) / "settings.json"
+        settings.write_text(json.dumps(_python_distill_settings(checkout_a)), encoding="utf-8")
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout_b)):
+            agent_wiring.wire_claude_code(settings)
+            second = agent_wiring.wire_claude_code(settings)
+        assert second["changed"] is False
+        want = f"{checkout_b}/drudge/target/release/drudge hook distill"
+        assert _distill_commands(settings) == {"SessionEnd": [want], "PreCompact": [want]}
+
+
+def test_install_with_a_drudge_distill_of_another_checkout_repoints_it_in_place():
+    with tempfile.TemporaryDirectory() as d:
+        checkout_a = _fake_checkout(Path(d) / "a")
+        checkout_b = _fake_checkout(Path(d) / "b")
+        settings = Path(d) / "settings.json"
+        old = f"{checkout_a}/drudge/target/release/drudge hook distill"
+        settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        event: [
+                            {"matcher": "", "hooks": [{"type": "command", "command": old, "timeout": 130}]}
+                        ]
+                        for event in ("SessionEnd", "PreCompact")
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout_b)):
+            agent_wiring.wire_claude_code(settings)
+        want = f"{checkout_b}/drudge/target/release/drudge hook distill"
+        assert _distill_commands(settings) == {"SessionEnd": [want], "PreCompact": [want]}
+
+
+def test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warns():
+    """An older build has the file and exits 2 on `hook distill`; registering it would lose every
+    session end silently. Settings stay byte for byte, and the install says why."""
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        binary = checkout / "drudge" / "target" / "release" / "drudge"
+        binary.write_text('#!/bin/sh\n[ "${2:-}" = distill ] && exit 2\nexit 0\n', encoding="utf-8")
+        binary.chmod(0o755)
+        settings = Path(d) / "settings.json"
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)):
+            agent_wiring.wire_claude_code(settings)
+        # A settled install first (recall, rules and the session-start hook as the installer writes
+        # them); then the Python distill under both events, which must survive the second run.
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        assert _distill_commands(settings) == {
+            "SessionEnd": [f"{sys.executable} {checkout}/hooks/distill-session.py"]
+        }
+        data["hooks"]["PreCompact"] = _python_distill_settings(checkout, ("PreCompact",))["hooks"][
+            "PreCompact"
+        ]
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        before = settings.read_bytes()
+        err = io.StringIO()
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)), redirect_stderr(err):
+            result = agent_wiring.wire_claude_code(settings)
+        assert result["changed"] is False
+        assert settings.read_bytes() == before
+        assert "does not know `hook distill`" in err.getvalue(), err.getvalue()
+
+
+def test_registration_check_counts_distill_per_event_not_across_events():
+    with tempfile.TemporaryDirectory() as d:
+        checkout = _fake_checkout(Path(d) / "a")
+        settings = Path(d) / "settings.json"
+        command = f"{checkout}/drudge/target/release/drudge hook distill"
+
+        def report(events: list) -> tuple:
+            doc = {"hooks": {}}
+            for event in events:
+                doc["hooks"].setdefault(event, [{"matcher": "", "hooks": []}])[0]["hooks"].append(
+                    {"type": "command", "command": command}
+                )
+            settings.write_text(json.dumps(doc), encoding="utf-8")
+            err = io.StringIO()
+            with (
+                mock.patch.object(agent_wiring, "BORING_HOME", str(checkout)),
+                mock.patch.object(agent_wiring, "_REGISTRATION_FILES", (("claude-code", str(settings)),)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err),
+            ):
+                return agent_wiring._report_duplicate_registrations(), err.getvalue()
+
+        rc, err = report(["SessionEnd", "PreCompact"])
+        assert rc == 0, err
+        rc, err = report(["PreCompact", "PreCompact"])
+        assert rc != 0 and "drudge hook distill" in err, err
+
+
 if __name__ == "__main__":
+    test_install_twice_moves_distill_under_both_events_to_drudge_in_place()
+    test_install_from_another_checkout_repoints_distill_in_place_and_keeps_precompact()
+    test_install_with_a_drudge_distill_of_another_checkout_repoints_it_in_place()
+    test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warns()
+    test_registration_check_counts_distill_per_event_not_across_events()
     test_install_reports_failure()
     test_install_returns_success_when_ok()
     test_hermes_agent_calls_wire_hermes()

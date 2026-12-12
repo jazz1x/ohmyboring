@@ -29,8 +29,11 @@ const CLAUDE_CODE_ROLE_SCRIPTS: [&str; 4] = [
     "agents/claude-code/session-start-recall.py",
 ];
 /// `agent_wiring._DRUDGE_HOOK_ROLES`.
-const DRUDGE_HOOK_ROLES: [(&str, &str); 2] =
-    [("recall", "hooks/recall.py"), ("rules", "hooks/rules.py")];
+const DRUDGE_HOOK_ROLES: [(&str, &str); 3] = [
+    ("recall", "hooks/recall.py"),
+    ("rules", "hooks/rules.py"),
+    ("distill", "hooks/distill-session.py"),
+];
 const CHECKOUT_MARKER: [&str; 3] = ["agents", "shared", "agent_wiring.py"];
 
 /// A shape Python's code raises on.
@@ -272,7 +275,7 @@ impl Wiring {
             home,
             script_token: Regex::new(r"\S+\.(?:py|sh|mjs|js)\b").ok()?,
             drudge_hook: Regex::new(
-                r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules)\b",
+                r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill)\b",
             )
             .ok()?,
         })
@@ -391,15 +394,17 @@ fn report(wiring: &Wiring, user_home: &str, boring_home: &str) -> Result<Outcome
         // (event, script) -> how many registrations
         let mut counts: BTreeMap<(String, Vec<String>, String), usize> = BTreeMap::new();
         let mut role_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        // (root, hook name) -> `drudge hook` registrations, and python ones of the same role
-        let mut drudge_counts: BTreeMap<(Vec<String>, String, String), usize> = BTreeMap::new();
-        let mut python_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        // (event, root, hook name) -> `drudge hook` registrations, and python ones of the same role
+        let mut drudge_counts: BTreeMap<(String, Vec<String>, String, String), usize> =
+            BTreeMap::new();
+        let mut python_counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         let mut missing: BTreeSet<String> = BTreeSet::new();
         for (event, command) in registered_commands(&config.text())? {
             let drudge = wiring.drudge_hooks(&command)?;
             for (root, name) in &drudge {
                 let resolved = root.resolve().text();
                 let key = (
+                    event.clone(),
                     path_order(&resolved)
                         .into_iter()
                         .map(str::to_owned)
@@ -421,11 +426,13 @@ fn report(wiring: &Wiring, user_home: &str, boring_home: &str) -> Result<Outcome
             if drudge.is_empty() {
                 let drudge_roles: Vec<&str> = DRUDGE_HOOK_ROLES.iter().map(|(_, r)| *r).collect();
                 for (root, role) in wiring.command_roles(&command, &drudge_roles)? {
-                    let name = role
-                        .trim_start_matches("hooks/")
-                        .trim_end_matches(".py")
-                        .to_owned();
-                    *python_counts.entry((root, name)).or_default() += 1;
+                    let name = DRUDGE_HOOK_ROLES
+                        .iter()
+                        .find(|(_, r)| *r == role)
+                        .map_or_else(String::new, |(n, _)| (*n).to_owned());
+                    *python_counts
+                        .entry((event.clone(), root, name))
+                        .or_default() += 1;
                 }
             }
             for (root, role) in wiring.command_roles(&command, &CLAUDE_CODE_ROLE_SCRIPTS)? {
@@ -453,10 +460,10 @@ fn report(wiring: &Wiring, user_home: &str, boring_home: &str) -> Result<Outcome
                 );
             }
         }
-        for ((_, name, root), count) in &drudge_counts {
+        for ((event, _, name, root), count) in &drudge_counts {
             let total = count
                 + python_counts
-                    .get(&(root.clone(), name.clone()))
+                    .get(&(event.clone(), root.clone(), name.clone()))
                     .copied()
                     .unwrap_or(0);
             if total > 1 {

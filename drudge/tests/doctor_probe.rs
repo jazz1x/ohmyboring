@@ -2621,3 +2621,224 @@ fn a_window_check_that_cannot_read_or_find_goes_red() {
     assert!(window_problems("", &verdict).len() >= 6);
     assert_ne!(window_problems(&core, ""), Vec::<String>::new());
 }
+
+// ── the scorer's frozen values: Rust holds them as constants, Python owns them (C-PORT-S8-1 W10) ──
+
+/// The quoted entries of `NAME = (` … `)` in a Python source, comments skipped.
+fn python_strings(source: &str, name: &str) -> Result<Vec<String>, String> {
+    let re = regex::Regex::new(&format!(r"(?ms)^{name} = \(\n(.*?)^\)")).unwrap();
+    let body = re
+        .captures(source)
+        .map(|c| c[1].to_owned())
+        .ok_or_else(|| format!("{name} is not defined in the file"))?;
+    let item = regex::Regex::new(r#"^\s*"([^"]*)",?\s*$"#).unwrap();
+    Ok(body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| item.captures(l).map(|c| c[1].to_owned()))
+        .collect())
+}
+
+/// The raw string literals of `NAME = re.compile(` … `re.IGNORECASE)` joined, as Python joins them.
+fn python_pattern(source: &str, name: &str) -> Result<String, String> {
+    let re = regex::Regex::new(&format!(
+        r"(?s)(?m)^{name} = re\.compile\((.*?)re\.IGNORECASE,?\s*\)"
+    ))
+    .unwrap();
+    let body = re
+        .captures(source)
+        .map(|c| c[1].to_owned())
+        .ok_or_else(|| format!("{name} is not defined in the file"))?;
+    let lit = regex::Regex::new(r#"r"([^"]*)""#).unwrap();
+    Ok(lit.captures_iter(&body).map(|c| c[1].to_owned()).collect())
+}
+
+/// Every way the scoring constants of `uptake_core.py`, `verdict_core.py` and `distill_core.py`
+/// can disagree with the ones the Rust scorer holds, or fail to be read at all.
+fn scoring_problems(uptake: &str, verdict: &str, distill: &str) -> Vec<String> {
+    use drudge::hook::{ledger, uptake as held};
+    let mut problems = Vec::new();
+    let mut same = |name: &str, found: Result<String, String>, held: String| match found {
+        Ok(v) if v == held => {}
+        Ok(v) => problems.push(format!("{name}: Python has {v:?}, Rust holds {held:?}")),
+        Err(why) => problems.push(why),
+    };
+    same(
+        "PHRASE_WORDS",
+        python_value(uptake, "PHRASE_WORDS"),
+        ledger::PHRASE_WORDS.to_string(),
+    );
+    same(
+        "MAX_PHRASES",
+        python_value(uptake, "MAX_PHRASES"),
+        ledger::MAX_PHRASES.to_string(),
+    );
+    same(
+        "NOTE_DETAIL_CAP",
+        python_value(uptake, "NOTE_DETAIL_CAP"),
+        held::NOTE_DETAIL_CAP.to_string(),
+    );
+    same(
+        "REASON_SENTENCE_MAX",
+        python_value(uptake, "REASON_SENTENCE_MAX"),
+        held::REASON_SENTENCE_MAX.to_string(),
+    );
+    same(
+        "LEDGER_MAX_AGE_DAYS",
+        python_value(uptake, "LEDGER_MAX_AGE_DAYS"),
+        held::LEDGER_MAX_AGE_DAYS.to_string(),
+    );
+    same(
+        "SELF_CHECK_MAX_RATIO",
+        python_value(verdict, "SELF_CHECK_MAX_RATIO"),
+        held::SELF_CHECK_MAX_RATIO.to_string(),
+    );
+    same(
+        "_NOTE",
+        python_value(uptake, "_NOTE")
+            .map(|v| v.trim_start_matches('r').trim_matches('"').to_owned()),
+        held::NOTE_PATTERN.to_owned(),
+    );
+    same(
+        "_RECORD_VERB",
+        python_pattern(uptake, "_RECORD_VERB"),
+        held::RECORD_VERB_PATTERN.to_owned(),
+    );
+    same(
+        "_RECORD_TARGET",
+        python_pattern(uptake, "_RECORD_TARGET"),
+        held::RECORD_TARGET_PATTERN.to_owned(),
+    );
+    same(
+        "CONTESTED_MARKERS",
+        python_strings(uptake, "CONTESTED_MARKERS").map(|v| v.join("|")),
+        held::CONTESTED_MARKERS.join("|"),
+    );
+    same(
+        "AUTOMATED_RUN_OPENINGS",
+        python_strings(distill, "AUTOMATED_RUN_OPENINGS").map(|v| v.join("|")),
+        held::AUTOMATED_RUN_OPENINGS.join("|"),
+    );
+    problems
+}
+
+fn scoring_sources() -> (String, String, String) {
+    (
+        repo_file("agents/shared/uptake_core.py"),
+        repo_file("agents/shared/verdict_core.py"),
+        repo_file("agents/shared/distill_core.py"),
+    )
+}
+
+#[test]
+fn the_scoring_constants_rust_holds_are_the_ones_python_owns() {
+    let (uptake, verdict, distill) = scoring_sources();
+    let problems = scoring_problems(&uptake, &verdict, &distill);
+    assert!(
+        problems.is_empty(),
+        "change the value in both agents/shared/*.py and drudge/src/hook/{{uptake,ledger}}.rs:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn a_scoring_constant_check_that_cannot_read_or_find_goes_red() {
+    let (uptake, verdict, distill) = scoring_sources();
+    assert!(!uptake.is_empty() && !verdict.is_empty() && !distill.is_empty());
+    assert_eq!(
+        scoring_problems(&uptake, &verdict, &distill),
+        Vec::<String>::new()
+    );
+    // each value changed in Python alone
+    let changed = [
+        (&uptake, "PHRASE_WORDS = 8", "PHRASE_WORDS = 7"),
+        (&uptake, "MAX_PHRASES = 4", "MAX_PHRASES = 5"),
+        (&uptake, "NOTE_DETAIL_CAP = 50", "NOTE_DETAIL_CAP = 51"),
+        (
+            &uptake,
+            "REASON_SENTENCE_MAX = 400",
+            "REASON_SENTENCE_MAX = 399",
+        ),
+        (
+            &uptake,
+            "LEDGER_MAX_AGE_DAYS = 14",
+            "LEDGER_MAX_AGE_DAYS = 15",
+        ),
+        (
+            &verdict,
+            "SELF_CHECK_MAX_RATIO = 0.5",
+            "SELF_CHECK_MAX_RATIO = 0.6",
+        ),
+        (&uptake, "    \"contradict\",", "    \"contradicts\","),
+        (&uptake, "    \"더 이상\",", "    \"더이상\","),
+        (&uptake, r#"_NOTE = r"[\w-]*\d"#, r#"_NOTE = r"[\w]*\d"#),
+        (&uptake, "|\\b(?:remembered|", "|\\b(?:remembers|"),
+        (&uptake, "메모|볼트|", "메모|"),
+        (
+            &distill,
+            "    \"review this change for security vulnerabilities\",",
+            "    \"review this change\",",
+        ),
+    ];
+    for (source, from, to) in changed {
+        let moved = source.replace(from, to);
+        assert_ne!(&moved, source, "{from}: the mutant must apply");
+        let problems = if std::ptr::eq(source, &raw const uptake) {
+            scoring_problems(&moved, &verdict, &distill)
+        } else if std::ptr::eq(source, &raw const verdict) {
+            scoring_problems(&uptake, &moved, &distill)
+        } else {
+            scoring_problems(&uptake, &verdict, &moved)
+        };
+        assert_eq!(
+            problems.len(),
+            1,
+            "{from}: one constant differs, saw {problems:?}"
+        );
+    }
+    // each constant removed, one at a time
+    for name in [
+        "PHRASE_WORDS",
+        "MAX_PHRASES",
+        "NOTE_DETAIL_CAP",
+        "REASON_SENTENCE_MAX",
+        "LEDGER_MAX_AGE_DAYS",
+        "CONTESTED_MARKERS",
+        "_NOTE",
+        "_RECORD_VERB",
+        "_RECORD_TARGET",
+    ] {
+        let gone = uptake.replace(&format!("\n{name} = "), &format!("\nrenamed_{name} = "));
+        assert_ne!(gone, uptake, "{name}: the mutant must apply");
+        assert!(
+            scoring_problems(&gone, &verdict, &distill)
+                .iter()
+                .any(|p| p.contains(name)),
+            "{name} missing from the file must be red"
+        );
+    }
+    let gone = verdict.replace("\nSELF_CHECK_MAX_RATIO = ", "\nrenamed = ");
+    assert_ne!(gone, verdict);
+    assert!(
+        scoring_problems(&uptake, &gone, &distill)
+            .iter()
+            .any(|p| p.contains("SELF_CHECK_MAX_RATIO"))
+    );
+    let gone = distill.replace("\nAUTOMATED_RUN_OPENINGS = ", "\nrenamed = ");
+    assert_ne!(gone, distill);
+    assert!(
+        scoring_problems(&uptake, &verdict, &gone)
+            .iter()
+            .any(|p| p.contains("AUTOMATED_RUN_OPENINGS"))
+    );
+    // a source that cannot be read at all
+    assert!(scoring_problems("", &verdict, &distill).len() >= 9);
+    assert_ne!(
+        scoring_problems(&uptake, "", &distill),
+        Vec::<String>::new()
+    );
+    assert_ne!(
+        scoring_problems(&uptake, &verdict, ""),
+        Vec::<String>::new()
+    );
+}

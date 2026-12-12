@@ -361,11 +361,11 @@ if [ -f "$settings" ]; then
     # on this host, a symlink target elsewhere, and `boring` in the doctor test fixture.
     # recall is registered as `<home>/drudge/target/release/drudge hook recall`; the Python script
     # form is what installs made before the port left behind, and it still runs.
-    if grep -q "hooks/distill-session.py" "$settings" && grep -qE "hooks/recall\.py|drudge hook recall" "$settings"; then
+    if grep -qE "hooks/distill-session\.py|drudge hook distill" "$settings" && grep -qE "hooks/recall\.py|drudge hook recall" "$settings"; then
         ok "Claude Code hooks wired in $settings"
         # A registered `drudge hook` whose binary is missing exits 127 on every prompt while the
         # registration still reads as wired — so the registered binary itself has to run.
-        for registered in $(grep -oE '[^" ]*/drudge hook (recall|rules)' "$settings" | sed 's/ hook .*//' | sort -u); do
+        for registered in $(grep -oE '[^" ]*/drudge hook (recall|rules|distill)' "$settings" | sed 's/ hook .*//' | sort -u); do
             drudge_hook_bin="$registered"
             case "$drudge_hook_bin" in "~/"*) drudge_hook_bin="$HOME/${drudge_hook_bin#\~/}" ;; esac
             if [ ! -x "$drudge_hook_bin" ]; then
@@ -406,29 +406,52 @@ else
     # hook — which would distill into the vault — can never run regardless of how the path
     # is spelled (~ form or absolute). Relying on ~ expansion alone would execute the real
     # script for an absolute-path registration.
+    # A `drudge hook distill` registration has no script to swap: its executable is swapped for a
+    # POSIX-sh sentinel instead, so no Python runs for it, and the binary it names is asked
+    # whether it knows the hook at all — a build from before the port answers exit 2 to every
+    # session end while the registration still reads as wired.
     sandbox=$(mktemp -d)
     sentinel="$sandbox/sentinel.py"
+    sh_sentinel="$sandbox/sentinel.sh"
     mkdir -p "$sandbox/.cache/boring-distill"
     cat > "$sentinel" <<PY
 import sys
 with open("$sandbox/payload.seen", "wb") as fh:
     fh.write(sys.stdin.buffer.read())
 PY
+    printf '#!/bin/sh\ncat > "%s/payload.seen"\n' "$sandbox" > "$sh_sentinel"
+    chmod +x "$sh_sentinel"
     printf '%s' '{"session_id":"doctor-probe","hook_event_name":"SessionEnd"}' > "$sandbox/expected.json"
-    # Every occurrence, not the first: a command that names the script twice would otherwise
-    # keep one live invocation of the real distiller.
-    probe_cmd=$(printf '%s' "$hook_cmd" | sed "s|[^ \"']*distill-session\.py|$sentinel|g")
-    printf '%s' '{"session_id":"doctor-probe","hook_event_name":"SessionEnd"}' \
-        | HOME="$sandbox" sh -c "$probe_cmd" >/dev/null 2>&1
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        cmp -s "$sandbox/expected.json" "$sandbox/payload.seen" && break
-        sleep 0.1
-    done
-    if cmp -s "$sandbox/expected.json" "$sandbox/payload.seen"; then
-        ok "SessionEnd hook delivers its stdin to distill-session.py (sandbox probe reached the script)"
-    else
-        bad "SessionEnd hook drops its stdin — the command backgrounded with & reads /dev/null, so distill-session.py never receives a payload"
-        failed_hookprobe=1
+    probe_known=1
+    distill_target="distill-session.py"
+    if printf '%s' "$hook_cmd" | grep -qE '/drudge[[:space:]]+hook[[:space:]]+distill'; then
+        distill_target="drudge hook distill"
+        distill_bin=$(printf '%s' "$hook_cmd" | grep -oE "[^ \"']*/drudge[[:space:]]+hook[[:space:]]+distill" | head -1 | sed -E 's/[[:space:]]+hook[[:space:]]+distill$//')
+        case "$distill_bin" in "~/"*) distill_bin="$HOME/${distill_bin#\~/}" ;; esac
+        if ! "$distill_bin" hook distill --help </dev/null >/dev/null 2>&1; then
+            bad "registered binary $distill_bin does not know \`hook distill\` (built before the port, or missing) — every session end exits non-zero and nothing is distilled (build: cargo build --release --manifest-path \"$BORING_HOME/drudge/Cargo.toml\")"
+            failed_hookprobe=1
+            probe_known=0
+        fi
+    fi
+    if [ "$probe_known" -eq 1 ]; then
+        # Every occurrence, not the first: a command that names the script twice would otherwise
+        # keep one live invocation of the real distiller.
+        probe_cmd=$(printf '%s' "$hook_cmd" \
+            | sed -E "s|[^ \"']*/drudge[[:space:]]+hook[[:space:]]+distill|$sh_sentinel|g" \
+            | sed "s|[^ \"']*distill-session\.py|$sentinel|g")
+        printf '%s' '{"session_id":"doctor-probe","hook_event_name":"SessionEnd"}' \
+            | HOME="$sandbox" sh -c "$probe_cmd" >/dev/null 2>&1
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            cmp -s "$sandbox/expected.json" "$sandbox/payload.seen" && break
+            sleep 0.1
+        done
+        if cmp -s "$sandbox/expected.json" "$sandbox/payload.seen"; then
+            ok "SessionEnd hook delivers its stdin to $distill_target (sandbox probe reached the script)"
+        else
+            bad "SessionEnd hook drops its stdin — the command backgrounded with & reads /dev/null, so $distill_target never receives a payload"
+            failed_hookprobe=1
+        fi
     fi
     rm -rf "$sandbox"
 fi
@@ -933,7 +956,6 @@ fi
 # (docs/PRD.md §2), and a floor met at half the evidence it names is not the floor registered.
 # Any future double-fire (another adapter, a hand-added hook) lands the same way and is invisible
 # everywhere else.
-ledger_probe="$BORING_HOME/agents/shared/uptake_core.py"
 if [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
     dup_split=""
     dup_rc=0
@@ -1187,15 +1209,29 @@ fi
 # until sensitivity is shown. This is that proof, run daily rather than once on verdict day, so a
 # blind stretch is dated instead of discovered at the end. It scores a phrase from a really
 # injected hit against a synthetic assistant turn; it writes nothing.
-if [ -f "$ledger_probe" ] && [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
-    if probe_out="$(uv run --locked --project "$BORING_HOME" python "$ledger_probe" --sensitivity-probe 2>/dev/null)"; then
-        case "$probe_out" in
-            *uptake_sensitivity=ok*) ok "uptake detector is sensitive (${probe_out#*reason=})" ;;
-            *) warn "uptake sensitivity undetermined — $probe_out. Not a fault; the ledger carries nothing to probe with yet." ;;
-        esac
-    else
-        bad "UPTAKE DETECTOR IS BLIND — $probe_out. An injected phrase handed back verbatim was not counted, so a zero uptake rate says nothing about the channel (PRD §2)."
+if [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
         failed_hooks=1
+    else
+        probe_out="$("$DRUDGE_BIN" doctor-probe uptake-sensitivity 2>/dev/null)"
+        sens_rc=$?
+        case "$sens_rc" in
+            0)
+                case "$probe_out" in
+                    *uptake_sensitivity=ok*) ok "uptake detector is sensitive (${probe_out#*reason=})" ;;
+                    *) warn "uptake sensitivity undetermined — $probe_out. Not a fault; the ledger carries nothing to probe with yet." ;;
+                esac
+                ;;
+            1)
+                bad "UPTAKE DETECTOR IS BLIND — $probe_out. An injected phrase handed back verbatim was not counted, so a zero uptake rate says nothing about the channel (PRD §2)."
+                failed_hooks=1
+                ;;
+            *)
+                bad "cannot measure the uptake detector — drudge doctor-probe uptake-sensitivity exited $sens_rc, so whether it can see a use is unknown (not a pass)"
+                failed_hooks=1
+                ;;
+        esac
     fi
 fi
 
@@ -1207,28 +1243,56 @@ fi
 #
 # Ran by hand on 2026-09-07 and nowhere else, which is the arrangement that fails on the day
 # nobody is at the keyboard — the same reason (d5d) is a daily line and not a verdict-day ritual.
-if [ -f "$ledger_probe" ] && [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
-    if check_out="$(uv run --locked --project "$BORING_HOME" python "$ledger_probe" --self-check 2>&1)"; then
-        case "$check_out" in
-            *uptake_self_check=ok*) ok "uptake self-check ran (${check_out#*cross=})" ;;
-            *) warn "uptake self-check undetermined — $check_out. Not a fault; too few sessions or transcripts to pair." ;;
-        esac
-    else
-        bad "UPTAKE SELF-CHECK FAILED — $check_out. Hits a session never received are being counted as used, so the treatment rate is measuring overlap (PRD §2)."
+if [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
         failed_hooks=1
+    else
+        check_out="$("$DRUDGE_BIN" doctor-probe uptake-self-check 2>&1)"
+        check_rc=$?
+        case "$check_rc" in
+            0)
+                case "$check_out" in
+                    *uptake_self_check=ok*) ok "uptake self-check ran (${check_out#*cross=})" ;;
+                    *) warn "uptake self-check undetermined — $check_out. Not a fault; too few sessions or transcripts to pair." ;;
+                esac
+                ;;
+            1)
+                bad "UPTAKE SELF-CHECK FAILED — $check_out. Hits a session never received are being counted as used, so the treatment rate is measuring overlap (PRD §2)."
+                failed_hooks=1
+                ;;
+            *)
+                bad "cannot measure the uptake self-check — drudge doctor-probe uptake-self-check exited $check_rc: $(printf '%s' "$check_out" | head -n 1)"
+                failed_hooks=1
+                ;;
+        esac
     fi
 fi
 
 # (d5g) (d5d) asked through `transcript.extract` rather than around it — see #311.
-if [ -f "$ledger_probe" ] && [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
-    if pipe_out="$(uv run --locked --project "$BORING_HOME" python "$ledger_probe" --pipeline-probe 2>/dev/null)"; then
-        case "$pipe_out" in
-            *uptake_pipeline_probe=ok*) ok "uptake survives the reader (${pipe_out#*reason=})" ;;
-            *) warn "uptake pipeline probe undetermined — $pipe_out. Not a fault; no ledger session has a transcript to read." ;;
-        esac
-    else
-        bad "UPTAKE PIPELINE BLIND — $pipe_out. A use the detector can match does not survive transcript.extract, so every uptake score is 0 for a reason that has nothing to do with the channel (PRD §2)."
+if [ "${BORING_SKIP_LEDGER_PROBE:-0}" != 1 ]; then
+    if [ -n "$drudge_why" ]; then
+        note_no_drudge
         failed_hooks=1
+    else
+        pipe_out="$("$DRUDGE_BIN" doctor-probe uptake-pipeline 2>/dev/null)"
+        pipe_rc=$?
+        case "$pipe_rc" in
+            0)
+                case "$pipe_out" in
+                    *uptake_pipeline_probe=ok*) ok "uptake survives the reader (${pipe_out#*reason=})" ;;
+                    *) warn "uptake pipeline probe undetermined — $pipe_out. Not a fault; no ledger session has a transcript to read." ;;
+                esac
+                ;;
+            1)
+                bad "UPTAKE PIPELINE BLIND — $pipe_out. A use the detector can match does not survive the transcript reader, so every uptake score is 0 for a reason that has nothing to do with the channel (PRD §2)."
+                failed_hooks=1
+                ;;
+            *)
+                bad "cannot measure the uptake pipeline — drudge doctor-probe uptake-pipeline exited $pipe_rc, so whether a use survives the reader is unknown (not a pass)"
+                failed_hooks=1
+                ;;
+        esac
     fi
 fi
 

@@ -9,13 +9,18 @@
 //! it speaks HTTP to the door like every other client, and the one config read it needs
 //! (repo rules for the repo table) is the loose one the Python `boring_config.load()` does.
 
+pub mod distill;
 pub mod engine;
 pub mod events;
 pub mod ledger;
+pub mod markers;
 pub mod pyfmt;
+pub mod queue;
 pub mod recall;
 pub mod repo_table;
 pub mod rules;
+pub mod transcript;
+pub mod uptake;
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -204,7 +209,7 @@ pub(crate) fn str_or_empty<'a>(obj: &'a Map<String, Value>, key: &str) -> Result
 }
 
 /// The harness-injected openings the hooks skip (`agents/shared/harness_prefixes.py`).
-const HARNESS_PREFIXES: [&str; 4] = [
+pub(crate) const HARNESS_PREFIXES: [&str; 4] = [
     "<task-notification>",
     "Another Claude session sent a message",
     "<agent-message",

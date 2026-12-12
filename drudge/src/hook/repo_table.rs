@@ -10,7 +10,7 @@
 
 use super::{Env, pyfmt};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -78,15 +78,15 @@ struct Rule {
     origin: String,
 }
 
-/// `boring_config.load()["repos"]` — empty on a missing or unreadable file, with the same loud
-/// stderr line Python prints for a file that is there and broken.
-fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
-    let Some(path) = discover_config(env) else {
-        return Vec::new();
-    };
-    let doc = match std::fs::read_to_string(&path) {
+/// `boring_config.load()` — `None` (the empty policy) on a missing or unreadable file, with the
+/// same loud stderr line Python prints for a file that is there and broken. Python reads the file
+/// on every call, so a caller that wants the same number of lines calls this the same number of
+/// times.
+fn load_doc(env: &Env, stderr: &mut String) -> Option<Value> {
+    let path = discover_config(env)?;
+    match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => v,
+            Ok(v) => Some(v),
             Err(e) => {
                 let _ = writeln!(
                     stderr,
@@ -95,7 +95,7 @@ fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
                     e.line(),
                     e.column()
                 );
-                return Vec::new();
+                None
             }
         },
         Err(e) => {
@@ -104,8 +104,68 @@ fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
                 "[boring_config] cannot read {}: {e} — using empty policy",
                 path.display()
             );
-            return Vec::new();
+            None
         }
+    }
+}
+
+/// What the distill hook's imports do before it reads stdin: `note_lang()` and
+/// `agent_config("claude-code")` each load `boring.json`. Returns the transcript format.
+pub(crate) fn import_time_format(env: &Env, stderr: &mut String) -> Result<String, String> {
+    let object_or_empty = |doc: Option<Value>| match doc {
+        None => Ok(Map::new()),
+        Some(Value::Object(m)) => Ok(m),
+        Some(_) => Err("AttributeError: boring.json is not an object".to_owned()),
+    };
+    // The LLM adapter's module constants read the `llm` block first: base url, model, api key,
+    // each only when no environment variable answers before the file does.
+    let answered = |names: &[&str]| names.iter().any(|n| env.nonempty(n).is_some());
+    if !answered(&["BORING_DISTILL_BASE_URL", "BORING_LLM_BASE_URL"]) {
+        load_doc(env, stderr);
+    }
+    if !answered(&["BORING_DISTILL_MODEL", "BORING_LLM_MODEL"]) {
+        load_doc(env, stderr);
+    }
+    if !answered(&["BORING_DISTILL_API_KEY"]) {
+        load_doc(env, stderr);
+    }
+    let cfg = object_or_empty(load_doc(env, stderr))?;
+    let lang = cfg.get("note_lang").filter(|v| pyfmt::truthy(v));
+    if let Some(raw) = lang
+        && !matches!(raw.as_str(), Some("auto" | "ko" | "en" | "ja"))
+    {
+        let _ = writeln!(
+            stderr,
+            "[boring_config] note_lang {} is not one of en/ko/ja/auto — using auto",
+            pyfmt::py_repr_value(raw)
+        );
+    }
+    let cfg = object_or_empty(load_doc(env, stderr))?;
+    let agents = match cfg.get("agents") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a.clone(),
+        Some(v) if !pyfmt::truthy(v) => Vec::new(),
+        Some(_) => return Err("TypeError: agents is not a list".to_owned()),
+    };
+    for agent in &agents {
+        let Some(agent) = agent.as_object() else {
+            return Err("AttributeError: agent entry is not an object".to_owned());
+        };
+        let enabled = agent.get("enabled").is_none_or(pyfmt::truthy);
+        if agent.get("id").and_then(Value::as_str) == Some("claude-code") && enabled {
+            return Ok(match agent.get("format") {
+                Some(Value::String(f)) if !f.is_empty() => f.clone(),
+                _ => "claude-json".to_owned(),
+            });
+        }
+    }
+    Ok("claude-json".to_owned())
+}
+
+/// `boring_config.load()["repos"]`, the rules as the hooks read them.
+fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
+    let Some(doc) = load_doc(env, stderr) else {
+        return Vec::new();
     };
     let text = |rule: &Value, key: &str| {
         rule.get(key)
@@ -278,7 +338,8 @@ static REMOTE_SLUG: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^.*[:/]([^/]+/[^/]+?)(?:\.git)?$"));
 
 /// `distill_core.repo_slug` — the canonical repo name, or "" when there is no repo to name.
-async fn repo_slug(rules: &[Rule], cwd: &str) -> String {
+/// `canonical` is `boring_config.canonical_repo`, called at the two places Python calls it.
+async fn repo_slug(canonical: &mut dyn FnMut(&str) -> String, cwd: &str) -> String {
     let url = git_remote_url(cwd).await;
     if !url.is_empty()
         && let Ok(re) = &*REMOTE_SLUG
@@ -286,7 +347,7 @@ async fn repo_slug(rules: &[Rule], cwd: &str) -> String {
     {
         let slug = caps.get(1).map_or("", |m| m.as_str());
         if !slug.is_empty() && slug != url {
-            return canonical_repo(rules, slug);
+            return canonical(slug);
         }
     }
     let main = git_main_worktree(cwd).await;
@@ -298,7 +359,25 @@ async fn repo_slug(rules: &[Rule], cwd: &str) -> String {
         .rsplit('/')
         .next()
         .unwrap_or_default();
-    canonical_repo(rules, base)
+    canonical(base)
+}
+
+/// What the distill hook calls `git_remote_url`, `classify` and `repo_slug` for: `(origin, repo)`
+/// of a cwd. Each step reads `boring.json` again, as the Python helpers each do.
+pub(crate) async fn origin_and_repo(env: &Env, cwd: &str, stderr: &mut String) -> (String, String) {
+    let remote = git_remote_url(cwd).await;
+    let origin = if cwd.is_empty() {
+        "personal".to_owned()
+    } else {
+        classify(
+            &load_rules(env, stderr),
+            cwd,
+            Some(&remote).filter(|r| !r.is_empty()).map(String::as_str),
+        )
+    };
+    let mut canonical = |raw: &str| canonical_repo(&load_rules(env, stderr), raw);
+    let repo = repo_slug(&mut canonical, cwd).await;
+    (origin, repo)
 }
 
 /// `_fill_repo_table` — a session already running gets its cwd into the table, once.
@@ -316,7 +395,7 @@ pub async fn fill(env: &Env, cwd: &str, stderr: &mut String) {
         cwd,
         Some(&remote).filter(|r| !r.is_empty()).map(String::as_str),
     );
-    let repo = repo_slug(&rules, cwd).await;
+    let repo = repo_slug(&mut |raw| canonical_repo(&rules, raw), cwd).await;
     let mut result = write(env, cwd, &origin, &repo);
     if result.is_ok() {
         // A worktree or subfolder cwd also gets its main root's entry: subagent worktrees are born

@@ -201,6 +201,12 @@ def _locked(target, mode):
         yield None
     finally:
         try:
+            # The buffered write reaches the file inside the lock, not at close() after it: a prune
+            # that read the file in between truncated the row away (299 of 300 survived, 2026-12-11).
+            handle.flush()
+        except (OSError, ValueError):
+            pass
+        try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except (OSError, ValueError):
             pass

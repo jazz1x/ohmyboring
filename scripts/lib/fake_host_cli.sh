@@ -46,6 +46,9 @@ SH
     chmod +x "$1"
 }
 
+# doctor-probe uptake-sensitivity | uptake-pipeline | uptake-self-check — the three scorer checks'
+# blind, contaminated, crashed and unknown answers, picked by DOCTOR_UPTAKE_* (unset: the real probe
+# reads the fixture's own ledger).
 # Two answers a POSIX fixture cannot produce from files, scripted by env after a head script's own
 # lines (so a crash scene's `exit 101` still comes first):
 #   doctor-probe midpoint — the engine's event feed is not here; DOCTOR_MIDPOINT_RC picks the exit
@@ -59,6 +62,33 @@ CANNED_PROBES='case "${1:-} ${2:-}" in
     [ "${DOCTOR_MIDPOINT_RC:-5}" = 3 ] && echo "[midpoint] fake shortfall"
     [ "${DOCTOR_MIDPOINT_RC:-5}" = 2 ] && echo "[uptake-verdict] fake engine unreachable"
     exit "${DOCTOR_MIDPOINT_RC:-5}" ;;
+  "doctor-probe uptake-sensitivity")
+    [ "${DOCTOR_UPTAKE_BLIND:-0}" = 1 ] && {
+      echo "uptake_sensitivity=blind rows=12 reason=a phrase was handed back and not counted"
+      exit 1
+    } ;;
+  "doctor-probe uptake-pipeline")
+    [ "${DOCTOR_UPTAKE_PIPELINE_BLIND:-0}" = 1 ] && {
+      echo "uptake_pipeline_probe=blind reason=a.jsonl read back with no turn markers at all"
+      exit 1
+    }
+    [ "${DOCTOR_UPTAKE_PIPELINE_UNKNOWN:-0}" = 1 ] && {
+      echo "uptake_pipeline_probe=unknown reason=no_ledger_session_has_a_transcript"
+      exit 0
+    } ;;
+  "doctor-probe uptake-self-check")
+    [ "${DOCTOR_UPTAKE_CONTAMINATED:-0}" = 1 ] && {
+      echo "uptake_self_check=contaminated cross=40/100 rate=0.4000 treatment=45/100"
+      exit 1
+    }
+    [ "${DOCTOR_UPTAKE_SELF_CRASH:-0}" = 1 ] && {
+      echo "thread main panicked at uptake_probe.rs: simulated" >&2
+      exit 101
+    }
+    [ "${DOCTOR_UPTAKE_SELF_UNKNOWN:-0}" = 1 ] && {
+      echo "uptake_self_check=unknown cross=0/0 reason=too_few_sessions_or_transcripts"
+      exit 0
+    } ;;
   "doctor-probe duplicate-injections")
     tail="in_window_duplicates=2 in_window_rows=98 in_window_sessions=1 out_of_window_duplicates=0 out_of_window_rows=0 oldest_out=- since=2026-09-18 until=2026-10-02"
     case "${DOCTOR_LEDGER:-}" in
