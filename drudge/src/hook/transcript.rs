@@ -4,15 +4,14 @@
 //! The Python reader is the reference: same turns, same `[tool]` lines, same 200-character cut.
 //! One difference is intended (C-PORT-S8-1 W4): a line or block Python dies on — a row that is not
 //! an object, a `message` that is a string, a text block whose `text` is null, a Bash `command`
-//! that is not text — is skipped and counted, so one unreadable row no longer costs the session.
-//! Every other shape Python raises on is still a [`Crash`].
+//! that is not text, a `NaN` or `Infinity` in the line — is skipped and counted, so one unreadable
+//! row no longer costs the session. Every other shape Python raises on is still a [`Crash`].
 
 use super::pyfmt::{py_prefix, py_repr_value, strip, truthy};
 use super::{Crash, Env, HARNESS_PREFIXES, env_int};
 use chrono::{Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 /// What a read produced: the text and how many unreadable lines were left out of it.
@@ -228,68 +227,32 @@ fn parse_iso(text: &str) -> Option<(NaiveDateTime, Option<i64>)> {
     Some((naive, offset))
 }
 
-/// `json.loads(line)`: Python also takes `NaN` and `Infinity`, which serde refuses; those are read
-/// as null so the rest of the row is not lost with them.
+/// One line of a JSON-lines file, read.
+pub(crate) enum Json {
+    Value(Value),
+    /// Not JSON at all, a torn write: Python skips it without a word and so does this.
+    Torn,
+    /// Carries `NaN`, `Infinity` or `-Infinity` outside a string. Python's `json` takes those and
+    /// standard JSON does not; no writer of these files writes them, so the line is an unreadable
+    /// one (C-PORT-S8-1 12-13): the caller leaves it out and counts it.
+    Nonstandard,
+}
+
+/// `json.loads(line)` as far as standard JSON goes.
+pub(crate) fn read_json(line: &str) -> Json {
+    match serde_json::from_str::<Value>(line) {
+        Ok(v) => Json::Value(v),
+        Err(_) if crate::ledger_probe::has_nonfinite_literal(line) => Json::Nonstandard,
+        Err(_) => Json::Torn,
+    }
+}
+
+/// [`read_json`] for a caller that has no use for telling the two failures apart.
 pub(crate) fn parse_line(line: &str) -> Option<Value> {
-    if let Ok(v) = serde_json::from_str::<Value>(line) {
-        return Some(v);
+    match read_json(line) {
+        Json::Value(v) => Some(v),
+        Json::Torn | Json::Nonstandard => None,
     }
-    if !crate::ledger_probe::has_nonfinite_literal(line) {
-        return None;
-    }
-    serde_json::from_str::<Value>(&null_nonfinite(line, false)).ok()
-}
-
-/// [`parse_line`] for a transcript row, where `NaN`, `Infinity` and `-Infinity` stay visible as
-/// a marker object that [`super::pyfmt`] prints the way Python prints the float (`nan`, `inf`,
-/// `-inf`) instead of `None`.
-pub(crate) fn parse_transcript_line(line: &str) -> Option<Value> {
-    if let Ok(v) = serde_json::from_str::<Value>(line) {
-        return Some(v);
-    }
-    if !crate::ledger_probe::has_nonfinite_literal(line) {
-        return None;
-    }
-    serde_json::from_str::<Value>(&null_nonfinite(line, true)).ok()
-}
-
-fn null_nonfinite(line: &str, marked: bool) -> String {
-    let put = |out: &mut String, shown: &str| {
-        if marked {
-            let _ = write!(out, "{{\"{}\":\"{shown}\"}}", super::pyfmt::NONFINITE_KEY);
-        } else {
-            out.push_str("null");
-        }
-    };
-    let mut out = String::with_capacity(line.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut rest = line;
-    while let Some(c) = rest.chars().next() {
-        if in_string {
-            in_string = c != '"' || escaped;
-            escaped = c == '\\' && !escaped;
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-            rest = &rest[1..];
-        } else if let Some(tail) = rest.strip_prefix("NaN") {
-            put(&mut out, "nan");
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("-Infinity") {
-            put(&mut out, "-inf");
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("Infinity") {
-            put(&mut out, "inf");
-            rest = tail;
-        } else {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-    out
 }
 
 /// The lines of a transcript file as Python's text mode yields them (`\r\n` and `\r` are line
@@ -453,8 +416,13 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
     for line in read_lines(path)? {
-        let Some(row) = parse_transcript_line(&line) else {
-            continue;
+        let row = match read_json(&line) {
+            Json::Value(row) => row,
+            Json::Torn => continue,
+            Json::Nonstandard => {
+                skipped_lines += 1;
+                continue;
+            }
         };
         let Value::Object(obj) = row else {
             skipped_lines += 1;
@@ -690,9 +658,15 @@ fn codex_signature(name: &str, arguments: Option<&Value>) -> Result<String, Cras
 pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     let cap = tool_arg_chars(env, "CODEX_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
+    let mut skipped_lines = 0usize;
     for line in read_lines(path)? {
-        let Some(row) = parse_transcript_line(&line) else {
-            continue;
+        let row = match read_json(&line) {
+            Json::Value(row) => row,
+            Json::Torn => continue,
+            Json::Nonstandard => {
+                skipped_lines += 1;
+                continue;
+            }
         };
         let Value::Object(obj) = row else {
             return crash("AttributeError: row has no attribute 'get'");
@@ -760,7 +734,7 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     }
     Ok(Read {
         text: out.join("\n"),
-        skipped_lines: 0,
+        skipped_lines,
     })
 }
 
@@ -809,11 +783,18 @@ mod tests {
     }
 
     #[test]
-    fn nan_in_a_row_does_not_lose_the_row() {
-        let row = parse_line(r#"{"a": NaN, "text": "NaN stays"}"#);
-        assert_eq!(
-            row.and_then(|v| v.get("text").cloned()),
-            Some(Value::String("NaN stays".to_owned()))
-        );
+    fn a_nonstandard_number_makes_the_line_unreadable_but_a_word_in_a_string_does_not() {
+        for line in [
+            r#"{"a": NaN}"#,
+            r#"{"a": Infinity}"#,
+            r#"{"a": -Infinity, "text": "x"}"#,
+        ] {
+            assert!(matches!(read_json(line), Json::Nonstandard), "{line}");
+        }
+        assert!(matches!(
+            read_json(r#"{"text": "NaN Infinity"}"#),
+            Json::Value(_)
+        ));
+        assert!(matches!(read_json("{torn"), Json::Torn));
     }
 }

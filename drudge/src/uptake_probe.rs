@@ -4,12 +4,12 @@
 //!
 //! Each prints one line and exits 0, or 1 when the check ran and failed. A check that could not run
 //! is `unknown` and exits 0, exactly as Python does; the doctor reads anything else as "cannot
-//! measure". A ledger row of a shape Python raises on is a crash here too: nothing on stdout, exit 1.
+//! measure". A ledger row or hit outside the schema its writers use is left out, counted on
+//! stderr, and costs the probe nothing: the exit code never says "blind" because of it.
 
 use crate::hook::transcript::{self, format_of};
-use crate::hook::uptake::{self, rows_by_session};
+use crate::hook::uptake::{self, Record, Skipped, rows_by_session};
 use crate::hook::{Crash, Env, Outcome, ledger};
-use serde_json::Value;
 use std::collections::HashMap;
 
 fn crashed(c: &Crash) -> Outcome {
@@ -32,57 +32,64 @@ fn ledger_arg(env: &Env, ledger_path: Option<&str>) -> String {
     ledger_path.map_or_else(|| ledger::path(env), str::to_owned)
 }
 
-fn ts_of(row: &Value) -> Result<f64, Crash> {
-    match row.get("ts") {
-        None | Some(Value::Null) => Ok(0.0),
-        Some(Value::Number(n)) => Ok(n.as_f64().unwrap_or(0.0)),
-        Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
-        Some(v) if !crate::hook::pyfmt::truthy(v) => Ok(0.0),
-        Some(_) => Err(Crash("TypeError: ts is not a number".to_owned())),
+/// `outcome`, with the one stderr line that says what the ledger read left out.
+fn noted(mut outcome: Outcome, skipped: Skipped) -> Outcome {
+    if let Some(note) = skipped.line("doctor-probe") {
+        outcome.stderr.push_str(&note);
+        outcome.stderr.push('\n');
     }
+    outcome
+}
+
+fn ts_of(row: &Record) -> f64 {
+    row.ts
+        .as_ref()
+        .and_then(serde_json::Number::as_f64)
+        .unwrap_or(0.0)
 }
 
 /// The session whose newest row is newest; the first one on a tie, as Python's `max` keeps it.
-fn newest_session(by_session: &[(String, Vec<Value>)]) -> Result<&Vec<Value>, Crash> {
-    let mut best: Option<(&Vec<Value>, f64)> = None;
+fn newest_session(by_session: &[(String, Vec<Record>)]) -> Option<&Vec<Record>> {
+    let mut best: Option<(&Vec<Record>, f64)> = None;
     for (_, rows) in by_session {
-        let mut top = f64::NEG_INFINITY;
-        for r in rows {
-            top = top.max(ts_of(r)?);
-        }
+        let top = rows.iter().map(ts_of).fold(f64::NEG_INFINITY, f64::max);
         if best.is_none_or(|(_, b)| top > b) {
             best = Some((rows, top));
         }
     }
     best.map(|(rows, _)| rows)
-        .ok_or_else(|| Crash("ValueError: max() of an empty sequence".to_owned()))
 }
 
 /// `uptake_core._probe_main`.
 #[must_use]
 pub fn sensitivity(env: &Env, ledger_path: Option<&str>) -> Outcome {
-    let by_session = match rows_by_session(&ledger_arg(env, ledger_path)) {
+    let (by_session, skipped) = match rows_by_session(&ledger_arg(env, ledger_path)) {
         Ok(found) => found.unwrap_or_default(),
         Err(c) => return crashed(&c),
     };
-    if by_session.is_empty() {
-        return line("uptake_sensitivity=unknown reason=empty_ledger", 0);
-    }
-    let probed = newest_session(&by_session).and_then(|newest| {
-        let (ok, reason) = uptake::sensitivity_probe(newest)?;
-        Ok((newest.len(), ok, reason))
-    });
-    match probed {
+    let Some(newest) = newest_session(&by_session) else {
+        return noted(
+            line("uptake_sensitivity=unknown reason=empty_ledger", 0),
+            skipped,
+        );
+    };
+    match uptake::sensitivity_probe(newest) {
         Err(c) => crashed(&c),
-        Ok((rows, ok, reason)) => {
+        Ok((ok, reason)) => {
             let state = match ok {
                 Some(true) => "ok",
                 Some(false) => "blind",
                 None => "unknown",
             };
-            line(
-                format!("uptake_sensitivity={state} rows={rows} reason={reason}"),
-                i32::from(ok == Some(false)),
+            noted(
+                line(
+                    format!(
+                        "uptake_sensitivity={state} rows={} reason={reason}",
+                        newest.len()
+                    ),
+                    i32::from(ok == Some(false)),
+                ),
+                skipped,
             )
         }
     }
@@ -121,7 +128,7 @@ pub fn transcript_index(env: &Env) -> HashMap<String, String> {
 /// `uptake_core._self_check_main`.
 #[must_use]
 pub fn self_check(env: &Env, ledger_path: Option<&str>) -> Outcome {
-    let by_session = match rows_by_session(&ledger_arg(env, ledger_path)) {
+    let (by_session, skipped) = match rows_by_session(&ledger_arg(env, ledger_path)) {
         Ok(found) => found.unwrap_or_default(),
         Err(c) => return crashed(&c),
     };
@@ -151,9 +158,12 @@ pub fn self_check(env: &Env, ledger_path: Option<&str>) -> Outcome {
         Err(c) => return crashed(&c),
     };
     if total == 0 {
-        return line(
-            "uptake_self_check=unknown cross=0/0 reason=too_few_sessions_or_transcripts",
-            0,
+        return noted(
+            line(
+                "uptake_self_check=unknown cross=0/0 reason=too_few_sessions_or_transcripts",
+                0,
+            ),
+            skipped,
         );
     }
     #[allow(clippy::cast_precision_loss)]
@@ -166,37 +176,34 @@ pub fn self_check(env: &Env, ledger_path: Option<&str>) -> Outcome {
         Some(false) => "contaminated",
         None => "unknown",
     };
-    line(
-        format!(
-            "uptake_self_check={state} cross={used}/{total} rate={rate:.4} treatment={t_used}/{t_total}"
+    noted(
+        line(
+            format!(
+                "uptake_self_check={state} cross={used}/{total} rate={rate:.4} treatment={t_used}/{t_total}"
+            ),
+            i32::from(ok == Some(false)),
         ),
-        i32::from(ok == Some(false)),
+        skipped,
     )
 }
 
 /// `uptake_core._pipeline_probe_main`.
 #[must_use]
 pub fn pipeline(env: &Env, ledger_path: Option<&str>) -> Outcome {
-    let rows = match uptake::all_rows(&ledger_arg(env, ledger_path)) {
-        Ok(Some(rows)) => rows,
+    let (rows, skipped) = match uptake::all_rows(&ledger_arg(env, ledger_path)) {
+        Ok(Some(found)) => found,
         Ok(None) => return line("uptake_pipeline_probe=unknown reason=no_ledger", 0),
         Err(c) => return crashed(&c),
     };
     if rows.is_empty() {
-        return line("uptake_pipeline_probe=unknown reason=empty_ledger", 0);
+        return noted(
+            line("uptake_pipeline_probe=unknown reason=empty_ledger", 0),
+            skipped,
+        );
     }
     let index = transcript_index(env);
     for record in rows.iter().rev() {
-        let Some(obj) = record.as_object() else {
-            return crashed(&Crash(
-                "AttributeError: row has no attribute 'get'".to_owned(),
-            ));
-        };
-        let Some(path) = obj
-            .get("session_id")
-            .and_then(Value::as_str)
-            .and_then(|sid| index.get(sid))
-        else {
+        let Some(path) = index.get(&record.session_id) else {
             continue;
         };
         let (ok, reason) = match uptake::pipeline_probe(env, std::slice::from_ref(record), path) {
@@ -205,13 +212,19 @@ pub fn pipeline(env: &Env, ledger_path: Option<&str>) -> Outcome {
         };
         let Some(ok) = ok else { continue };
         let state = if ok { "ok" } else { "blind" };
-        return line(
-            format!("uptake_pipeline_probe={state} reason={reason}"),
-            i32::from(!ok),
+        return noted(
+            line(
+                format!("uptake_pipeline_probe={state} reason={reason}"),
+                i32::from(!ok),
+            ),
+            skipped,
         );
     }
-    line(
-        "uptake_pipeline_probe=unknown reason=no_ledger_session_has_a_transcript",
-        0,
+    noted(
+        line(
+            "uptake_pipeline_probe=unknown reason=no_ledger_session_has_a_transcript",
+            0,
+        ),
+        skipped,
     )
 }

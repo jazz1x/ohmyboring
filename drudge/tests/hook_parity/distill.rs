@@ -333,7 +333,6 @@ fn scenes() -> Vec<Scene> {
                 ledger_row("s-aged-but-resumed", now() - 20.0 * 86400.0, &["wiki-1900.md"]),
                 ledger_row("s-aged-but-resumed", now() - 1.0 * 86400.0, &["wiki-1900.md"]),
             ]),
-        scene("ledger_row_not_an_object").ledger(vec!["[1]".to_owned(), fresh()]),
         scene("ledger_garbage_lines_are_skipped")
             .rows(used.clone())
             .ledger(vec!["{oops".to_owned(), String::new(), "   ".to_owned(), fresh()]),
@@ -517,9 +516,9 @@ fn scoring_scenes() -> Vec<Scene> {
             json!({"session_id": null, "ts": 1.0}).to_string(),
             row(),
         ]),
-        scene("prune_numeric_session_id").ledger(vec![
-            json!({"session_id": 7, "ts": aged}).to_string(),
-            json!({"session_id": "7", "ts": now()}).to_string(),
+        scene("prune_digit_session_ids_stay_text").ledger(vec![
+            json!({"session_id": "7", "ts": aged}).to_string(),
+            json!({"session_id": "70", "ts": now()}).to_string(),
             row(),
         ]),
         scene("prune_no_final_newline").ledger_raw(&format!(
@@ -940,7 +939,7 @@ async fn rust_scoring_and_pruning_answer_like_the_python_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn korean_forms_long_hit_lists_and_ledger_rows_of_odd_types_answer_like_python() {
+async fn korean_forms_and_long_hit_lists_answer_like_python() {
     let row = || two_hit_row("s-main", now() - 100.0);
     let said =
         |name: &'static str, text: String| scene(name).rows(using_rows(&text)).ledger(vec![row()]);
@@ -960,27 +959,6 @@ async fn korean_forms_long_hit_lists_and_ledger_rows_of_odd_types_answer_like_py
             json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
                    "hits": (0..60).map(|i| json!({"src": format!("wiki-{}.md", 3000 + i), "path": format!("/vault/wiki/wiki-{}.md", 3000 + i), "phrases": []})).collect::<Vec<_>>(),
                    "controls": []}).to_string()]),
-        scene("v_phrases_null").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
-            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
-                   "hits": [{"src": "a.md", "path": "/v/a.md", "phrases": [null, PHRASE]}], "controls": []}).to_string()]),
-        scene("v_prompt_words_string").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
-            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": "how do",
-                   "hits": [hit("wiki-1603.md")], "controls": []}).to_string()]),
-        scene("v_prompt_words_bad_no_hits").ledger(vec![
-            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": [1], "hits": []}).to_string()]),
-        scene("v_path_int").rows(using_rows(&format!("we do {PHRASE} now"))).ledger(vec![
-            json!({"session_id": "s-main", "ts": now() - 100.0, "prompt_words": ["x"],
-                   "hits": [{"src": "a.md", "path": 5, "phrases": [PHRASE]}], "controls": []}).to_string()]),
-        scene("v_neg_infinity_row").rows({
-            let mut r = long_rows();
-            r.push(r#"{"type":"user","timestamp":"2026-12-01T10:02:00Z","x":-Infinity,"message":{"role":"user","content":"NEGINF_MARKER words here"}}"#.to_owned());
-            r
-        }),
-        scene("v_nan_in_todo_status").rows({
-            let mut r = long_rows();
-            r.push(r#"{"type":"assistant","timestamp":"2026-12-01T10:02:00Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"TodoWrite","input":{"todos":[{"status":NaN,"content":"c"}]}}]}}"#.to_owned());
-            r
-        }),
     ];
     check(all).await;
 }
@@ -1211,6 +1189,364 @@ async fn the_queue_file_is_replaced_by_a_rename_not_rewritten_in_place() {
             left,
             ["s-main.json"],
             "{who}: no temporary file is left behind"
+        );
+    }
+}
+
+/// Both hooks on one scene; only Rust's side is asserted by the tests below, Python's is printed
+/// for the "old Python error" table.
+async fn rust_side(
+    scene: &Scene,
+    engine: &Engine,
+    door: &str,
+    dead: &str,
+    work: &Path,
+) -> (Out, Out) {
+    let (py, rs) = both(scene, engine, door, dead, work).await;
+    println!(
+        "PYTHON {:34} exit {} measurement lost {} queued {}",
+        scene.name,
+        py.code,
+        py.stderr.contains("uptake measurement failed"),
+        py.files.keys().any(|k| k.starts_with("queue/"))
+    );
+    (py, rs)
+}
+
+/// The counts of the `injection_uptake` event: total prompts, total hits, used hits.
+fn scored(out: &Out) -> Option<(i64, i64, i64)> {
+    let (_, body) = out
+        .requests
+        .iter()
+        .find(|(path, body)| path == "/events" && body["event"] == "injection_uptake")?;
+    let n = |key: &str| body[key].as_i64().unwrap();
+    Some((n("total_prompts"), n("total_hits"), n("used_hits")))
+}
+
+fn left_out_line(records: usize, hits: usize) -> String {
+    format!(
+        "[distill-session] ledger: left out {records} record(s) and {hits} hit(s) outside the schema the writers use"
+    )
+}
+
+/// The lines as the file holds them.
+fn file_of<'a>(lines: impl IntoIterator<Item = &'a String>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+/// The ledger after the hook: only the lines that name `s-main` as text are gone.
+fn ledger_without_the_session(lines: &[String]) -> String {
+    file_of(lines.iter().filter(|l| {
+        serde_json::from_str::<Value>(l)
+            .ok()
+            .and_then(|v| {
+                v.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            != Some("s-main")
+    }))
+}
+
+/// One case of the schema-boundary test: its name, the ledger lines, what the hook left out
+/// (records, hits) and what it scored (prompts, hits, used hits).
+type Boundary = (
+    &'static str,
+    Vec<String>,
+    Option<(usize, usize)>,
+    Option<(i64, i64, i64)>,
+);
+
+/// C-PORT-S8-1 12-13: a ledger row or hit that the writers never write (`ledger.rs`,
+/// `uptake_core.injection_record`) is left out of the scoring, the rest of the ledger is scored,
+/// the hook says how many it left out on stderr, and the session still queues. Python mostly
+/// loses the whole measurement on these rows (printed as PYTHON lines, not asserted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_and_hits_outside_the_writers_schema_are_left_out_and_counted() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let ts = || now() - 60.0;
+    let good = || ledger_row("s-main", now() - 50.0, &["wiki-1603.md"]);
+    let record = |hits: Value, prompt_words: Value| {
+        json!({"session_id": "s-main", "ts": ts(), "prompt_words": prompt_words,
+               "hits": hits, "controls": []})
+        .to_string()
+    };
+    let one_hit = || json!([hit("wiki-1603.md")]);
+    let with_bad_hit = |bad: Value| record(json!([bad, hit("wiki-1603.md")]), json!(["x"]));
+    let cases: Vec<Boundary> = vec![
+        ("control_clean", vec![good()], None, Some((1, 1, 1))),
+        (
+            "record_prompt_words_is_text",
+            vec![record(one_hit(), json!("how do")), good()],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "record_prompt_words_has_a_number",
+            vec![record(one_hit(), json!([1, "x"])), good()],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "record_hits_is_text",
+            vec![record(json!("wiki-1603.md"), json!(["x"])), good()],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "record_hits_is_null",
+            vec![record(Value::Null, json!(["x"])), good()],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "record_ts_is_text",
+            vec![
+                json!({"session_id": "s-main", "ts": "now", "prompt_words": [], "hits": one_hit()})
+                    .to_string(),
+                good(),
+            ],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "every_record_is_left_out",
+            vec![record(one_hit(), json!("how do"))],
+            Some((1, 0)),
+            None,
+        ),
+        (
+            "hit_phrase_is_null",
+            vec![with_bad_hit(
+                json!({"src": "a.md", "path": "/v/a.md", "phrases": [null, PHRASE]}),
+            )],
+            Some((0, 1)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "hit_phrase_is_a_number",
+            vec![with_bad_hit(
+                json!({"src": "a.md", "path": "/v/a.md", "phrases": [5]}),
+            )],
+            Some((0, 1)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "hit_path_is_a_number",
+            vec![with_bad_hit(
+                json!({"src": "a.md", "path": 5, "phrases": [PHRASE]}),
+            )],
+            Some((0, 1)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "hit_is_text",
+            vec![with_bad_hit(json!("wiki-9.md"))],
+            Some((0, 1)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "hit_has_no_source",
+            vec![with_bad_hit(json!({"path": "/v/a.md", "phrases": [PHRASE]}))],
+            Some((0, 1)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "a_hit_without_a_path_is_an_old_row_not_a_bad_one",
+            vec![record(
+                json!([{"src": "wiki-1603.md", "phrases": [PHRASE]}]),
+                json!(["x"]),
+            )],
+            None,
+            Some((1, 1, 1)),
+        ),
+        (
+            "row_is_a_list",
+            vec!["[1]".to_owned(), good()],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "row_has_nan",
+            vec![
+                r#"{"session_id": "s-main", "ts": NaN, "prompt_words": [], "hits": []}"#.to_owned(),
+                good(),
+            ],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "row_has_negative_infinity_in_a_hit",
+            vec![
+                r#"{"session_id": "s-main", "ts": 1.0, "prompt_words": [], "hits": [{"src": "a.md", "phrases": [], "n": -Infinity}]}"#.to_owned(),
+                good(),
+            ],
+            Some((1, 0)),
+            Some((1, 1, 1)),
+        ),
+        (
+            "a_record_and_a_hit_together",
+            vec![
+                record(one_hit(), json!("how do")),
+                with_bad_hit(json!({"src": "a.md", "path": 5, "phrases": [PHRASE]})),
+                good(),
+            ],
+            Some((1, 1)),
+            Some((2, 2, 2)),
+        ),
+    ];
+    assert!(cases.len() >= 15);
+    let mut failures = Vec::new();
+    for (name, ledger, left, want) in cases {
+        let s = scene(name)
+            .rows(using_rows(&format!("we do {PHRASE} now")))
+            .ledger(ledger.clone());
+        let (_, rs) = rust_side(&s, &engine, &door, &dead, work.path()).await;
+        let mut problems = Vec::new();
+        if rs.code != 0 {
+            problems.push(format!("exit {}", rs.code));
+        }
+        let said: Vec<&str> = rs
+            .stderr
+            .lines()
+            .filter(|l| l.contains("] ledger:"))
+            .collect();
+        let wanted = left.map(|(r, h)| left_out_line(r, h));
+        if said != wanted.iter().map(String::as_str).collect::<Vec<_>>() {
+            problems.push(format!("stderr says {said:?}, wanted {wanted:?}"));
+        }
+        if scored(&rs) != want {
+            problems.push(format!("scored {:?}, wanted {want:?}", scored(&rs)));
+        }
+        if !rs.files.keys().any(|k| k.starts_with("queue/")) {
+            problems.push("the session was not queued".to_owned());
+        }
+        // A session with nothing to score is not pruned (Python's `if not records: return` too):
+        // its rows leave with their age.
+        let expected = if want.is_some() {
+            ledger_without_the_session(&ledger)
+        } else {
+            file_of(&ledger)
+        };
+        if rs.ledger.as_deref() != Some(expected.as_str()) {
+            problems.push(format!(
+                "ledger after the prune: {:?}, wanted {expected:?}",
+                rs.ledger
+            ));
+        }
+        if !problems.is_empty() {
+            failures.push(format!("{name}: {}", problems.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The prune looks at age and session and nothing else: what the scorer cannot read stays in the
+/// file byte for byte, and an out-of-schema row of an old session still ages out with its session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_prune_keeps_rows_it_cannot_read_and_ages_out_by_age_alone() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let aged = now() - 20.0 * 86400.0;
+    let young_bad =
+        json!({"session_id": "s-other", "ts": now() - 5.0, "prompt_words": "x", "hits": "y"})
+            .to_string();
+    let aged_bad =
+        json!({"session_id": "s-aged", "ts": aged, "prompt_words": "x", "hits": "y"}).to_string();
+    let numeric_session = json!({"session_id": 7, "ts": aged}).to_string();
+    let nan_row =
+        r#"{"session_id": "s-nan", "ts": NaN, "prompt_words": [], "hits": []}"#.to_owned();
+    let own_nan_row =
+        r#"{"session_id": "s-main", "ts": NaN, "prompt_words": [], "hits": []}"#.to_owned();
+    let ledger = vec![
+        young_bad.clone(),
+        aged_bad,
+        numeric_session.clone(),
+        "[1]".to_owned(),
+        nan_row.clone(),
+        own_nan_row.clone(),
+        "{torn".to_owned(),
+        ledger_row("s-main", now() - 50.0, &["wiki-1603.md"]),
+    ];
+    let s = scene("prune_keeps_unreadable")
+        .rows(using_rows(&format!("we do {PHRASE} now")))
+        .ledger(ledger);
+    let (_, rs) = rust_side(&s, &engine, &door, &dead, work.path()).await;
+    assert_eq!(rs.code, 0, "{}", rs.stderr);
+    let kept = [
+        young_bad,
+        numeric_session,
+        "[1]".to_owned(),
+        nan_row,
+        own_nan_row,
+        "{torn".to_owned(),
+    ];
+    let want = file_of(&kept);
+    assert_eq!(rs.ledger.as_deref(), Some(want.as_str()));
+    let unreported = rs
+        .requests
+        .iter()
+        .find(|(_, body)| body["event"] == "injection_unreported")
+        .map(|(_, body)| (body["aged_sessions"].clone(), body["aged_rows"].clone()));
+    assert_eq!(unreported, Some((json!(1), json!(1))));
+}
+
+/// 12-13: a transcript line with `NaN`, `Infinity` or `-Infinity` is an unreadable line, like the
+/// four shapes above: Rust leaves it out, says so, and queues the rest. Python reads those numbers
+/// and goes on (a field it never looks at, a TodoWrite status printed as `nan`) or dies on them
+/// (`"message": NaN`); that is printed, not asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transcript_line_with_a_nonstandard_number_is_unreadable_in_rust() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let stamp = "2026-12-01T10:01:45Z";
+    let clean = scene("nonstandard_clean");
+    let (_, clean_rs) = rust_side(&clean, &engine, &door, &dead, work.path()).await;
+    let shapes: Vec<(&'static str, String)> = vec![
+        (
+            "message_is_nan",
+            format!(r#"{{"type":"user","timestamp":"{stamp}","message":NaN}}"#),
+        ),
+        (
+            "unrelated_field_is_negative_infinity",
+            format!(
+                r#"{{"type":"user","timestamp":"{stamp}","x":-Infinity,"message":{{"role":"user","content":"words in a row that is left out"}}}}"#
+            ),
+        ),
+        (
+            "unrelated_field_is_infinity",
+            format!(r#"{{"type":"user","timestamp":"{stamp}","x":Infinity}}"#),
+        ),
+        (
+            "todo_status_is_nan",
+            format!(
+                r#"{{"type":"assistant","timestamp":"{stamp}","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"TodoWrite","input":{{"todos":[{{"status":NaN,"content":"c"}}]}}}}]}}}}"#
+            ),
+        ),
+    ];
+    for (name, bad) in shapes {
+        let mut rows = long_rows();
+        rows.insert(2, bad);
+        let broken = scene(Box::leak(format!("nonstandard_{name}").into_boxed_str())).rows(rows);
+        let (_, rs) = rust_side(&broken, &engine, &door, &dead, work.path()).await;
+        assert_eq!(rs.code, 0, "{name}: {}", rs.stderr);
+        assert!(
+            rs.stderr
+                .contains("[omb-distill] skipped 1 unreadable transcript line(s)"),
+            "{name}: {:?}",
+            rs.stderr
+        );
+        assert_eq!(
+            masked_files(&rs.files),
+            masked_files(&clean_rs.files),
+            "{name}: the queue is the session without that line"
         );
     }
 }

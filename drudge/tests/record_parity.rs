@@ -299,8 +299,8 @@ fn index_by_stem() -> BTreeMap<String, String> {
 }
 
 /// Python's value for a pair, as the same JSON shape Rust builds below.
-fn rust_value(env: &Env, sid: &str, text_path: &str) -> Option<Value> {
-    let records = uptake::load_records(env, sid).ok()?;
+fn rust_value(env: &Env, sid: &str, text_path: &str) -> Option<(Value, uptake::Skipped)> {
+    let (records, skipped) = uptake::load_records(env, sid).ok()?;
     let fmt = transcript::format_of(text_path);
     let text = transcript::extract(text_path, fmt, env).ok()?.text;
     let u = uptake::session_uptake(&records, &text).ok()?;
@@ -312,7 +312,7 @@ fn rust_value(env: &Env, sid: &str, text_path: &str) -> Option<Value> {
         .map(|((k, p), r)| json!([k, p, r]))
         .collect();
     reasons.sort_by_key(ToString::to_string);
-    Some(json!({
+    let value = json!({
         "uptake": [u.used_hits, u.total_hits, u.used_prompts, u.total_prompts,
                    u.used_controls, u.total_controls, u.used_control_prompts],
         "used": c.used, "contested": c.contested,
@@ -320,7 +320,8 @@ fn rust_value(env: &Env, sid: &str, text_path: &str) -> Option<Value> {
         "reasons": reasons,
         "notes": notes.iter().map(|n| json!({"note": n.note, "used": n.used, "handed_ts": n.handed_ts})).collect::<Vec<_>>(),
         "handed": handed,
-    }))
+    });
+    Some((value, skipped))
 }
 
 #[test]
@@ -337,7 +338,7 @@ fn the_ledger_copy_scores_the_same_against_every_transcript() {
         ("BORING_INJECTION_LEDGER", copy.to_str().unwrap()),
         ("HOME", home().to_str().unwrap()),
     ]);
-    let rows = uptake::rows_by_session(copy.to_str().unwrap())
+    let (rows, ledger_skipped) = uptake::rows_by_session(copy.to_str().unwrap())
         .unwrap()
         .unwrap();
     let index = index_by_stem();
@@ -361,20 +362,38 @@ fn the_ledger_copy_scores_the_same_against_every_transcript() {
         &Value::Array(pairs.clone()),
     );
     assert_eq!(answers.len(), pairs.len());
+    // A pair where Rust left rows or hits out (outside the writers' schema) is not a difference
+    // of the scorer: it is counted on its own, by what Python did with the same rows.
     let mut different = Vec::new();
+    let (mut skipped_py_error, mut skipped_py_value) = (Vec::new(), Vec::new());
     for py in &answers {
         let sid = py["rows"].as_str().unwrap();
         let rust = rust_value(&env, sid, py["text"].as_str().unwrap());
-        if py.get("value") != rust.as_ref() {
+        let left_out = rust
+            .as_ref()
+            .is_some_and(|(_, skipped)| *skipped != uptake::Skipped::default());
+        if left_out {
+            if py.get("error").is_some() {
+                skipped_py_error.push(sid.to_owned());
+            } else {
+                skipped_py_value.push(sid.to_owned());
+            }
+        } else if py.get("value") != rust.as_ref().map(|(value, _)| value) {
             different.push(sid.to_owned());
         }
     }
     println!(
-        "LEDGER {} sessions in the copy, {} with a transcript, {} pairs scored, different {}",
+        "LEDGER {} sessions in the copy, {} with a transcript, {} pairs scored, different {}, \
+         rust left rows out and python raised {}, rust left rows out and python answered {}, \
+         lines left out of the whole copy {} record(s) {} hit(s)",
         rows.len(),
         with_text.len(),
         answers.len(),
-        different.len()
+        different.len(),
+        skipped_py_error.len(),
+        skipped_py_value.len(),
+        ledger_skipped.records,
+        ledger_skipped.hits,
     );
     assert!(different.is_empty(), "differing sessions: {different:?}");
 }

@@ -6,17 +6,23 @@
 //! `tests/doctor_probe.rs` can read the Python source and fail when the two drift apart — until
 //! the Python scorer is deleted there are two copies of the yardstick.
 //!
-//! A ledger row, hit or phrase of a shape Python would raise on is a [`Crash`], and the caller
-//! (`log_uptake_event`) stops at the same point Python's `except Exception` does.
+//! The ledger is read as its writers write it (`ledger::injection_record`,
+//! `uptake_core.injection_record`), by type, in one place: [`Record`] and [`Hit`]. A record whose
+//! own fields are of another type is left out of the scoring, and so is a hit whose fields are;
+//! both are counted ([`Skipped`]) and the caller says how many on stderr. Nothing here imitates
+//! what Python does with a value its writers never write (C-PORT-S8-1, owner 12-13): equal answers
+//! are asked for inside the writers' schema only. Pruning looks at age and session and nothing
+//! else, so what the scorer left out stays in the file byte for byte.
 
 use super::events;
 use super::ledger::{self, words};
-use super::pyfmt::{collapse, is_py_space, strip, truthy};
-use super::transcript::{is_read_failure, parse_line};
+use super::pyfmt::{collapse, is_py_space, strip};
+use super::transcript::{Json, is_read_failure, parse_line, read_json};
 use super::{Crash, Env, Outcome};
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Number, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::LazyLock;
@@ -190,64 +196,134 @@ pub fn source_names(src: &str) -> Result<Vec<String>, Crash> {
     Ok(vec![src])
 }
 
-fn object(v: &Value) -> Result<&Map<String, Value>, Crash> {
-    v.as_object()
-        .ok_or_else(|| Crash("AttributeError: object has no attribute 'get'".to_owned()))
+/// One injected note of a ledger row: `ledger::fingerprints`, `uptake_core._fingerprints`. The
+/// claim counts the writers also put there are not read.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Hit {
+    pub src: String,
+    /// Rows older than the field have none.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub phrases: Vec<String>,
 }
 
-/// `x.get(key) or []` where the value must be a list when it is truthy.
-fn list<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], Crash> {
-    match map.get(key) {
-        None => Ok(&[]),
-        Some(Value::Array(items)) => Ok(items),
-        Some(v) if !truthy(v) => Ok(&[]),
-        Some(_) => Err(Crash(format!("TypeError: {key} is not a list"))),
+/// One row of the ledger: `ledger::injection_record`, `uptake_core.injection_record`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub session_id: String,
+    pub ts: Option<Number>,
+    pub prompt_words: Vec<String>,
+    pub hits: Vec<Hit>,
+    pub controls: Vec<Hit>,
+}
+
+/// A row as the file has it, before its hits are read one by one: a bad hit must cost the hit,
+/// not the row.
+#[derive(Deserialize)]
+struct RawRecord {
+    session_id: String,
+    #[serde(default)]
+    ts: Option<Number>,
+    #[serde(default)]
+    prompt_words: Vec<String>,
+    #[serde(default)]
+    hits: Vec<Value>,
+    #[serde(default)]
+    controls: Vec<Value>,
+}
+
+/// What the scorer left out because the writers do not write it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Skipped {
+    /// Lines that are JSON (or would be, but for a `NaN`) and are not a record, and records with a
+    /// field of another type.
+    pub records: usize,
+    /// Hits with a field of another type, inside records that were kept.
+    pub hits: usize,
+}
+
+impl Skipped {
+    fn add(&mut self, other: Self) {
+        self.records += other.records;
+        self.hits += other.hits;
     }
-}
 
-/// `x.get(key) or ""` where a truthy value must be text.
-fn text_or_empty<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Crash> {
-    match map.get(key) {
-        None => Ok(""),
-        Some(Value::String(s)) => Ok(s),
-        Some(v) if !truthy(v) => Ok(""),
-        Some(_) => Err(Crash(format!("AttributeError: {key} is not text"))),
-    }
-}
-
-/// `_words(x)`'s input: `x or ""`, so a falsy value is no text and any other value must be text.
-fn text_value(v: &Value) -> Result<&str, Crash> {
-    match v {
-        Value::String(s) => Ok(s),
-        v if !truthy(v) => Ok(""),
-        _ => Err(Crash("AttributeError: phrase is not text".to_owned())),
-    }
-}
-
-fn strings(items: &[Value]) -> Result<Vec<&str>, Crash> {
-    items
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .ok_or_else(|| Crash("TypeError: expected str instance".to_owned()))
+    /// The one stderr line, or nothing when nothing was left out.
+    #[must_use]
+    pub fn line(self, tag: &str) -> Option<String> {
+        (self.records + self.hits > 0).then(|| {
+            format!(
+                "[{tag}] ledger: left out {} record(s) and {} hit(s) outside the schema the writers use",
+                self.records, self.hits
+            )
         })
-        .collect()
+    }
+}
+
+/// What reading one ledger line gave.
+enum Row {
+    Record(Record, Skipped),
+    /// A line that is not a record: counted.
+    Outside,
+    /// A torn write, as Python skips it, or a row of another session: not counted.
+    Ignored,
+}
+
+/// The boundary: a ledger line becomes a [`Record`] or is left out, and which is decided here and
+/// nowhere else. `session` limits the read to the rows that name that session.
+fn read_row(line: &str, session: Option<&str>) -> Row {
+    let value = match read_json(line) {
+        Json::Value(v) => v,
+        Json::Torn => return Row::Ignored,
+        Json::Nonstandard => return Row::Outside,
+    };
+    let Some(row) = value.as_object() else {
+        return Row::Outside;
+    };
+    if let Some(want) = session
+        && row.get("session_id").and_then(Value::as_str) != Some(want)
+    {
+        return Row::Ignored;
+    }
+    let Ok(raw) = serde_json::from_value::<RawRecord>(value) else {
+        return Row::Outside;
+    };
+    let mut skipped = Skipped::default();
+    let mut hits_of = |items: Vec<Value>| -> Vec<Hit> {
+        let mut kept = Vec::new();
+        for item in items {
+            match serde_json::from_value::<Hit>(item) {
+                Ok(hit) => kept.push(hit),
+                Err(_) => skipped.hits += 1,
+            }
+        }
+        kept
+    };
+    let hits = hits_of(raw.hits);
+    let controls = hits_of(raw.controls);
+    Row::Record(
+        Record {
+            session_id: raw.session_id,
+            ts: raw.ts,
+            prompt_words: raw.prompt_words,
+            hits,
+            controls,
+        },
+        skipped,
+    )
 }
 
 /// `uptake_core.hit_was_used` — the assistant echoed the hit's source name or one of its phrases,
 /// and the user had not already said it.
-fn hit_was_used(
-    hit: &Map<String, Value>,
-    assistant_padded: &str,
-    prompt_padded: &str,
-) -> Result<bool, Crash> {
-    for name in source_names(text_or_empty(hit, "src")?)? {
+fn hit_was_used(hit: &Hit, assistant_padded: &str, prompt_padded: &str) -> Result<bool, Crash> {
+    for name in source_names(&hit.src)? {
         if contains(assistant_padded, &name) && !contains(prompt_padded, &name) {
             return Ok(true);
         }
     }
-    for stored in list(hit, "phrases")? {
-        let phrase = words(text_value(stored)?).join(" ");
+    for stored in &hit.phrases {
+        let phrase = words(stored).join(" ");
         if contains(assistant_padded, &phrase) && !contains(prompt_padded, &phrase) {
             return Ok(true);
         }
@@ -255,69 +331,30 @@ fn hit_was_used(
     Ok(false)
 }
 
-/// `" ".join(record.get("prompt_words") or [])`, padded. Python joins what it is given: a list of
-/// text, the characters of a text, the keys of an object; it only looks when a hit is scored.
-fn prompt_blob(record: &Map<String, Value>) -> Result<String, Crash> {
-    let joined = match record.get("prompt_words") {
-        Some(Value::Array(items)) => strings(items)?.join(" "),
-        Some(Value::String(s)) => s.chars().map(String::from).collect::<Vec<_>>().join(" "),
-        Some(Value::Object(o)) => o.keys().map(String::as_str).collect::<Vec<_>>().join(" "),
-        Some(v) if truthy(v) => {
-            return Err(Crash("TypeError: can only join an iterable".to_owned()));
-        }
-        _ => String::new(),
-    };
-    Ok(padded(&joined))
+/// `" ".join(record["prompt_words"])`, padded.
+fn prompt_blob(record: &Record) -> String {
+    padded(&record.prompt_words.join(" "))
 }
 
-/// [`prompt_blob`], read on the first hit that needs it and not before.
-fn prompt_once<'a>(
-    slot: &'a mut Option<String>,
-    record: &Map<String, Value>,
-) -> Result<&'a str, Crash> {
-    if slot.is_none() {
-        *slot = Some(prompt_blob(record)?);
-    }
-    Ok(slot.as_deref().unwrap_or(""))
-}
-
-/// `set(record.get("prompt_words") or [])` as the probes use it: only text can equal a word.
-fn prompt_set(record: &Map<String, Value>) -> Result<HashSet<String>, Crash> {
-    let unhashable = || Crash("TypeError: unhashable type".to_owned());
-    match record.get("prompt_words") {
-        Some(Value::Array(items)) => {
-            let mut set = HashSet::new();
-            for item in items {
-                match item {
-                    Value::String(s) => {
-                        set.insert(s.clone());
-                    }
-                    Value::Array(_) | Value::Object(_) => return Err(unhashable()),
-                    _ => {}
-                }
-            }
-            Ok(set)
-        }
-        Some(Value::String(s)) => Ok(s.chars().map(String::from).collect()),
-        Some(Value::Object(o)) => Ok(o.keys().cloned().collect()),
-        Some(v) if truthy(v) => Err(Crash("TypeError: object is not iterable".to_owned())),
-        _ => Ok(HashSet::new()),
+/// The row [`sensitivity_probe`] and [`pipeline_probe`] ask the scorer about: one hit, no controls.
+fn probe_of(record: &Record, hit: &Hit) -> Record {
+    Record {
+        hits: vec![hit.clone()],
+        controls: Vec::new(),
+        ..record.clone()
     }
 }
 
 /// `uptake_core.session_uptake`.
-pub fn session_uptake(records: &[Value], transcript_text: &str) -> Result<Uptake, Crash> {
+pub fn session_uptake(records: &[Record], transcript_text: &str) -> Result<Uptake, Crash> {
     let assistant = padded(&words(&assistant_text(transcript_text)?).join(" "));
     let mut u = Uptake::default();
     for record in records {
-        let record = object(record)?;
-        let mut prompt = None;
-        let hits = list(record, "hits")?;
-        u.total_hits += i64::try_from(hits.len()).unwrap_or(i64::MAX);
+        let prompt = prompt_blob(record);
+        u.total_hits += i64::try_from(record.hits.len()).unwrap_or(i64::MAX);
         let mut used_here = 0;
-        for h in hits {
-            let blob = prompt_once(&mut prompt, record)?;
-            if hit_was_used(object(h)?, &assistant, blob)? {
+        for h in &record.hits {
+            if hit_was_used(h, &assistant, &prompt)? {
                 used_here += 1;
             }
         }
@@ -325,12 +362,10 @@ pub fn session_uptake(records: &[Value], transcript_text: &str) -> Result<Uptake
         if used_here > 0 {
             u.used_prompts += 1;
         }
-        let controls = list(record, "controls")?;
-        u.total_controls += i64::try_from(controls.len()).unwrap_or(i64::MAX);
+        u.total_controls += i64::try_from(record.controls.len()).unwrap_or(i64::MAX);
         let mut used_control_here = 0;
-        for c in controls {
-            let blob = prompt_once(&mut prompt, record)?;
-            if hit_was_used(object(c)?, &assistant, blob)? {
+        for c in &record.controls {
+            if hit_was_used(c, &assistant, &prompt)? {
                 used_control_here += 1;
             }
         }
@@ -367,8 +402,8 @@ fn argued_with(sentence: &str, names: &[String]) -> bool {
 /// notes the session was handed.
 fn replacements_named(
     sentence: &str,
-    path_by_name: &HashMap<String, Value>,
-) -> Result<Vec<(Value, Value)>, Crash> {
+    path_by_name: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>, Crash> {
     let mut out = Vec::new();
     for form in rx(&SUPERSEDES)? {
         for m in form.captures_iter(sentence) {
@@ -376,9 +411,9 @@ fn replacements_named(
             let newer = m.name("newer").and_then(|g| path_by_name.get(g.as_str()));
             let older = m.name("older").and_then(|g| path_by_name.get(g.as_str()));
             if let (Some(newer), Some(older)) = (newer, older)
-                && truthy(newer)
-                && truthy(older)
-                && !py_eq(newer, older)
+                && !newer.is_empty()
+                && !older.is_empty()
+                && newer != older
             {
                 out.push((newer.clone(), older.clone()));
             }
@@ -412,59 +447,19 @@ pub fn is_recorded_sentence(sentence: &str) -> Result<bool, Crash> {
 }
 
 /// `uptake_core.note_path`.
-///
-/// `hit.get("path") or f"/vault/wiki/{src}"`: any truthy path is the path, whatever it is.
-fn note_path(hit: &Map<String, Value>) -> Value {
-    match hit.get("path") {
-        Some(v) if truthy(v) => v.clone(),
-        _ => Value::String(format!(
-            "/vault/wiki/{}",
-            hit.get("src")
-                .map_or_else(String::new, super::pyfmt::py_str)
-        )),
-    }
-}
-
-/// `a == b` for two decoded values: numbers compare by value and `True` is `1`.
-fn py_eq(a: &Value, b: &Value) -> bool {
-    match (numeric(a), numeric(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
-    }
-}
-
-fn py_has(items: &[Value], v: &Value) -> bool {
-    items.iter().any(|i| py_eq(i, v))
-}
-
-fn py_type(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(n) if n.is_f64() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
-    }
-}
-
-/// A value used as a dict key: a list or an object is not hashable.
-fn path_key(v: &Value) -> Result<String, Crash> {
-    match v {
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(_) => Err(Crash("TypeError: unhashable type: 'list'".to_owned())),
-        Value::Object(_) => Err(Crash("TypeError: unhashable type: 'dict'".to_owned())),
-        other => Ok(other.to_string()),
+fn note_path(hit: &Hit) -> String {
+    match hit.path.as_deref() {
+        Some(path) if !path.is_empty() => path.to_owned(),
+        _ => format!("/vault/wiki/{}", hit.src),
     }
 }
 
 /// What a session did with the notes it was handed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Consumption {
-    pub used: Vec<Value>,
-    pub contested: Vec<Value>,
-    pub supersedes: Vec<(Value, Value)>,
+    pub used: Vec<String>,
+    pub contested: Vec<String>,
+    pub supersedes: Vec<(String, String)>,
     /// `(kind, note path)` → the assistant sentence that carried the mark.
     pub reasons: HashMap<(&'static str, String), String>,
 }
@@ -472,9 +467,9 @@ pub struct Consumption {
 fn echoing_sentences(
     raw: &[String],
     normalized: &[String],
-    hit: &Map<String, Value>,
+    hit: &Hit,
     names: &[String],
-) -> Result<Vec<String>, Crash> {
+) -> Vec<String> {
     let padded_normal: Vec<String> = normalized.iter().map(|s| padded(s)).collect();
     let by_name: Vec<String> = raw
         .iter()
@@ -483,22 +478,18 @@ fn echoing_sentences(
         .map(|(r, _)| reason_text(r))
         .collect();
     if !by_name.is_empty() {
-        return Ok(by_name);
+        return by_name;
     }
-    let phrases: Vec<String> = list(hit, "phrases")?
-        .iter()
-        .map(|p| text_value(p).map(|s| words(s).join(" ")))
-        .collect::<Result<_, _>>()?;
-    Ok(raw
-        .iter()
+    let phrases: Vec<String> = hit.phrases.iter().map(|p| words(p).join(" ")).collect();
+    raw.iter()
         .zip(&padded_normal)
         .filter(|(_, n)| phrases.iter().any(|p| contains(n, p)))
         .map(|(r, _)| reason_text(r))
-        .collect())
+        .collect()
 }
 
 /// `uptake_core.consumption_detail`.
-pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Consumption, Crash> {
+pub fn consumption_detail(records: &[Record], transcript_text: &str) -> Result<Consumption, Crash> {
     let text = assistant_text(transcript_text)?;
     let blob = padded(&words(&text).join(" "));
     let raw_sentences: Vec<String> = rx(&SENTENCE)?
@@ -507,23 +498,20 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
         .filter(|s| !s.is_empty())
         .collect();
     let sentences: Vec<String> = raw_sentences.iter().map(|s| words(s).join(" ")).collect();
-    let mut path_by_name: HashMap<String, Value> = HashMap::new();
+    let mut path_by_name: HashMap<String, String> = HashMap::new();
     let mut c = Consumption::default();
     for record in records {
-        let record = object(record)?;
-        let mut prompt = None;
-        for hit in list(record, "hits")? {
-            let prompt = prompt_once(&mut prompt, record)?;
-            let hit = object(hit)?;
+        let prompt = prompt_blob(record);
+        for hit in &record.hits {
             let path = note_path(hit);
-            let names = source_names(text_or_empty(hit, "src")?)?;
+            let names = source_names(&hit.src)?;
             for n in &names {
                 path_by_name
                     .entry(n.clone())
                     .or_insert_with(|| path.clone());
             }
-            if hit_was_used(hit, &blob, prompt)? && !py_has(&c.used, &path) {
-                let echoes = echoing_sentences(&raw_sentences, &sentences, hit, &names)?;
+            if hit_was_used(hit, &blob, &prompt)? && !c.used.contains(&path) {
+                let echoes = echoing_sentences(&raw_sentences, &sentences, hit, &names);
                 let mut in_work = Vec::new();
                 for e in &echoes {
                     if !is_recorded_sentence(e)? {
@@ -533,29 +521,23 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
                 if !in_work.is_empty() || echoes.is_empty() {
                     c.used.push(path.clone());
                     c.reasons.insert(
-                        ("used", path_key(&path)?),
+                        ("used", path.clone()),
                         in_work.first().cloned().unwrap_or_default(),
                     );
                 }
             }
-            if !py_has(&c.contested, &path)
+            if !c.contested.contains(&path)
                 && let Some(i) = sentences.iter().position(|s| argued_with(s, &names))
             {
                 c.contested.push(path.clone());
-                c.reasons.insert(
-                    ("contested", path_key(&path)?),
-                    reason_text(&raw_sentences[i]),
-                );
+                c.reasons
+                    .insert(("contested", path.clone()), reason_text(&raw_sentences[i]));
             }
         }
     }
     for s in &sentences {
         for pair in replacements_named(s, &path_by_name)? {
-            if !c
-                .supersedes
-                .iter()
-                .any(|p| py_eq(&p.0, &pair.0) && py_eq(&p.1, &pair.1))
-            {
+            if !c.supersedes.contains(&pair) {
                 c.supersedes.push(pair);
             }
         }
@@ -566,32 +548,31 @@ pub fn consumption_detail(records: &[Value], transcript_text: &str) -> Result<Co
 /// One handed note in a session's `injection_uptake` event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoteEntry {
-    pub note: Value,
+    pub note: String,
     pub used: bool,
     pub handed_ts: Value,
 }
 
 /// `uptake_core.note_detail` — `(entries, handed)`, used ones first, at most [`NOTE_DETAIL_CAP`].
 pub fn note_detail(
-    records: &[Value],
+    records: &[Record],
     transcript_text: &str,
 ) -> Result<(Vec<NoteEntry>, usize), Crash> {
     let used = consumption_detail(records, transcript_text)?.used;
-    let mut handed_at: Vec<(Value, Value)> = Vec::new();
+    let mut handed_at: Vec<(String, Value)> = Vec::new();
     for record in records {
-        let record = object(record)?;
-        for hit in list(record, "hits")? {
-            let path = note_path(object(hit)?);
-            path_key(&path)?;
-            if !handed_at.iter().any(|(p, _)| py_eq(p, &path)) {
-                handed_at.push((path, record.get("ts").cloned().unwrap_or(Value::Null)));
+        for hit in &record.hits {
+            let path = note_path(hit);
+            if !handed_at.iter().any(|(p, _)| *p == path) {
+                let ts = record.ts.clone().map_or(Value::Null, Value::Number);
+                handed_at.push((path, ts));
             }
         }
     }
     let mut entries: Vec<NoteEntry> = handed_at
         .into_iter()
         .map(|(note, ts)| NoteEntry {
-            used: py_has(&used, &note),
+            used: used.contains(&note),
             note,
             handed_ts: ts,
         })
@@ -616,43 +597,41 @@ pub fn note_fields(value: &str) -> Result<(String, &'static str), Crash> {
 
 // ───────────────────────── the ledger: read and prune ─────────────────────────
 
-/// `uptake_core.load_records` — this session's rows, oldest first; a missing file is no rows, an
-/// unreadable line is skipped, and a row that is not an object stops the read the way Python's
-/// `row.get` does.
-pub fn load_records(env: &Env, session_id: &str) -> Result<Vec<Value>, Crash> {
+/// `uptake_core.load_records` — this session's rows, oldest first, and what was left out; a
+/// missing file is no rows and a torn line is skipped.
+pub fn load_records(env: &Env, session_id: &str) -> Result<(Vec<Record>, Skipped), Crash> {
     let Ok(bytes) = std::fs::read(ledger::path(env)) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Skipped::default()));
     };
     let text = String::from_utf8(bytes).map_err(|e| Crash(format!("UnicodeDecodeError: {e}")))?;
-    let mut out = Vec::new();
-    for line in crate::ledger_probe::file_lines(&text) {
+    Ok(read_rows(&text, Some(session_id)))
+}
+
+/// The lines of a ledger through [`read_row`]: the records, and what was left out.
+fn read_rows(text: &str, session: Option<&str>) -> (Vec<Record>, Skipped) {
+    let mut records = Vec::new();
+    let mut skipped = Skipped::default();
+    for line in crate::ledger_probe::file_lines(text) {
         let line = strip(&line);
         if line.is_empty() {
             continue;
         }
-        let Some(row) = parse_line(line) else {
-            continue;
-        };
-        let obj = object(&row)?;
-        if obj.get("session_id").and_then(Value::as_str) == Some(session_id) {
-            out.push(row);
+        match read_row(line, session) {
+            Row::Record(record, left_out) => {
+                records.push(record);
+                skipped.add(left_out);
+            }
+            Row::Outside => skipped.records += 1,
+            Row::Ignored => {}
         }
     }
-    Ok(out)
+    (records, skipped)
 }
 
 /// Lines as `readlines()` returns them in text mode: terminators folded to `\n`, kept.
 fn readlines(text: &str) -> Vec<String> {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     unified.split_inclusive('\n').map(str::to_owned).collect()
-}
-
-fn numeric(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.as_f64(),
-        Value::Bool(b) => Some(f64::from(u8::from(*b))),
-        _ => None,
-    }
 }
 
 /// What `prune_session` took out of the ledger besides the session itself.
@@ -665,6 +644,8 @@ pub struct Pruned {
 
 /// `uptake_core.prune_session` — drop this session's rows and the rows of sessions whose newest
 /// row is older than [`LEDGER_MAX_AGE_DAYS`], reading and rewriting through one locked handle.
+/// A line that does not name its session as text, or whose `ts` is not a number, is no session's
+/// and no age's: it stays, byte for byte.
 pub fn prune_session(env: &Env, session_id: &str, now: f64) -> Result<Pruned, Crash> {
     let failed = Pruned::default();
     let Ok(mut file) = std::fs::OpenOptions::new()
@@ -684,7 +665,7 @@ pub fn prune_session(env: &Env, session_id: &str, now: f64) -> Result<Pruned, Cr
     let text = String::from_utf8(bytes).map_err(|e| Crash(format!("UnicodeDecodeError: {e}")))?;
     #[allow(clippy::cast_precision_loss)]
     let cutoff = now - (LEDGER_MAX_AGE_DAYS * 86400) as f64;
-    // (line, session key, whether the row has a session at all)
+    // (line, the session it names)
     let mut parsed: Vec<(String, Option<String>)> = Vec::new();
     let mut newest: HashMap<String, f64> = HashMap::new();
     for line in readlines(&text) {
@@ -692,15 +673,11 @@ pub fn prune_session(env: &Env, session_id: &str, now: f64) -> Result<Pruned, Cr
             parsed.push((line, None));
             continue;
         };
-        let obj = object(&row)?;
-        let sid = match obj.get("session_id") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(_) | Value::Object(_)) => {
-                return Err(Crash("TypeError: unhashable type".to_owned()));
-            }
-            Some(v) => Some(v.to_string()),
-        };
-        if let (Some(key), Some(ts)) = (&sid, obj.get("ts").and_then(numeric)) {
+        let sid = row
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let (Some(key), Some(ts)) = (&sid, row.get("ts").and_then(Value::as_f64)) {
             let slot = newest.entry(key.clone()).or_insert(ts);
             if ts > *slot {
                 *slot = ts;
@@ -708,7 +685,6 @@ pub fn prune_session(env: &Env, session_id: &str, now: f64) -> Result<Pruned, Cr
         }
         parsed.push((line, sid));
     }
-    let own = Value::String(session_id.to_owned()).to_string();
     let mut kept = String::new();
     let mut aged: HashSet<String> = HashSet::new();
     let mut aged_rows = 0usize;
@@ -717,7 +693,7 @@ pub fn prune_session(env: &Env, session_id: &str, now: f64) -> Result<Pruned, Cr
             kept.push_str(line);
             continue;
         };
-        if *sid == own {
+        if sid == session_id {
             continue;
         }
         if newest.get(sid).is_some_and(|last| *last < cutoff) {
@@ -753,7 +729,7 @@ fn count(n: usize) -> Value {
 async fn write_consumption(
     env: &Env,
     session_id: &str,
-    records: &[Value],
+    records: &[Record],
     transcript_text: &str,
     out: &mut Outcome,
 ) -> Result<(), Crash> {
@@ -767,9 +743,8 @@ async fn write_consumption(
     let observed_at = chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let to_arr = |items: &[Value]| {
-        super::pyfmt::J::Arr(items.iter().map(super::pyfmt::J::from_value).collect())
-    };
+    let to_arr =
+        |items: &[String]| super::pyfmt::J::Arr(items.iter().map(super::pyfmt::J::str).collect());
     let mut body = vec![
         ("session_id", super::pyfmt::J::str(session_id)),
         ("observed_at", super::pyfmt::J::str(&observed_at)),
@@ -785,10 +760,7 @@ async fn write_consumption(
                     .supersedes
                     .iter()
                     .map(|(n, o)| {
-                        super::pyfmt::J::Arr(vec![
-                            super::pyfmt::J::from_value(n),
-                            super::pyfmt::J::from_value(o),
-                        ])
+                        super::pyfmt::J::Arr(vec![super::pyfmt::J::str(n), super::pyfmt::J::str(o)])
                     })
                     .collect(),
             ),
@@ -805,17 +777,10 @@ async fn write_consumption(
     }
     for (kind, notes) in [("used", &detail.used), ("contested", &detail.contested)] {
         for note in notes {
-            let Value::String(text) = note else {
-                out.warn(&format!(
-                    "[distill-session] verdict_proposed event failed: expected string or bytes-like object, got '{}'",
-                    py_type(note)
-                ));
-                continue;
-            };
-            let (path, reach) = note_fields(text)?;
+            let (path, reach) = note_fields(note)?;
             let reason = detail
                 .reasons
-                .get(&(kind, text.clone()))
+                .get(&(kind, note.clone()))
                 .cloned()
                 .unwrap_or_default();
             let fields = [
@@ -873,7 +838,10 @@ async fn measure(
     distill_skipped: bool,
     out: &mut Outcome,
 ) -> Result<(), Crash> {
-    let records = load_records(env, session_id)?;
+    let (records, skipped) = load_records(env, session_id)?;
+    if let Some(line) = skipped.line("distill-session") {
+        out.warn(&line);
+    }
     events::try_append(
         env,
         "recall-uptake",
@@ -947,27 +915,18 @@ async fn measure(
 // ───────────────────────── the probes: can the scorer see a use ─────────────────────────
 
 /// `uptake_core.sensitivity_probe` — `(ok, reason)`; `None` when nothing could be probed with.
-pub fn sensitivity_probe(records: &[Value]) -> Result<(Option<bool>, String), Crash> {
+pub fn sensitivity_probe(records: &[Record]) -> Result<(Option<bool>, String), Crash> {
     for record in records {
-        let record = object(record)?;
-        let prompt = prompt_set(record)?;
-        for hit in list(record, "hits")? {
-            let hit_obj = object(hit)?;
-            for phrase in list(hit_obj, "phrases")? {
-                let phrase = text_value(phrase)?;
+        let prompt: HashSet<&str> = record.prompt_words.iter().map(String::as_str).collect();
+        for hit in &record.hits {
+            for phrase in &hit.phrases {
                 let ws = words(phrase);
                 if ws.is_empty() || ws.iter().any(|w| prompt.contains(w.as_str())) {
                     continue;
                 }
-                let src = match text_or_empty(hit_obj, "src")? {
-                    "" => "?",
-                    s => s,
-                };
-                let mut probe = record.clone();
-                probe.insert("controls".to_owned(), json!([]));
-                probe.insert("hits".to_owned(), json!([hit]));
-                let result =
-                    session_uptake(&[Value::Object(probe)], &format!("[assistant] {phrase}"))?;
+                let src = if hit.src.is_empty() { "?" } else { &hit.src };
+                let probe = probe_of(record, hit);
+                let result = session_uptake(&[probe], &format!("[assistant] {phrase}"))?;
                 if result.used_prompts >= 1 {
                     return Ok((Some(true), format!("phrase from {src} was detected")));
                 }
@@ -994,7 +953,7 @@ fn base_name(path: &str) -> &str {
 /// `uptake_core.pipeline_probe` — the same probe asked through the transcript reader.
 pub fn pipeline_probe(
     env: &Env,
-    records: &[Value],
+    records: &[Record],
     transcript_path: &str,
 ) -> Result<(Option<bool>, String), Crash> {
     if transcript_path.is_empty() || !std::path::Path::new(transcript_path).exists() {
@@ -1035,27 +994,16 @@ pub fn pipeline_probe(
         ));
     }
     for record in records {
-        let record = object(record)?;
-        let prompt = prompt_set(record)?;
-        for hit in list(record, "hits")? {
-            let hit_obj = object(hit)?;
-            for phrase in list(hit_obj, "phrases")? {
-                let phrase = text_value(phrase)?;
+        let prompt: HashSet<&str> = record.prompt_words.iter().map(String::as_str).collect();
+        for hit in &record.hits {
+            for phrase in &hit.phrases {
                 let ws = words(phrase);
                 if ws.is_empty() || ws.iter().any(|w| prompt.contains(w.as_str())) {
                     continue;
                 }
-                let src = match text_or_empty(hit_obj, "src")? {
-                    "" => "?",
-                    s => s,
-                };
-                let mut probe = record.clone();
-                probe.insert("controls".to_owned(), json!([]));
-                probe.insert("hits".to_owned(), json!([hit]));
-                let result = session_uptake(
-                    &[Value::Object(probe)],
-                    &format!("{body}\n[assistant] {phrase}"),
-                )?;
+                let src = if hit.src.is_empty() { "?" } else { &hit.src };
+                let probe = probe_of(record, hit);
+                let result = session_uptake(&[probe], &format!("{body}\n[assistant] {phrase}"))?;
                 if result.used_prompts >= 1 {
                     return Ok((
                         Some(true),
@@ -1093,11 +1041,11 @@ pub type CrossRates = ((i64, i64), (i64, i64));
 /// `uptake_core.cross_session_rate` — each of the first `limit` sessions (by id) scored against
 /// the next session's hits, and against its own in the same pass.
 pub fn cross_session_rate(
-    by_session: &[(String, Vec<Value>)],
+    by_session: &[(String, Vec<Record>)],
     transcript_for: &dyn Fn(&str) -> String,
     limit: usize,
 ) -> Result<CrossRates, Crash> {
-    let mut sessions: Vec<&(String, Vec<Value>)> = by_session.iter().collect();
+    let mut sessions: Vec<&(String, Vec<Record>)> = by_session.iter().collect();
     sessions.sort_by(|a, b| a.0.cmp(&b.0));
     sessions.truncate(limit);
     if sessions.len() < 2 {
@@ -1116,12 +1064,10 @@ pub fn cross_session_rate(
             (rows, &mut own_used, &mut own_total),
         ] {
             for record in records {
-                let record = object(record)?;
-                let mut prompt = None;
-                for hit in list(record, "hits")? {
+                let prompt = prompt_blob(record);
+                for hit in &record.hits {
                     *total_n += 1;
-                    let prompt = prompt_once(&mut prompt, record)?;
-                    if hit_was_used(object(hit)?, &blob, prompt)? {
+                    if hit_was_used(hit, &blob, &prompt)? {
                         *used_n += 1;
                     }
                 }
@@ -1132,36 +1078,22 @@ pub fn cross_session_rate(
 }
 
 /// Ledger rows grouped by session id, sessions in order of first appearance.
-pub type SessionRows = Vec<(String, Vec<Value>)>;
+pub type SessionRows = Vec<(String, Vec<Record>)>;
 
-/// The rows of a ledger file grouped by session, sessions in order of first appearance.
-/// `Err` is what Python raises on a row it cannot `.get` from; a missing file is `Ok(None)`.
-pub fn rows_by_session(path: &str) -> Result<Option<SessionRows>, Crash> {
-    let Some(text) = read_ledger(path)? else {
+/// The rows of a ledger file grouped by session, sessions in order of first appearance, and what
+/// was left out; a missing file is `Ok(None)`.
+pub fn rows_by_session(path: &str) -> Result<Option<(SessionRows, Skipped)>, Crash> {
+    let Some((rows, skipped)) = all_rows(path)? else {
         return Ok(None);
     };
-    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
-    for line in crate::ledger_probe::file_lines(&text) {
-        let line = strip(&line);
-        if line.is_empty() {
-            continue;
-        }
-        let Some(record) = parse_line(line) else {
-            continue;
-        };
-        let obj = object(&record)?;
-        let sid = match obj.get("session_id") {
-            Some(Value::String(s)) if !s.is_empty() => s.clone(),
-            Some(v) if !truthy(v) => continue,
-            None => continue,
-            Some(_) => return Err(Crash("TypeError: session_id is not text".to_owned())),
-        };
-        match groups.iter_mut().find(|(s, _)| *s == sid) {
-            Some((_, rows)) => rows.push(record),
-            None => groups.push((sid, vec![record])),
+    let mut groups: SessionRows = Vec::new();
+    for record in rows {
+        match groups.iter_mut().find(|(s, _)| *s == record.session_id) {
+            Some((_, of_session)) => of_session.push(record),
+            None => groups.push((record.session_id.clone(), vec![record])),
         }
     }
-    Ok(Some(groups))
+    Ok(Some((groups, skipped)))
 }
 
 /// The ledger's text: `None` where Python's `open` raises `OSError`, an error where decoding does.
@@ -1174,32 +1106,35 @@ fn read_ledger(path: &str) -> Result<Option<String>, Crash> {
         .map_err(|e| Crash(format!("UnicodeDecodeError: {e}")))
 }
 
-/// Every line of a ledger as parsed rows (`Ok(None)` for a missing file), unreadable lines left out.
-pub fn all_rows(path: &str) -> Result<Option<Vec<Value>>, Crash> {
+/// Every record of a ledger, oldest first, and what was left out (`Ok(None)` for a missing file).
+pub fn all_rows(path: &str) -> Result<Option<(Vec<Record>, Skipped)>, Crash> {
     let Some(text) = read_ledger(path)? else {
         return Ok(None);
     };
-    let mut rows = Vec::new();
-    for line in crate::ledger_probe::file_lines(&text) {
-        let line = strip(&line);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(v) = parse_line(line) {
-            rows.push(v);
-        }
-    }
-    Ok(Some(rows))
+    Ok(Some(read_rows(&text, None)))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    fn record(src: &str, phrase: &str) -> Value {
-        json!({"session_id": "s", "ts": 1.0, "prompt_words": [], "controls": [],
-               "hits": [{"src": src, "path": format!("/vault/wiki/{src}"), "phrases": [phrase]}]})
+    /// A row through the boundary, which must keep it whole.
+    fn typed(row: &Value) -> Record {
+        match read_row(&row.to_string(), None) {
+            Row::Record(record, skipped) => {
+                assert_eq!(skipped, Skipped::default(), "{row}");
+                record
+            }
+            _ => panic!("the boundary left out {row}"),
+        }
+    }
+
+    fn record(src: &str, phrase: &str) -> Record {
+        typed(
+            &json!({"session_id": "s", "ts": 1.0, "prompt_words": [], "controls": [],
+               "hits": [{"src": src, "path": format!("/vault/wiki/{src}"), "phrases": [phrase]}]}),
+        )
     }
 
     #[test]
@@ -1230,7 +1165,7 @@ mod tests {
             json!({"session_id": "s", "ts": 1.0, "prompt_words": words, "controls": [],
                    "hits": [{"src": "wiki-1603.md", "path": "/v/wiki-1603.md", "phrases": [phrase]}]})
         };
-        let used = |r: Value| session_uptake(&[r], &said).unwrap().used_prompts;
+        let used = |r: Value| session_uptake(&[typed(&r)], &said).unwrap().used_prompts;
         assert_eq!(used(with_prompt(&[])), 1, "control: nothing in the prompt");
         let both: Vec<&str> = phrase.split(' ').chain(["wiki-1603"]).collect();
         assert_eq!(
