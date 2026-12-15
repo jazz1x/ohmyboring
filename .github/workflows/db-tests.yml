@@ -1,0 +1,74 @@
+name: db-tests
+
+# `#[ignore]` 로 막아 둔 DB 시험(throwaway pg + surreal 이 필요한 것)을 하루 한 번 돌린다 (C-TRUNK-CI2).
+# PR 의 CI(ci.yml)는 `cargo test` 를 --ignored 없이 돌리므로 이 시험들은 어느 PR 에서도 돌지 않았다.
+# PR 에서 돌리기엔 surreal 을 띄워야 하고 시험 수가 많아서(숫자는 PR 본문) 정기 실행으로 뗐다.
+#
+# pull_request 트리거는 이 파일을 고치는 PR 에만 걸린다(paths) — 설정을 고치면 그 PR 에서 한 번 돌려 본다.
+#
+# 빨강이 어디에 남는가: Actions 탭의 이 워크플로 실행이 실패로 남고(`gh run list --workflow db-tests.yml`),
+# GitHub 은 정기(schedule) 실행의 실패를 이 파일의 cron 줄을 마지막으로 고친 사람에게 알린다.
+# 주의: schedule 은 저장소의 기본 브랜치(main)에 있는 파일만 돈다. 이 파일이 트렁크에만 있는 동안에는 정기 실행이 안 돈다.
+on:
+  schedule:
+    - cron: "47 20 * * *" # 매일 20:47 UTC (= 05:47 KST)
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/db-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ignored-suites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16 # docker-compose.yml 의 boring-postgres 와 같은 이미지
+        env:
+          POSTGRES_USER: boring
+          POSTGRES_PASSWORD: boring
+          POSTGRES_DB: boring
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 1gb
+          --health-cmd "pg_isready -U boring -d boring"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drudge
+          shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
+      # 서비스 컨테이너는 시작 인자(`start --user root …`)를 못 준다 — docker run 으로 띄운다.
+      # 이미지는 docker-compose.yml 의 boring-surreal 과 같은 다이제스트다.
+      - name: start a throwaway surreal
+        run: |
+          docker run -d --name surreal -p 127.0.0.1:8000:8000 \
+            surrealdb/surrealdb:v3.3.5@sha256:3db515b88e79737aa828c05fbf1515748004ba57495ff89a013851cc3f1ad4b9 \
+            start --user root --pass root --log warn memory
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null 2>&1 && break; sleep 1; done
+          curl -sf -m3 http://127.0.0.1:8000/health
+      # --skip 한 시험 둘: tests/vector_surreal_seal_note_driver.rs 의 드라이버. 소유자 코퍼스를 `vector-fill` 로 채운
+      # surreal 과 BORING_Z3_NAMESPACE · Z3_SEAL_PAIRS · Z3_DELETE_CLAIMS 가 있어야 하고, 없으면 첫 줄에서 panic 한다
+      # (로컬 실측: BORING_Z3_NAMESPACE: NotPresent). 회귀 시험이 아니라 손으로 돌리는 도구다.
+      - name: cargo test -- --ignored
+        env:
+          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+          BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
+          BORING_SURREAL_PASSWORD: root
+          BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
+        run: |
+          cd drudge
+          cargo test --no-fail-fast -- --ignored --test-threads=1 \
+            --skip seal_the_older_note_of_each_pair \
+            --skip delete_notes_until_the_claim_count_is_gone
+      - name: surreal logs on failure
+        if: failure()
+        run: docker logs surreal

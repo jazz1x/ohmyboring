@@ -57,7 +57,31 @@ cargo fmt --check
 echo "2) clippy (-D warnings)…"
 cargo clippy --quiet --all-targets -- -D warnings
 echo "3) test…"
-cargo test --quiet
+# --no-fail-fast: cargo stops starting later test binaries once one fails, which hid every binary after the
+# first red.
+# Without BORING_TEST_DATABASE_URL (local, pre-commit) one `cargo test` runs every target and the DB
+# suites print SKIP. With it (CI, or a local throwaway pg) every target still runs exactly once:
+# unit targets (lib/bins/doc, no DB) here, then scripts/guard-db.sh runs each tests/ target alone and serial.
+# CI's rust-gate sets GUARD_DB_SUITES=separate so that last part is left to the parallel db-gate job
+# (C-TRUNK-CI2); a local run leaves it unset, so guard.sh still runs every suite.
+if [ -n "${BORING_TEST_DATABASE_URL:-}" ]; then
+  db_fail=0
+  # cargo refuses `--doc` together with other target selectors, so doc tests are a second invocation.
+  echo "3a) cargo test --lib --bins (no DB)…"
+  env -u BORING_TEST_DATABASE_URL cargo test --quiet --lib --bins || db_fail=1
+  echo "3a') cargo test --doc (no DB)…"
+  env -u BORING_TEST_DATABASE_URL cargo test --quiet --doc || db_fail=1
+  if [ "${GUARD_DB_SUITES:-}" = separate ]; then
+    echo "3b) skipped here — the db-gate job runs scripts/guard-db.sh"
+    # Step 7's shell suites run target/debug/drudge. Building the tests/ targets used to leave it there; now nothing here does.
+    cargo build --quiet --bin drudge
+  else
+    "$ROOT/scripts/guard-db.sh" || db_fail=1
+  fi
+  [ "$db_fail" -eq 0 ] || exit 1
+else
+  cargo test --quiet --no-fail-fast
+fi
 cd "$ROOT"
 echo "4) python py-compile (agents + hooks + scripts + data/eval)…"
 find agents hooks scripts data/eval -name '*.py' -type f -print0 | xargs -0 -n1 uv run --locked --extra memory python -m py_compile

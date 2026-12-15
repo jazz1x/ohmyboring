@@ -1,0 +1,31 @@
+name: deny-advisories
+
+# cargo-deny 의 advisories (RUSTSEC 취약점 권고 · yanked crate) 만 보는 정기 검사 (C-TRUNK-CI2).
+# ci.yml 의 cargo-deny(필수 검사)는 bans·licenses·sources 만 본다. advisories 는 우리가 아무것도 안 바꿔도
+# RUSTSEC DB 가 새 권고를 올리면 빨개져서, PR 의 필수 검사에 두면 무관한 PR 이 막혔다 (트렁크 마지막 run 이 그랬다).
+#
+# 이 파일에는 pull_request 트리거가 없다 — PR 에서는 돌지 않는다.
+#
+# 빨강이 어디에 남는가 (조용히 빨갛지 않게):
+#   - Actions 탭의 이 워크플로 실행이 실패로 남는다 (`gh run list --workflow deny-advisories.yml`).
+#   - GitHub 은 정기(schedule) 실행의 실패를 이 파일의 cron 줄을 마지막으로 고친 사람에게 알린다 (이메일·웹 알림,
+#     알림 설정에서 Actions 를 끄지 않았다면). 그 사람이 바뀌면 알림 받는 사람도 바뀐다.
+# 주의: schedule 은 저장소의 기본 브랜치(main)에 있는 파일만 돈다. 이 파일이 트렁크에만 있는 동안에는 정기 실행이 안 돈다.
+on:
+  schedule:
+    - cron: "17 21 * * *" # 매일 21:17 UTC (= 06:17 KST)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: drudge/Cargo.toml
+          command: check advisories
+          arguments: --all-features
