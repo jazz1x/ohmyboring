@@ -11,7 +11,7 @@ use super::pyfmt::{py_prefix, py_repr_value, strip, truthy};
 use super::{Crash, Env, HARNESS_PREFIXES, env_int};
 use chrono::{Datelike as _, Local, NaiveDate, NaiveDateTime, TimeZone as _};
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, error::Category};
 use std::sync::LazyLock;
 
 /// What a read produced: the text and how many unreadable lines were left out of it.
@@ -230,211 +230,22 @@ fn parse_iso(text: &str) -> Option<(NaiveDateTime, Option<i64>)> {
 /// One line of a JSON-lines file, read.
 pub(crate) enum Json {
     Value(Value),
-    /// Not JSON at all, a torn write: Python skips it without a word and so does this.
+    /// A write cut off in the middle (serde's `Category::Eof`): skipped without a word, as Python
+    /// does.
     Torn,
-    /// Python's `json.loads` takes the line and serde does not: `NaN` · `Infinity` ·
-    /// `-Infinity`, an escape for half of a surrogate pair (`\ud800`), a number past `f64`
-    /// (`1e999`). No writer of these files writes them, so the line is an unreadable one
-    /// (C-PORT-S8-1 12-13, 12-15): the caller leaves it out and counts it.
-    Nonstandard,
+    /// Any other serde refusal, whatever the shape (garbage in the middle of the file, `NaN`,
+    /// `\ud800`, `1e999`): the line is left out and counted. The schema the writers write is the
+    /// boundary; Python's `json` grammar is not imitated (owner 12-13, C-PORT-S8-1 12-15).
+    Unreadable,
 }
 
-/// `json.loads(line)` as far as standard JSON goes. When serde refuses a line, the line is
-/// [`Json::Nonstandard`] if Python's `json` would still take it ([`python_json_accepts`]) and
-/// [`Json::Torn`] if Python raises `JSONDecodeError` on it too — what Python skips in silence,
-/// this skips in silence.
+/// `json.loads(line)`, sorted by serde's own error class: [`Category::Eof`] is [`Json::Torn`],
+/// every other failure is [`Json::Unreadable`].
 pub(crate) fn read_json(line: &str) -> Json {
     match serde_json::from_str::<Value>(line) {
         Ok(v) => Json::Value(v),
-        Err(_) if python_json_accepts(line) => Json::Nonstandard,
-        Err(_) => Json::Torn,
-    }
-}
-
-/// How deep Python's `json` goes before it dies with `RecursionError` (not a `JSONDecodeError`).
-const PY_JSON_DEPTH: usize = 1000;
-
-/// True when `json.loads(line)` returns: Python's grammar (the C scanner, `strict=True`), which
-/// is standard JSON plus `NaN` · `Infinity` · `-Infinity`, any `\uXXXX` (a lone surrogate too) and
-/// numbers of any size. The test is the grammar, not serde's error text, so what serde adds or
-/// renames later cannot move a line from one side to the other. A line nested deeper than
-/// Python's limit is not accepted (Python dies on it, which no `Torn` skip should hide, but it is
-/// not a shape any writer makes).
-pub(crate) fn python_json_accepts(line: &str) -> bool {
-    let mut at = Scan {
-        bytes: line.as_bytes(),
-        pos: 0,
-    };
-    at.skip_ws();
-    if !at.value(0) {
-        return false;
-    }
-    at.skip_ws();
-    at.pos == at.bytes.len()
-}
-
-struct Scan<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Scan<'_> {
-    fn skip_ws(&mut self) {
-        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat(&mut self, word: &str) -> bool {
-        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
-            self.pos += word.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn digits(&mut self) -> bool {
-        let start = self.pos;
-        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-            self.pos += 1;
-        }
-        self.pos > start
-    }
-
-    fn value(&mut self, depth: usize) -> bool {
-        match self.bytes.get(self.pos) {
-            Some(b'"') => self.string(),
-            Some(b'{') => depth < PY_JSON_DEPTH && self.object(depth + 1),
-            Some(b'[') => depth < PY_JSON_DEPTH && self.array(depth + 1),
-            Some(b'n') => self.eat("null"),
-            Some(b't') => self.eat("true"),
-            Some(b'f') => self.eat("false"),
-            Some(b'N') => self.eat("NaN"),
-            Some(b'I') => self.eat("Infinity"),
-            Some(b'-') => self.eat("-Infinity") || self.number(),
-            Some(b'0'..=b'9') => self.number(),
-            _ => false,
-        }
-    }
-
-    /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?`, a longest match like Python's.
-    fn number(&mut self) -> bool {
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        match self.bytes.get(self.pos) {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.digits();
-            }
-            _ => return false,
-        }
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            let before = self.pos;
-            self.pos += 1;
-            if !self.digits() {
-                self.pos = before;
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            let before = self.pos;
-            self.pos += 1;
-            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !self.digits() {
-                self.pos = before;
-            }
-        }
-        true
-    }
-
-    fn string(&mut self) -> bool {
-        self.pos += 1;
-        loop {
-            match self.bytes.get(self.pos) {
-                None | Some(0..=0x1f) => return false,
-                Some(b'"') => {
-                    self.pos += 1;
-                    return true;
-                }
-                Some(b'\\') => {
-                    self.pos += 1;
-                    match self.bytes.get(self.pos) {
-                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
-                            self.pos += 1;
-                        }
-                        Some(b'u') => {
-                            let hex = self.bytes.get(self.pos + 1..self.pos + 5);
-                            if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                                return false;
-                            }
-                            self.pos += 5;
-                        }
-                        _ => return false,
-                    }
-                }
-                Some(_) => self.pos += 1,
-            }
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> bool {
-        self.pos += 1;
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return true;
-        }
-        loop {
-            self.skip_ws();
-            if !self.value(depth) {
-                return false;
-            }
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> bool {
-        self.pos += 1;
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return true;
-        }
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') || !self.string() {
-                return false;
-            }
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return false;
-            }
-            self.pos += 1;
-            self.skip_ws();
-            if !self.value(depth) {
-                return false;
-            }
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
+        Err(e) if e.classify() == Category::Eof => Json::Torn,
+        Err(_) => Json::Unreadable,
     }
 }
 
@@ -442,7 +253,7 @@ impl Scan<'_> {
 pub(crate) fn parse_line(line: &str) -> Option<Value> {
     match read_json(line) {
         Json::Value(v) => Some(v),
-        Json::Torn | Json::Nonstandard => None,
+        Json::Torn | Json::Unreadable => None,
     }
 }
 
@@ -610,7 +421,7 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
         let row = match read_json(&line) {
             Json::Value(row) => row,
             Json::Torn => continue,
-            Json::Nonstandard => {
+            Json::Unreadable => {
                 skipped_lines += 1;
                 continue;
             }
@@ -854,7 +665,7 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
         let row = match read_json(&line) {
             Json::Value(row) => row,
             Json::Torn => continue,
-            Json::Nonstandard => {
+            Json::Unreadable => {
                 skipped_lines += 1;
                 continue;
             }
@@ -974,52 +785,41 @@ mod tests {
     }
 
     #[test]
-    fn a_nonstandard_number_makes_the_line_unreadable_but_a_word_in_a_string_does_not() {
+    fn only_a_line_cut_off_at_its_end_is_torn() {
         for line in [
-            r#"{"a": NaN}"#,
-            r#"{"a": Infinity}"#,
-            r#"{"a": -Infinity, "text": "x"}"#,
+            "",
+            "   ",
+            "{",
+            r#"{"a": "#,
+            r#"{"a": "cut"#,
+            r#"{"a": [1, 2"#,
+            r#"{"a": "\ud8"#,
         ] {
-            assert!(matches!(read_json(line), Json::Nonstandard), "{line}");
+            assert!(matches!(read_json(line), Json::Torn), "{line:?}");
         }
         assert!(matches!(
             read_json(r#"{"text": "NaN Infinity"}"#),
             Json::Value(_)
         ));
-        assert!(matches!(read_json("{torn"), Json::Torn));
     }
 
     #[test]
-    fn a_line_python_takes_and_serde_refuses_is_counted_and_one_both_refuse_is_torn() {
+    fn every_other_refusal_is_unreadable_whatever_its_shape() {
         for line in [
+            "{torn",
+            "garbage",
+            r#"{"a": NaN}"#,
+            r#"{"a": -Infinity, "text": "x"}"#,
             r#"{"text": "a \ud800 b"}"#,
             r#"{"text": "\udc00"}"#,
-            r#"{"text": "\ud800A"}"#,
             r#"{"x": 1e999}"#,
-            r#"[NaN, "\ud800"]"#,
-        ] {
-            assert!(matches!(read_json(line), Json::Nonstandard), "{line}");
-        }
-        for line in [
-            "",
-            "{torn",
             r#"{"a": 1,}"#,
-            r#"{"a": "line
-break"}"#,
-            r#"{"a": "\ud80"}"#,
-            r#"{"a": "\x41"}"#,
-            r#"{"a": 01}"#,
             r#"{"a": 1} x"#,
+            r#"{"a": "\x41"}"#,
             r"{'a': 1}",
             "\u{feff}{}",
-            r#"{"a": nan}"#,
         ] {
-            assert!(matches!(read_json(line), Json::Torn), "{line:?}");
+            assert!(matches!(read_json(line), Json::Unreadable), "{line:?}");
         }
-        // Python's depth limit: deeper than it, the line is not one Python reads.
-        let deep = format!("{}{}", "[".repeat(1001), "]".repeat(1001));
-        assert!(matches!(read_json(&deep), Json::Torn));
-        let ok = format!("{}{}", "[".repeat(200), "]".repeat(200));
-        assert!(matches!(read_json(&ok), Json::Nonstandard));
     }
 }

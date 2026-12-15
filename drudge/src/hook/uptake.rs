@@ -276,7 +276,7 @@ fn read_row(line: &str, session: Option<&str>) -> Row {
     let value = match read_json(line) {
         Json::Value(v) => v,
         Json::Torn => return Row::Ignored,
-        Json::Nonstandard => return Row::Outside,
+        Json::Unreadable => return Row::Outside,
     };
     let Some(row) = value.as_object() else {
         return Row::Outside;

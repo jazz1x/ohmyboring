@@ -1042,13 +1042,32 @@ async fn the_queue_file_is_mode_0600_from_both_hooks() {
     }
 }
 
+/// The scenes whose garbage line (one that is not cut off at its end) Rust counts and Python
+/// does not: the stderr line Rust adds.
+fn counted_garbage_line(scene: &str) -> Option<&'static str> {
+    match scene {
+        "extraction_shapes" => Some("[omb-distill] skipped 1 unreadable transcript line(s)"),
+        "ledger_keeps_other_sessions_and_prunes_aged" | "ledger_garbage_lines_are_skipped" => Some(
+            "[distill-session] ledger: left out 1 record(s) and 0 hit(s) outside the schema the writers use",
+        ),
+        _ => None,
+    }
+}
+
 async fn check(all: Vec<Scene>) {
     let (engine, door, dead) = fake_engine().await;
     let work = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut queued = 0;
     for scene in all {
-        let (py, rs) = both(&scene, &engine, &door, &dead, work.path()).await;
+        let (py, mut rs) = both(&scene, &engine, &door, &dead, work.path()).await;
+        // 12-15: Python skips a garbage line in silence, Rust counts it. The one stderr line that
+        // differs is named per scene, must be there, and is taken out before the comparison.
+        if let Some(counted) = counted_garbage_line(scene.name) {
+            let line = format!("{counted}\n");
+            assert!(rs.stderr.contains(&line), "{}: {:?}", scene.name, rs.stderr);
+            rs.stderr = rs.stderr.replacen(&line, "", 1);
+        }
         let diffs = compare(&py, &rs);
         if diffs.is_empty() {
             let q = rs.files.keys().filter(|k| k.starts_with("queue/")).count();
@@ -1542,6 +1561,33 @@ async fn a_transcript_line_with_a_lone_surrogate_is_counted_not_dropped_in_silen
             "{name}: the queue is the session without that line"
         );
     }
+}
+
+/// 12-15 (third check, D1): serde's `Eof` class alone is a torn write and goes unsaid. A garbage
+/// line in the middle of the file (not at its end) is any other serde refusal: Rust leaves it out
+/// and counts it. Python skips it in silence; that is printed, not asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_garbage_line_in_the_middle_of_a_transcript_is_counted_in_rust() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let clean = scene("garbage_clean");
+    let (_, clean_rs) = rust_side(&clean, &engine, &door, &dead, work.path()).await;
+    let mut rows = long_rows();
+    rows.insert(2, "{torn".to_owned());
+    let broken = scene("garbage_in_the_middle").rows(rows);
+    let (_, rs) = rust_side(&broken, &engine, &door, &dead, work.path()).await;
+    assert_eq!(rs.code, 0, "{}", rs.stderr);
+    assert!(
+        rs.stderr
+            .contains("[omb-distill] skipped 1 unreadable transcript line(s)"),
+        "{:?}",
+        rs.stderr
+    );
+    assert_eq!(
+        masked_files(&rs.files),
+        masked_files(&clean_rs.files),
+        "the queue is the session without that line"
+    );
 }
 
 /// 12-13: a transcript line with `NaN`, `Infinity` or `-Infinity` is an unreadable line, like the
