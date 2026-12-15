@@ -29,6 +29,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "hook_parity/distill.rs"]
+mod distill;
+
 const CASES: &str = include_str!("fixtures/hook_parity_cases.json");
 
 #[derive(Clone, Default)]
@@ -49,6 +52,7 @@ async fn answer(State(engine): State<Engine>, uri: Uri, body: Bytes) -> (StatusC
             "/handover" => "handover",
             "/rules/match" => "rules",
             "/events" => "events",
+            "/consumption" => "consumption",
             _ => "",
         };
         script.get(key).cloned().unwrap_or_else(|| json!({}))

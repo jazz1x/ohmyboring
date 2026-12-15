@@ -144,7 +144,8 @@ fn py_get<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, Exc> {
 
 // ───────────────────────── (a1b) SessionEnd command ─────────────────────────
 
-/// The first `SessionEnd` command naming `distill-session.py`: printed, exit 0; none: exit 1;
+/// The first `SessionEnd` command running the distill hook (`distill-session.py` or
+/// `<path>/drudge hook distill`): printed, exit 0; none: exit 1;
 /// the file cannot be read as JSON: exit 2. Any other shape is a Python traceback, exit 1 — the
 /// same as "none" to the caller.
 pub fn session_end_command(settings: &str) -> Outcome {
@@ -156,6 +157,16 @@ pub fn session_end_command(settings: &str) -> Outcome {
         Ok(None) => out(String::new(), 1),
         Err(why) => traceback(String::new(), why),
     }
+}
+
+/// The command runs the distill hook: the Python script, or `<path>/drudge hook distill`.
+fn runs_distill(command: &str) -> bool {
+    static DRUDGE_DISTILL: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"/drudge['"]?\s+hook\s+distill\b"#).ok());
+    command.contains("distill-session.py")
+        || DRUDGE_DISTILL
+            .as_ref()
+            .is_some_and(|re| re.is_match(command))
 }
 
 fn first_distill_command(doc: &Value) -> Result<Option<String>, Exc> {
@@ -179,7 +190,7 @@ fn first_distill_command(doc: &Value) -> Result<Option<String>, Exc> {
             // name is not an element or key, and a TypeError here when it is (the original printed
             // the container's repr, which is no command to replay).
             match cmd {
-                Value::String(s) if s.contains("distill-session.py") => return Ok(Some(s)),
+                Value::String(s) if runs_distill(&s) => return Ok(Some(s)),
                 Value::String(_) => {}
                 Value::Array(items) if !items.iter().any(|v| v == "distill-session.py") => {}
                 Value::Object(map) if !map.contains_key("distill-session.py") => {}

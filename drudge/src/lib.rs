@@ -45,6 +45,7 @@ pub mod split_reread;
 pub mod split_subjects;
 pub mod steward;
 pub mod store;
+pub mod uptake_probe;
 pub mod vault;
 pub mod vector;
 pub mod verdict_window;

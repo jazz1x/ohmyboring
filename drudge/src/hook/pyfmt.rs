@@ -161,6 +161,47 @@ pub fn head_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// `s[:n]` by characters, `n` as Python takes it: a negative `n` drops that many from the end.
+#[must_use]
+pub fn py_prefix(s: &str, n: i64) -> String {
+    if n >= 0 {
+        return s
+            .chars()
+            .take(usize::try_from(n).unwrap_or(usize::MAX))
+            .collect();
+    }
+    let total = s.chars().count();
+    let keep = total.saturating_sub(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX));
+    s.chars().take(keep).collect()
+}
+
+/// `repr(v)` of a JSON-decoded value.
+#[must_use]
+pub fn py_repr_value(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => crate::verdict_window::py_repr(s),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(py_repr_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, x)| format!(
+                    "{}: {}",
+                    crate::verdict_window::py_repr(k),
+                    py_repr_value(x)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Python truthiness of a JSON value.
 #[must_use]
 pub fn truthy(v: &Value) -> bool {
