@@ -216,8 +216,8 @@ jobs:
   #
   # C-TRUNK-CI2: 이미지는 docker-build 가 지은 것을 받아 쓴다(다시 짓지 않는다). DB 시험(drudge tests/*.rs 와 python 세 개)은
   # rust-gate 의 guard.sh 가 같은 DB 와 함께 한 번 돌리므로 여기서 뺐다 — 그 시험들이 DB 에 남기던 행을 비우던
-  # 「reset DB」 단계도 함께 없앴다(이 잡의 DB 는 스택이 띄운 새것이다). 남은 cargo test 는 schema parity 의 두 시험 파일뿐이고,
-  # 그것은 같은 시험을 다른 DB(baseline 에서 올린 것 / 새로 만든 것)에 돌려 DDL 을 견주는 것이라 중복이 아니다.
+  # 「reset DB」 단계도 함께 없앴다(이 잡의 DB 는 스택이 띄운 새것이다). 이 잡에는 cargo test 가 없다.
+  # 남은 DB 검사는 scripts/test_schema_parity.sh(셸)뿐이고, 업그레이드한 DB 와 새로 만든 DB 의 DDL 을 견주는 것이라 중복이 아니다.
   eval-gate:
     needs: [changes, docker-build]
     if: ${{ !cancelled() && needs.docker-build.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.eval != 'false') }}
