@@ -3,10 +3,22 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT INT TERM
 REAL_PY="$(command -v python3)"
 export ROOT REAL_PY
 . "$ROOT/scripts/lib/fake_host_cli.sh"
+
+# (d7d) doctor reads ingest_queue events from the engine; every scene below that expects a pass
+# needs a worker that landed something. A real stub answers (5 ok, 0 failed, 0 dead) — the check
+# stays on. The stalled/unreadable scenes live in test_doctor_distill.sh.
+INGEST_STUB_PORT=7886
+"$REAL_PY" "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$INGEST_STUB_PORT" &
+INGEST_STUB_PID=$!
+trap 'kill "$INGEST_STUB_PID" 2>/dev/null; rm -rf "$TMP"' EXIT INT TERM
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -m1 -o /dev/null "http://127.0.0.1:$INGEST_STUB_PORT/events" 2>/dev/null && break
+    sleep 0.3
+done
+export BORING_INGEST_EVENTS_URL="http://127.0.0.1:$INGEST_STUB_PORT"
 
 make_fake_path() {
     fakebin="$1"
@@ -339,6 +351,7 @@ run_strict() {
     DOCTOR_FAKE_LOOPING="${DOCTOR_FAKE_LOOPING:-}" \
     BORING_HOME="$case_dir/boring" \
     BORING_URL="http://127.0.0.1:7700" \
+    BORING_EVENT_LOG="$case_dir/home/.cache/oh-my-boring/events.ndjson" \
     BORING_READINESS_NOTE_MAX_HOURS="${BORING_READINESS_NOTE_MAX_HOURS:-48}" \
     BORING_HERMES_HOME="${DOCTOR_TEST_HERMES_HOME:-$case_dir/hermes.absent}" \
     DOCTOR_AGENT_MOUNTS="${DOCTOR_AGENT_MOUNTS:-}" \
@@ -2099,6 +2112,9 @@ back_to_python hook-registrations \
 back_to_python midpoint \
     '"\$DRUDGE_BIN" doctor-probe midpoint 2>&1' \
     'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/scripts/uptake-verdict.py" --midpoint 2>\&1'
+back_to_python ingest-queue \
+    '"\$DRUDGE_BIN" doctor-probe ingest-queue --url "\$ingest_url" --hours "\$ingest_window_h" 2>/dev/null' \
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/ingest.py" "$ingest_url" 2>/dev/null'
 
 # Not measurable is red, once, with the reason — never a silent Python fallback.
 not_measurable() { # <label> <case-dir> <expected reason fragment> <once|any> [failed_* flag the doctor event must carry]
@@ -2148,12 +2164,13 @@ not_measurable "an abnormal exit of one probe is red with its reason" "$TMP/nm-a
 
 # rc 1 is the old snippet's uncaught exception and keeps its reading; a crash (101 = Rust panic)
 # must not fall through to that reading as 모름.
-for crash in "events sink-mode" "doctor-probe card-job" "doctor-probe card-judge" "events verdict-spool-loss" "doctor-probe duplicate-injections" "doctor-probe hook-registrations" "doctor-probe midpoint" "doctor-probe uptake-sensitivity" "doctor-probe uptake-self-check" "doctor-probe uptake-pipeline"; do
+for crash in "events sink-mode" "doctor-probe card-job" "doctor-probe card-judge" "events verdict-spool-loss" "doctor-probe duplicate-injections" "doctor-probe hook-registrations" "doctor-probe midpoint" "doctor-probe uptake-sensitivity" "doctor-probe uptake-self-check" "doctor-probe uptake-pipeline" "doctor-probe ingest-queue"; do
     c="$TMP/nm-crash-${crash#* }"
     case "$crash" in
         "events sink-mode"|"events verdict-spool-loss") flag=failed_eventlog ;;
         "doctor-probe card-job"|"doctor-probe card-judge") flag=failed_card ;;
         "doctor-probe midpoint") flag=failed_midpoint ;;
+        "doctor-probe ingest-queue") flag=failed_queue ;;
         *) flag=failed_hooks ;;
     esac
     make_case "$c" yes

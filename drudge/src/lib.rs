@@ -26,6 +26,7 @@ pub mod graph;
 pub mod hook;
 pub mod hook_registrations;
 pub mod ingest;
+pub mod ingest_probe;
 pub mod label_judge;
 pub mod ledger_probe;
 pub mod llm;

@@ -275,6 +275,13 @@ enum ProbeCmd {
     },
     /// The injection verdict's one-time progress gate (reads the engine's /events)
     Midpoint,
+    /// ok / failed / dead counts of the distill worker's `ingest_queue` events (reads `/events`)
+    IngestQueue {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        hours: u32,
+    },
     /// Hooks of ours registered twice in an agent config
     HookRegistrations {
         #[arg(long)]
@@ -403,6 +410,9 @@ async fn main() -> Result<()> {
                 drudge::ledger_probe::duplicate_injections(&env, ledger.as_deref(), now)
             }
             ProbeCmd::Midpoint => drudge::midpoint_probe::midpoint(&env, Utc::now()).await,
+            ProbeCmd::IngestQueue { url, hours } => {
+                drudge::ingest_probe::ingest_queue(url, *hours).await
+            }
             ProbeCmd::HookRegistrations { boring_home } => {
                 drudge::hook_registrations::hook_registrations(&env, boring_home)
             }
