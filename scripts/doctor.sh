@@ -1544,6 +1544,13 @@ if [ -n "$drudge_why" ]; then
 else
     ingest_verdict="$("$DRUDGE_BIN" doctor-probe ingest-queue --url "$ingest_url" --hours "$ingest_window_h" 2>/dev/null)" ||
         ingest_verdict="drudge doctor-probe ingest-queue exited $?"
+    # Three whole numbers or nothing: any other COUNT line would stop doctor inside the sums below.
+    case "$ingest_verdict" in
+        COUNT*)
+            printf '%s\n' "$ingest_verdict" | grep -qE '^COUNT	[0-9]+	[0-9]+	[0-9]+$' ||
+                ingest_verdict="unexpected answer from drudge doctor-probe ingest-queue: $ingest_verdict"
+            ;;
+    esac
 fi
 case "$ingest_verdict" in
     UNMEASURED)

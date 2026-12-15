@@ -61,4 +61,19 @@ scene "no row, item waiting over 1h = cannot measure"  7877 "✗" "cannot measur
 rm -rf "$queue"
 scene "no row, queue unreadable = cannot measure"      7878 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
 
+# A host CLI whose answer is not the line this doctor expects (an older or newer build): red with the
+# answer in the line, and doctor still runs to its end. The stub holds 5 ok, so only the CLI is wrong.
+answer_scene() {  # answer_scene <label> <port> <want-text> <shell that answers ingest-queue>
+    write_host_cli "$tmp/boring/drudge/target/release/drudge" \
+        "[ \"\${1:-} \${2:-}\" = \"doctor-probe ingest-queue\" ] && { $4; }"
+    scene "$1" "$2" "✗" "$3" 5 0 0
+    case "$out" in
+        *"doctor: drudge is "*) ;;
+        *) echo "FAIL: $1 — doctor stopped before its closing line"; fails=$((fails + 1)) ;;
+    esac
+}
+answer_scene "COUNT with no fields = cannot measure"     7879 "cannot measure distill ingest" "echo COUNT; exit 0"
+answer_scene "COUNT with words = cannot measure"         7880 "cannot measure distill ingest" "printf 'COUNT\\ta\\tb\\tc\\n'; exit 0"
+answer_scene "CLI without the subcommand = cannot measure" 7881 "ingest-queue exited 2" "exit 2"
+
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi
