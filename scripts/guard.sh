@@ -73,6 +73,8 @@ if [ -n "${BORING_TEST_DATABASE_URL:-}" ]; then
   env -u BORING_TEST_DATABASE_URL cargo test --quiet --doc || db_fail=1
   if [ "${GUARD_DB_SUITES:-}" = separate ]; then
     echo "3b) skipped here — the db-gate job runs scripts/guard-db.sh"
+    # Step 7's shell suites run target/debug/drudge. Building the tests/ targets used to leave it there; now nothing here does.
+    cargo build --quiet --bin drudge
   else
     "$ROOT/scripts/guard-db.sh" || db_fail=1
   fi
