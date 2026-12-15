@@ -1498,6 +1498,52 @@ async fn the_prune_keeps_rows_it_cannot_read_and_ages_out_by_age_alone() {
     assert_eq!(unreported, Some((json!(1), json!(1))));
 }
 
+/// 12-15 (third check, D1): a lone surrogate escape (`\ud800`) is JSON Python's `json` reads and
+/// serde refuses. Rust used to fold every serde error into "torn line" and drop it without a
+/// word; now a line Python reads and serde does not is left out and counted, as `NaN` is. Python's
+/// side is printed, not asserted: it reads the line and goes on when the escape sits in a field it
+/// never looks at, and dies on `UnicodeEncodeError` when the escape is in text it queues.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transcript_line_with_a_lone_surrogate_is_counted_not_dropped_in_silence() {
+    let (engine, door, dead) = fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let stamp = "2026-12-01T10:01:45Z";
+    let clean = scene("surrogate_clean");
+    let (_, clean_rs) = rust_side(&clean, &engine, &door, &dead, work.path()).await;
+    let shapes: Vec<(&'static str, String)> = vec![
+        (
+            "unrelated_field",
+            format!(
+                r#"{{"type":"user","timestamp":"{stamp}","x":"\ud800","message":{{"role":"user","content":"words in a row that is left out"}}}}"#
+            ),
+        ),
+        (
+            "inside_the_text",
+            format!(
+                r#"{{"type":"assistant","timestamp":"{stamp}","message":{{"role":"assistant","content":"an answer with \ud800 in the text"}}}}"#
+            ),
+        ),
+    ];
+    for (name, bad) in shapes {
+        let mut rows = long_rows();
+        rows.insert(2, bad);
+        let broken = scene(Box::leak(format!("surrogate_{name}").into_boxed_str())).rows(rows);
+        let (_, rs) = rust_side(&broken, &engine, &door, &dead, work.path()).await;
+        assert_eq!(rs.code, 0, "{name}: {}", rs.stderr);
+        assert!(
+            rs.stderr
+                .contains("[omb-distill] skipped 1 unreadable transcript line(s)"),
+            "{name}: {:?}",
+            rs.stderr
+        );
+        assert_eq!(
+            masked_files(&rs.files),
+            masked_files(&clean_rs.files),
+            "{name}: the queue is the session without that line"
+        );
+    }
+}
+
 /// 12-13: a transcript line with `NaN`, `Infinity` or `-Infinity` is an unreadable line, like the
 /// four shapes above: Rust leaves it out, says so, and queues the rest. Python reads those numbers
 /// and goes on (a field it never looks at, a TodoWrite status printed as `nan`) or dies on them
