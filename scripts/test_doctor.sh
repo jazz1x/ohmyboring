@@ -3,9 +3,21 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT INT TERM
 REAL_PY="$(command -v python3)"
 export ROOT REAL_PY
+
+# (d7d) doctor reads ingest_queue events from the engine; every scene below that expects a pass
+# needs a worker that landed something. A real stub answers (5 ok, 0 failed, 0 dead) — the check
+# stays on. The stalled/unreadable scenes live in test_doctor_distill.sh.
+INGEST_STUB_PORT=7886
+"$REAL_PY" "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$INGEST_STUB_PORT" &
+INGEST_STUB_PID=$!
+trap 'kill "$INGEST_STUB_PID" 2>/dev/null; rm -rf "$TMP"' EXIT INT TERM
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -m1 -o /dev/null "http://127.0.0.1:$INGEST_STUB_PORT/events" 2>/dev/null && break
+    sleep 0.3
+done
+export BORING_INGEST_EVENTS_URL="http://127.0.0.1:$INGEST_STUB_PORT"
 
 make_fake_path() {
     fakebin="$1"
@@ -378,6 +390,7 @@ run_strict() {
     DOCTOR_FAKE_LOOPING="${DOCTOR_FAKE_LOOPING:-}" \
     BORING_HOME="$case_dir/boring" \
     BORING_URL="http://127.0.0.1:7700" \
+    BORING_EVENT_LOG="$case_dir/home/.cache/oh-my-boring/events.ndjson" \
     BORING_READINESS_NOTE_MAX_HOURS="${BORING_READINESS_NOTE_MAX_HOURS:-48}" \
     BORING_HERMES_HOME="${DOCTOR_TEST_HERMES_HOME:-$case_dir/hermes.absent}" \
     DOCTOR_AGENT_MOUNTS="${DOCTOR_AGENT_MOUNTS:-}" \

@@ -1320,7 +1320,8 @@ for status in ("ok", "failed", "dead"):
         sys.exit(0)
 print("COUNT\t{ok}\t{failed}\t{dead}".format(**counts))
 PY
-ingest_verdict="$(python3 "$d7_tmp/ingest.py" "$BORING_URL" "$ingest_window_h" 2>/dev/null)" || ingest_verdict=""
+ingest_url="${BORING_INGEST_EVENTS_URL:-$BORING_URL}"  # tests point this at a stub; default is the engine
+ingest_verdict="$(python3 "$d7_tmp/ingest.py" "$ingest_url" "$ingest_window_h" 2>/dev/null)" || ingest_verdict=""
 case "$ingest_verdict" in
     COUNT*)
         ingest_ok="$(printf '%s' "$ingest_verdict" | cut -f2)"
@@ -1337,7 +1338,7 @@ case "$ingest_verdict" in
         fi
         ;;
     *)
-        bad "cannot measure distill ingest — could not read $BORING_URL/events (${ingest_verdict:-reader failed})"
+        bad "cannot measure distill ingest — could not read $ingest_url/events (${ingest_verdict:-reader failed})"
         failed_queue=1
         ;;
 esac
