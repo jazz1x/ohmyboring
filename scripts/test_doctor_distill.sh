@@ -1,7 +1,8 @@
 #!/bin/sh
-# doctor's distill-ingest line (d7d): a worker that runs but lands nothing. Four scenes against a
-# stub /events: stalled (failed+dead, no ok) = red, healthy = green, one ok among failures = green
-# (control: a bad session is not a stall), no row / engine down = red "cannot measure".
+# doctor's distill-ingest line (d7d): a worker that runs but lands nothing. Scenes against a stub
+# /events: stalled (failed+dead, no ok) = red, healthy = green, one ok among failures = green
+# (control: a bad session is not a stall), engine down = red "cannot measure", and no row at all
+# read against the queue.
 # Only the (d7d) line is asserted; doctor has no single-check mode, so it runs whole against a
 # fixture home. POSIX tools only (CI runner has no rg/fd/sd).
 set -u
@@ -46,7 +47,16 @@ scene() {
 scene "stalled: failed and dead, no ok = red"          7871 "✗" "distill ingest is failing — 0 ok of 9" 0 7 2
 scene "healthy: ok present = green"                    7872 "✓" "distill ingest: 5 ok of 5"             5 0 0
 scene "control: one ok among many failures = green"    7873 "✓" "distill ingest: 1 ok of 11"            1 8 2
-scene "no ingest_queue row at all = cannot measure"    7874 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
 scene "engine answers 500 = cannot measure"            7875 "✗" "cannot measure distill ingest — could not read" down
+
+# No row in the window is read against the queue: quiet weekend, just queued, nobody draining.
+queue="$tmp/home/.cache/boring-distill/queue"
+scene "no row, empty queue = nothing to do"            7874 "✓" "distill ingest: nothing to do" 0 0 0
+echo '{}' >"$queue/a.json"
+scene "no row, item just queued = green"               7876 "✓" "distill ingest: 0 ingest_queue events" 0 0 0
+touch -t 202001010000 "$queue/a.json"
+scene "no row, item waiting over 1h = cannot measure"  7877 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
+rm -rf "$queue"
+scene "no row, queue unreadable = cannot measure"      7878 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
 
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi
