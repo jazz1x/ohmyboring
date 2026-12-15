@@ -656,7 +656,8 @@ If you customized `~/.hermes/config.yaml` or `~/.hermes/scripts/briefing.py`, ba
 - SSOT docs: `drudge/{PHILOSOPHY,RUST-STYLE,ENFORCEMENT}.md`
 - `make guard` = `rustfmt --check` + `clippy -D warnings` + `cargo test` + Python py-compile and unit tests + shell guard tests + a vault data-steward dry-run
 - `make quality` = release acceptance drift gate for MCP tools, vector-mode docs, and removed dangerous surfaces
-- CI: `rust-gate` (includes `quality_gate`) · `gitleaks` · `cargo-deny` · `trivy` · `compose-config` · `docker-build` · `eval-gate`
+- CI: `rust-gate` (includes `quality_gate`; runs the DB suites once against a Postgres service) · `gitleaks` · `cargo-deny` (bans · licenses · sources) · `trivy` · `compose-config` · `docker-build` (builds the image once; `eval-gate` loads it) · `release-build` · `eval-gate`
+- Scheduled (not on PRs): `deny-advisories` (cargo-deny advisories, daily) · `db-tests` (the `#[ignore]` pg+surreal suites, daily)
 - `unsafe_code = "forbid"`
 
 ---

@@ -65,7 +65,7 @@ root cause rather than papering over the symptom.
   `chore: …`). PRs are squash-merged, so the PR title becomes the commit.
 - Fill in the PR template (background / changes / result / review points).
 - A PR must be green on CI before it can merge: the structural gate (includes the
-  release `quality_gate` tests), secret scan (gitleaks), supply-chain gate (cargo-deny), and
+  release `quality_gate` tests), secret scan (gitleaks), supply-chain gate (cargo-deny bans · licenses · sources; RUSTSEC advisories run daily, not on PRs), and
   security scan (trivy), compose-config, docker-build, and the behavioral
   eval-gate.
 
