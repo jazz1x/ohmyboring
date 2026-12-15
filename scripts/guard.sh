@@ -60,12 +60,10 @@ echo "3) test…"
 # --no-fail-fast: cargo stops starting later test binaries once one fails, which hid every binary after the
 # first red.
 # Without BORING_TEST_DATABASE_URL (local, pre-commit) one `cargo test` runs every target and the DB
-# suites print SKIP. CI sets it on this step (rust-gate has a Postgres service), and then every test
-# target still runs exactly once — C-TRUNK-CI2 moved here the per-suite DB loop eval-gate used to run
-# a second time: unit targets (lib/bins/doc, no DB — they run with the URL unset as they always did),
-# then each tests/*.rs alone and serial, because those suites share one database (parallel
-# `CREATE EXTENSION` in Store::open races: "pg_extension_name_index"). One invocation per binary so a
-# red suite cannot hide the ones after it.
+# suites print SKIP. With it (CI, or a local throwaway pg) every target still runs exactly once:
+# unit targets (lib/bins/doc, no DB) here, then scripts/guard-db.sh runs each tests/ target alone and serial.
+# CI's rust-gate sets GUARD_DB_SUITES=separate so that last part is left to the parallel db-gate job
+# (C-TRUNK-CI2); a local run leaves it unset, so guard.sh still runs every suite.
 if [ -n "${BORING_TEST_DATABASE_URL:-}" ]; then
   db_fail=0
   # cargo refuses `--doc` together with other target selectors, so doc tests are a second invocation.
@@ -73,10 +71,11 @@ if [ -n "${BORING_TEST_DATABASE_URL:-}" ]; then
   env -u BORING_TEST_DATABASE_URL cargo test --quiet --lib --bins || db_fail=1
   echo "3a') cargo test --doc (no DB)…"
   env -u BORING_TEST_DATABASE_URL cargo test --quiet --doc || db_fail=1
-  for db_suite in $(ls tests/*.rs | xargs -n1 basename | sed 's/\.rs$//'); do
-    echo "3b) cargo test --test $db_suite (DB, --test-threads=1)…"
-    cargo test --quiet --test "$db_suite" -- --test-threads=1 || { echo "FAILED: $db_suite"; db_fail=1; }
-  done
+  if [ "${GUARD_DB_SUITES:-}" = separate ]; then
+    echo "3b) skipped here — the db-gate job runs scripts/guard-db.sh"
+  else
+    "$ROOT/scripts/guard-db.sh" || db_fail=1
+  fi
   [ "$db_fail" -eq 0 ] || exit 1
 else
   cargo test --quiet --no-fail-fast

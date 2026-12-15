@@ -655,7 +655,7 @@ curl -s -X POST http://localhost:7710/mcp \
 - SSOT 문서: `drudge/{PHILOSOPHY,RUST-STYLE,ENFORCEMENT}.md`
 - `make guard` = `rustfmt --check` + `clippy -D warnings` + `cargo test` + Python py-compile·단위 테스트 + 셸 가드 테스트 + vault data-steward dry-run
 - `make quality` = MCP tool, vector 모드 문서, 제거된 위험 surface의 릴리즈 수용성 drift 게이트
-- CI: `rust-gate` (includes `quality_gate`; runs the DB suites once against a Postgres service) · `gitleaks` · `cargo-deny` (bans · licenses · sources) · `trivy` · `compose-config` · `docker-build` (builds the image once; `eval-gate` loads it) · `release-build` · `eval-gate`
+- CI: `rust-gate` (includes `quality_gate`; unit targets and the Python DB suites against a Postgres service) · `db-gate` (the drudge `tests/` DB suites, run in parallel with `rust-gate`) · `gitleaks` · `cargo-deny` (bans · licenses · sources) · `trivy` · `compose-config` · `docker-build` (builds the image once; `eval-gate` loads it) · `release-build` · `eval-gate`
 - Scheduled (not on PRs): `deny-advisories` (cargo-deny advisories, daily) · `db-tests` (the `#[ignore]` pg+surreal suites, daily)
 - `unsafe_code = "forbid"`
 
