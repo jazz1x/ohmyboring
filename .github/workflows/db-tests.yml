@@ -4,7 +4,7 @@ name: db-tests
 # PR 의 CI(ci.yml)는 `cargo test` 를 --ignored 없이 돌리므로 이 시험들은 어느 PR 에서도 돌지 않았다.
 # PR 에서 돌리기엔 surreal 을 띄워야 하고 시험 수가 많아서(숫자는 PR 본문) 정기 실행으로 뗐다.
 #
-# 이 파일에는 pull_request 트리거가 없다 — PR 에서는 돌지 않는다.
+# pull_request 트리거는 이 파일을 고치는 PR 에만 걸린다(paths) — 설정을 고치면 그 PR 에서 한 번 돌려 본다.
 #
 # 빨강이 어디에 남는가: Actions 탭의 이 워크플로 실행이 실패로 남고(`gh run list --workflow db-tests.yml`),
 # GitHub 은 정기(schedule) 실행의 실패를 이 파일의 cron 줄을 마지막으로 고친 사람에게 알린다.
@@ -13,6 +13,9 @@ on:
   schedule:
     - cron: "47 20 * * *" # 매일 20:47 UTC (= 05:47 KST)
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/db-tests.yml"
 
 permissions:
   contents: read
