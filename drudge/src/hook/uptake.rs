@@ -236,8 +236,9 @@ struct RawRecord {
 /// What the scorer left out because the writers do not write it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Skipped {
-    /// Lines that are JSON (or would be, but for a `NaN`) and are not a record, and records with a
-    /// field of another type.
+    /// Lines serde refuses for any reason but a write cut off at its end (garbage, `NaN`,
+    /// `Infinity`, a lone surrogate escape, `1e999`), lines that are JSON and are not a record, and
+    /// records with a field of another type.
     pub records: usize,
     /// Hits with a field of another type, inside records that were kept.
     pub hits: usize,

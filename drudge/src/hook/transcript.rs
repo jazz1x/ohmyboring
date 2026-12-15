@@ -4,8 +4,11 @@
 //! The Python reader is the reference: same turns, same `[tool]` lines, same 200-character cut.
 //! One difference is intended (C-PORT-S8-1 W4): a line or block Python dies on — a row that is not
 //! an object, a `message` that is a string, a text block whose `text` is null, a Bash `command`
-//! that is not text, a line serde cannot read but Python's `json` can (`NaN` or `Infinity`, a lone
-//! surrogate escape) — is skipped and counted, so one unreadable row no longer costs the session. Every other shape Python raises on is still a [`Crash`].
+//! that is not text, a line serde refuses — is skipped and counted, so one unreadable row no longer
+//! costs the session. The line is sorted by serde's own error class, not by where it sits: a line
+//! that ends inside a value (`Category::Eof`, a write cut off) is a torn tail and goes unsaid;
+//! every other refusal (garbage, `NaN`, `Infinity`, a lone surrogate escape, `1e999`) is counted.
+//! Every other shape Python raises on is still a [`Crash`].
 
 use super::pyfmt::{py_prefix, py_repr_value, strip, truthy};
 use super::{Crash, Env, HARNESS_PREFIXES, env_int};
@@ -771,6 +774,7 @@ pub fn format_of(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -801,6 +805,30 @@ mod tests {
             read_json(r#"{"text": "NaN Infinity"}"#),
             Json::Value(_)
         ));
+    }
+
+    /// C-PORT-S8-1 12-15 on the codex reader: a line serde refuses for any reason but Eof is left
+    /// out and counted (the count is what `hook distill` prints on stderr); a line cut off at its
+    /// end is a torn tail and goes unsaid. The rest of the session is read either way.
+    #[test]
+    fn codex_lines_serde_refuses_are_counted_and_a_torn_tail_is_not() {
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs(&[]);
+        for (name, bad, counted) in [
+            // Ends inside a value: Eof, so torn, even in the middle of the file.
+            ("cut_off_in_the_middle", r#"{"a": 1"#, 0usize),
+            ("garbage_key", "{torn", 1),
+            ("garbage_word", "garbage", 1),
+            ("nan", r#"{"a": NaN}"#, 1),
+            ("trailing_comma", r#"{"a": 1,}"#, 1),
+        ] {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, format!("{user}\n{bad}\n{user}\n")).unwrap();
+            let read = extract_codex(path.to_str().unwrap(), &env).unwrap();
+            assert_eq!(read.skipped_lines, counted, "{name}");
+            assert_eq!(read.text, "[user] hello\n[user] hello", "{name}");
+        }
     }
 
     #[test]
