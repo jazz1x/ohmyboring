@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 ## [Unreleased]
 
 ### Changed
+- **fix(doctor): 증류가 실패만 내며 돌면 빨강 — 큐 나이로는 안 보인다 (d7d)** — 2026-12-12 증류 API 키가 401 을 내 사흘 멈췄는데 d7a 는 실패 항목이 5번 뒤 `.dead` 로 빠져 큐가 늘 새것이라 못 보았고, d7b 는 워커가 exit 0 이라 못 보았다. 워커가 엔진에 남기는 사건(`component=hermes-ingest-worker`, `event=ingest_queue`)을 status 별(ok·failed·dead)로 최근 `BORING_INGEST_WINDOW_H`(기본 24)시간만 요청에 실어 읽고, ok 가 0 이고 failed·dead 가 있으면 빨강. 엔진을 못 읽으면 「cannot measure」 빨강. 창에 행이 없으면 큐와 견준다 — 큐가 비었으면 할 일 없음(초록, 조용한 주말), 1시간 넘게 기다린 항목이 있거나 큐를 못 읽으면 빨강. 시험: `scripts/test_doctor_distill.sh`(멈춤·정상·실패 속 ok 하나(통제)·엔진 500·0행 넷).
 - **chore(deps): serde_json 1.0.157 · serde 1.0.230 · pin-project-lite 0.2.19** — main 의 필수 검사 cargo-deny 가 RUSTSEC-2026-0649·0650·0659(모두 serde_json 1.0.151)와 yanked 4건으로 빨개 main 으로 가는 PR 이 모두 막혔다. 걸린 crate 만 올렸고 버전은 트렁크(#574)와 같다. 예외로 덮지 않았다.
 - **fix(doctor): 같은 훅 두 번(d5e)을 (이벤트, 스크립트) 짝으로 센다 (C-HOOK-TWICE1)** — `distill-session.py` 를 SessionEnd 와 PreCompact 에 한 번씩 등록하면(11-30 일부러 붙임) 스크립트 단위 계수가 2 로 읽어 「HOOK REGISTERED TWICE」 오탐을 냈다. 이제 같은 이벤트에 같은 스크립트가 둘 이상일 때만 빨강이고 줄에 `event=` 가 붙는다. 시험: SessionEnd+PreCompact 한 번씩 = 초록(통제), PreCompact 두 번 = 빨강(변이) — 옛 구현 사본에서 통제 시험이 빨개짐을 확인.
 - **feat(verdict): 주입 채널 판정 기간을 2026-12-03~12-09(7일, 연장 없음)로 다시 미리 등록한다** — `WINDOW_SINCE`·`WINDOW_UNTIL`·`MIDPOINT`(12-06). 지난 기간 11-23~11-29 는 11-26~29 주입이 꺼져 있어(노트 40269) 판정 무효다. 지표·하한·문턱은 그대로. 주입 훅(`hooks/recall.py`)은 같은 날 다시 켠다.
