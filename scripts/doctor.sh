@@ -1294,6 +1294,54 @@ PY
     esac
 fi
 
+# (d7d) A distill worker that runs but lands nothing. 2026-12-12 the distill API key began to 401:
+# every item failed five times and was moved to .dead, so the queue (d7a) always looked new, and the
+# worker exited 0 so the cron output (d7b) never said "script failed". Three days, no red. The
+# worker's own engine events do record it: component=hermes-ingest-worker, event=ingest_queue,
+# status ok|failed|dead. Red when the last BORING_INGEST_WINDOW_H hours (default 24) hold no ok while
+# failed or dead rows exist. One ok clears it on purpose: a single bad session is not a stall, and
+# the 24h window turns the 12-12 stall red the next day. "No reading" is red: an engine that cannot
+# be asked, or a window with no ingest_queue row at all, must not look like a healthy quiet.
+ingest_window_h="${BORING_INGEST_WINDOW_H:-24}"
+cat >"$d7_tmp/ingest.py" <<'PY'
+import json, sys, urllib.parse, urllib.request
+
+base, hours = sys.argv[1], sys.argv[2]
+counts = {}
+for status in ("ok", "failed", "dead"):
+    query = urllib.parse.urlencode({"component": "hermes-ingest-worker", "event": "ingest_queue",
+                                    "status": status, "since_hours": hours, "limit": 1000})
+    try:
+        with urllib.request.urlopen(f"{base}/events?{query}", timeout=10) as resp:
+            entries = json.load(resp)["entries"]
+        counts[status] = len(entries)
+    except Exception as exc:  # any failure to read is 모름, never 0
+        print(f"UNREADABLE\t{status}\t{type(exc).__name__}")
+        sys.exit(0)
+print("COUNT\t{ok}\t{failed}\t{dead}".format(**counts))
+PY
+ingest_verdict="$(python3 "$d7_tmp/ingest.py" "$BORING_URL" "$ingest_window_h" 2>/dev/null)" || ingest_verdict=""
+case "$ingest_verdict" in
+    COUNT*)
+        ingest_ok="$(printf '%s' "$ingest_verdict" | cut -f2)"
+        ingest_failed="$(printf '%s' "$ingest_verdict" | cut -f3)"
+        ingest_dead="$(printf '%s' "$ingest_verdict" | cut -f4)"
+        if [ "$((ingest_ok + ingest_failed + ingest_dead))" -eq 0 ]; then
+            bad "cannot measure distill ingest — no ingest_queue event in the last ${ingest_window_h}h (an empty window is not a healthy one)"
+            failed_queue=1
+        elif [ "$ingest_ok" -eq 0 ]; then
+            bad "distill ingest is failing — 0 ok of $((ingest_ok + ingest_failed + ingest_dead)) ingest_queue events in the last ${ingest_window_h}h (failed $ingest_failed, dead $ingest_dead); the queue looks new because failures end in .dead"
+            failed_queue=1
+        else
+            ok "distill ingest: $ingest_ok ok of $((ingest_ok + ingest_failed + ingest_dead)) ingest_queue events in the last ${ingest_window_h}h (failed $ingest_failed, dead $ingest_dead)"
+        fi
+        ;;
+    *)
+        bad "cannot measure distill ingest — could not read $BORING_URL/events (${ingest_verdict:-reader failed})"
+        failed_queue=1
+        ;;
+esac
+
 # (d7c) A shared path that points at a worktree. A worktree is deleted when its branch is done, and
 # whatever still reads through it reads nothing — silently. Two readers matter: the hermes
 # container's mounts, and the global Claude hooks.
