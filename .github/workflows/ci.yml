@@ -148,12 +148,15 @@ jobs:
         with:
           workspaces: drudge
           shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
-      # tests/hermes_memory_parity.rs runs the boring-memory plugin itself, which imports langgraph and
-      # langchain-core (the `memory` extra) on its first turn; the other parity suites need only stdlib.
-      # The test picks up this checkout's .venv/bin/python, and names the missing module if it is absent.
+      # Parity suites that run a Python side (tests/hermes_memory_parity.rs runs the boring-memory plugin,
+      # which imports langgraph and langchain-core on its first turn; the hermes card suites import
+      # slack_sdk) need the same Python dependency rust-gate installs. The tests pick up this checkout's
+      # .venv/bin/python and name the missing module if it is absent; the stdlib-only ones do not care.
       - uses: astral-sh/setup-uv@v7
-      - name: install the plugin's Python dependency (hermes_memory_parity)
-        run: uv sync --locked --extra memory
+      - name: install the declared Python dependency (parity suites)
+        run: |
+          uv sync --locked --extra memory
+          uv pip install --quiet -r requirements.txt
       - name: DB suites (guard-db.sh)
         env:
           BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
