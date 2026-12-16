@@ -37,6 +37,7 @@ mod register_http_tests;
 mod remember_defer;
 #[cfg(test)]
 mod remember_defer_tests;
+mod request_log;
 mod scheduler;
 mod search_route;
 pub(crate) mod split_settle;
@@ -1986,6 +1987,16 @@ fn spawn_note_index_prefill(state: &AppState) {
 
 /// 서버가 쓰는 라우트 표. 테스트가 같은 표를 라우터로 호출한다.
 pub(crate) fn build_router(state: AppState) -> axum::Router {
+    build_router_with_sink(state, request_log::stderr_sink())
+}
+
+fn build_router_with_sink(state: AppState, sink: request_log::LineSink) -> axum::Router {
+    route_table(state).layer(axum::middleware::from_fn(move |req, next| {
+        request_log::log_5xx(Arc::clone(&sink), req, next)
+    }))
+}
+
+fn route_table(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/health", get(http::health))
         .route("/ask", post(http::handle_ask))
