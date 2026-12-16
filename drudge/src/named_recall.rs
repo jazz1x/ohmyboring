@@ -190,9 +190,11 @@ fn frontmatter_value(frontmatter: &str, name: &str) -> String {
     String::new()
 }
 
-/// One note's block: title, date and the whole body folded to one line. `text` `None` is a note
-/// the vault does not have — said aloud, because "that note is not known" is the point.
-pub(crate) fn note_block(note_id: &str, text: Option<&str>) -> String {
+/// One note's block: title, date and the body folded to one line — all of it for `None`, else the
+/// first `body_chars` characters (the door promises the whole note; one Slack turn takes 800).
+/// `text` `None` is a note the vault does not have — said aloud, because "that note is not known"
+/// is the point.
+pub(crate) fn note_block(note_id: &str, text: Option<&str>, body_chars: Option<usize>) -> String {
     let Some(text) = text else {
         return format!("- {note_id} 은 볼트에 없음");
     };
@@ -209,33 +211,42 @@ pub(crate) fn note_block(note_id: &str, text: Option<&str>) -> String {
     if !date.is_empty() {
         lines.push(format!("  날짜: {date}"));
     }
-    let excerpt = body
+    let folded = body
         .split(py_space)
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let excerpt: String = match body_chars {
+        Some(n) => folded.chars().take(n).collect(),
+        None => folded,
+    };
     if !excerpt.is_empty() {
         lines.push(format!("  {excerpt}"));
     }
     lines.join("\n")
 }
 
-/// What goes before the search answer: one block per number in `query`, joined by a blank line,
-/// or `None` when the query names no number. `read` fetches one note (see [`read_note`]); its
-/// error stops the whole prefix — the caller then returns the plain answer.
+/// One block per number in `query`, in order. `read` fetches one note (see [`read_note`]); its
+/// error stops the whole list.
+pub(crate) fn blocks_for(
+    query: &str,
+    body_chars: Option<usize>,
+    read: impl Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<Vec<String>> {
+    named_ids(query)
+        .iter()
+        .map(|id| Ok(note_block(id, read(id)?.as_deref(), body_chars)))
+        .collect()
+}
+
+/// What goes before the search answer: the blocks joined by a blank line, or `None` when the query
+/// names no number. A read error stops the whole prefix — the caller then returns the plain answer.
 pub(crate) fn prefix_for(
     query: &str,
     read: impl Fn(&str) -> io::Result<Option<String>>,
 ) -> io::Result<Option<String>> {
-    let ids = named_ids(query);
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    let mut blocks = Vec::with_capacity(ids.len());
-    for id in &ids {
-        blocks.push(note_block(id, read(id)?.as_deref()));
-    }
-    Ok(Some(blocks.join("\n\n")))
+    let blocks = blocks_for(query, None, read)?;
+    Ok((!blocks.is_empty()).then(|| blocks.join("\n\n")))
 }
 
 /// The recall answer the door returns: the numbered blocks, a blank line, the search answer.
@@ -275,6 +286,23 @@ mod tests {
 
     #[test]
     fn absent_note_is_said() {
-        assert_eq!(note_block("wiki-1234", None), "- wiki-1234 은 볼트에 없음");
+        assert_eq!(
+            note_block("wiki-1234", None, None),
+            "- wiki-1234 은 볼트에 없음"
+        );
+    }
+
+    #[test]
+    fn body_cap_counts_characters_after_folding() {
+        let text = format!(
+            "---\ntitle: t\n---\n{}\n\n{}",
+            "가".repeat(5),
+            "나".repeat(5)
+        );
+        assert_eq!(
+            note_block("wiki-1234", Some(&text), Some(7)),
+            "- 노트 wiki-1234 — t\n  가가가가가 나나"
+        );
+        assert!(note_block("wiki-1234", Some(&text), None).ends_with("나나나나나"));
     }
 }
