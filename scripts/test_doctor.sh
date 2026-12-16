@@ -10,10 +10,11 @@ export ROOT REAL_PY
 # (d7d) doctor reads ingest_queue events from the engine; every scene below that expects a pass
 # needs a worker that landed something. A real stub answers (5 ok, 0 failed, 0 dead) — the check
 # stays on. The stalled/unreadable scenes live in test_doctor_distill.sh.
-INGEST_STUB_PORT=7886
-"$REAL_PY" "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$INGEST_STUB_PORT" &
+. "$ROOT/scripts/lib/stub_port.sh"
+"$REAL_PY" "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$TMP/ingest-stub.port" &
 INGEST_STUB_PID=$!
 trap 'kill "$INGEST_STUB_PID" 2>/dev/null; rm -rf "$TMP"' EXIT INT TERM
+INGEST_STUB_PORT="$(await_stub_port "$TMP/ingest-stub.port")"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     curl -s -m1 -o /dev/null "http://127.0.0.1:$INGEST_STUB_PORT/events" 2>/dev/null && break
     sleep 0.3
