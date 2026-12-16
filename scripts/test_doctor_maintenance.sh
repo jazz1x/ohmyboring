@@ -17,7 +17,7 @@ STUB="$ROOT/scripts/lib/health_stub.py"
 fails=0
 SRV=""
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap '[ -z "${SRV:-}" ] || kill "$SRV" 2>/dev/null; rm -rf "$tmp"' EXIT
 # doctor now asks the host CLI for its event and hook probes, so every run gets a fixture checkout
 # with the real debug drudge behind a wrapper, and a throwaway HOME for the spool it writes to.
 export HOME="$tmp/home"

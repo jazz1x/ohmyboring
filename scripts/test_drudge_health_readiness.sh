@@ -22,6 +22,12 @@ trap 'rm -rf "$TMP"; [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null' EXIT
 fails=0
 check() {
     label="$1"; expected="$2"; url="$3"
+    if [ "${stub_down:-0}" = 1 ]; then  # a check against a stub that never answered proves nothing
+        stub_down=0
+        echo "FAIL: $label — stub server did not come up"
+        fails=$((fails + 1))
+        return 0
+    fi
     check_drudge_db_healthy "$url" >/dev/null 2>&1
     actual=$?
     if [ "$actual" = "$expected" ]; then
@@ -39,11 +45,8 @@ serve_once() {
     rm -f "$TMP/stub.port"
     python3 "$ROOT/scripts/lib/health_stub.py" "$1" "$TMP/stub.port" &
     SRV=$!
-    if ! port="$(await_stub_port "$TMP/stub.port")"; then
-        port=1  # nothing listens there: the check below fails next to this FAIL
-        echo "FAIL: stub server did not come up"
-        fails=$((fails + 1))
-    fi
+    stub_down=0
+    port="$(await_stub_port "$TMP/stub.port")" || stub_down=1
 }
 
 stop_server() { [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null; SRV=""; sleep 0.2; }

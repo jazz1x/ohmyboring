@@ -19,14 +19,12 @@ trap '[ -n "$srv" ] && kill "$srv" 2>/dev/null; rm -rf "$tmp"' EXIT
 install_host_cli "$tmp/boring"
 
 . "$ROOT/scripts/lib/stub_port.sh"
-serve() {  # serve <stub args...> — the stub picks its own port; it lands in $port
+serve() {  # serve <stub args...> — the stub picks its own port; it lands in $port, stub_down=1 if it never answered
     rm -f "$tmp/stub.port"
     python3 "$STUB" "$@" "$tmp/stub.port" &
     srv=$!
-    if ! port="$(await_stub_port "$tmp/stub.port")"; then
-        port=1  # nothing listens there: the scene reads as cannot-measure, next to the FAIL below
-        echo "FAIL: stub did not come up"; fails=$((fails + 1))
-    fi
+    stub_down=0
+    port="$(await_stub_port "$tmp/stub.port")" || stub_down=1
 }
 stop() { [ -n "$srv" ] && { kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; }; srv=""; }
 
@@ -34,6 +32,11 @@ stop() { [ -n "$srv" ] && { kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; };
 scene() {
     label="$1"; mark="$2"; text="$3"; shift 3
     serve "$@"
+    if [ "$stub_down" = 1 ]; then  # a scene read against a stub that never answered proves nothing
+        stop
+        echo "FAIL: $label — stub did not come up"; fails=$((fails + 1))
+        return 0
+    fi
     out="$(env HOME="$tmp/home" BORING_HOME="$tmp/boring" BORING_URL="http://127.0.0.1:$port" \
         BORING_EVENT_LOG="$tmp/home/.cache/oh-my-boring/events.ndjson" \
         BORING_SKIP_LEDGER_PROBE=1 BORING_SKIP_CONFIG_PROBE=1 BORING_HERMES_HOME="$tmp/hermes" \
