@@ -41,6 +41,8 @@ const NOW: &str = "2026-09-28T09:00:00+09:00";
 const TOKEN: &str = "tok-parity";
 const CHANNEL: &str = "D0123456789";
 const CONCURRENCY: usize = 8;
+/// The discard port: nothing listens there, so a connection through it is refused.
+const NO_ONE: &str = "http://127.0.0.1:9";
 
 const ANSWER: &str = "# kb-rag-bot\n- Blocked: 컨플루언스 상태 확인 불가\n- Next: 색인 재시도\n- Done: 임베딩 배치 끝\n\n# foodspring-front\n- Next: 샘플링 확인\n- Decision: 캐시는 하루\n";
 const DAILY: &str = "---\nid: daily\n---\n# kb-rag-bot\n- Blocked: 컨플루언스 상태 확인 불가 {n}\n- Done: 배치 {n}\n\n# foodspring-front\n- Next: 샘플링 확인 {n}\n";
@@ -66,10 +68,16 @@ fn python() -> String {
 fn python_ready() {
     static CHECKED: OnceLock<()> = OnceLock::new();
     CHECKED.get_or_init(|| {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/weekly_card_parity");
         let out = Command::new(python())
-            .args(["-c", "import slack_sdk, langgraph"])
+            .args([
+                "-c",
+                "import slack_sdk, langgraph, sitecustomize; print(sitecustomize.__file__)",
+            ])
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("PYTHONPATH", &fixtures)
             .output()
             .unwrap_or_else(|e| panic!("cannot start python ({}): {e}", python()));
         assert!(
@@ -77,6 +85,16 @@ fn python_ready() {
             "python ({}) cannot import slack_sdk and langgraph: {}",
             python(),
             String::from_utf8_lossy(&out.stderr)
+        );
+        // the shim is what keeps Python off the real Slack: another `sitecustomize` ahead of it
+        // on the path would leave the guard off without a word
+        let loaded = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let want = fixtures.join("sitecustomize.py");
+        assert_eq!(
+            std::fs::canonicalize(&loaded).ok(),
+            std::fs::canonicalize(&want).ok(),
+            "python loads {loaded} as sitecustomize, not the guard shim {}",
+            want.display()
         );
     });
 }
@@ -234,7 +252,7 @@ struct Case {
     engine_at: At,
     slack: (u16, Vec<u8>),
     slack_at: At,
-    events_get: (u16, String),
+    events_get: (u16, Vec<u8>),
     events_post: u16,
     spool_pre: Option<String>,
     spool_blocked: bool,
@@ -244,6 +262,9 @@ struct Case {
     vault_under_home: bool,
     vault_via_boring_home: bool,
     bad_file: Option<Vec<u8>>,
+    /// Where an address that is not on this machine is sent: a port nobody listens on, so that
+    /// whatever either side tries to reach outside fails at once. Only the guard test changes it.
+    proxy: String,
     /// (exit code, requests Slack should have seen): what both sides must agree on, so that two
     /// sides failing the same wrong way are not a pass.
     expect: Option<(i32, usize)>,
@@ -270,7 +291,7 @@ fn base() -> Case {
         engine_at: At::Fake,
         slack: (200, br#"{"ok": true, "ts": "1234.5678"}"#.to_vec()),
         slack_at: At::Fake,
-        events_get: (200, json!({"entries": []}).to_string()),
+        events_get: (200, json!({"entries": []}).to_string().into_bytes()),
         events_post: 200,
         spool_pre: None,
         spool_blocked: false,
@@ -280,12 +301,13 @@ fn base() -> Case {
         vault_under_home: false,
         vault_via_boring_home: false,
         bad_file: None,
+        proxy: NO_ONE.to_owned(),
         expect: Some((0, 1)),
     }
 }
 
-fn entries(rows: &[Value]) -> (u16, String) {
-    (200, json!({"entries": rows}).to_string())
+fn entries(rows: &[Value]) -> (u16, Vec<u8>) {
+    (200, json!({"entries": rows}).to_string().into_bytes())
 }
 
 fn posted_row(week: &str, ts: &str) -> Value {
@@ -399,7 +421,7 @@ fn scenes() -> Vec<Scene> {
             "already-posted-from-the-spool",
             FULL_ONLY,
             |c| {
-                c.events_get = (500, "{}".to_owned());
+                c.events_get = (500, b"{}".to_vec());
                 c.spool_pre = Some(format!("{}\n", posted_row("2026-W40", "3.3")));
             },
             (NO_POST, NO_POST),
@@ -407,7 +429,7 @@ fn scenes() -> Vec<Scene> {
         s(
             "events-reply-is-not-json",
             FULL_ONLY,
-            |c| c.events_get = (200, "nope".to_owned()),
+            |c| c.events_get = (200, b"nope".to_vec()),
             any,
         ),
         s(
@@ -433,6 +455,44 @@ fn scenes() -> Vec<Scene> {
                 c.events_get = entries(&[json!({"week": "2026-W40", "ts": 7})]);
             },
             (NO_POST, NO_POST),
+        ),
+        // Python's `.decode("utf-8")` of the reply is outside its `except`, so the run dies (3)
+        // before anything is posted; the spool is not consulted.
+        s(
+            "events-reply-is-not-utf8",
+            FULL_ONLY,
+            |c| c.events_get = (200, vec![b'{', 0xFF, 0xFE, b'}']),
+            (FAILED_RUN, FAILED_RUN),
+        ),
+        // The spool keeps only the last 20 rows of the event: the W40 row is the 23rd of 25.
+        s(
+            "spool-holds-more-than-twenty-rows",
+            FULL_ONLY,
+            |c| {
+                c.events_get = (500, b"{}".to_vec());
+                let rows: Vec<String> = (1..=25)
+                    .map(|i| {
+                        let week = if i == 23 { "2026-W40" } else { "2026-W39" };
+                        posted_row(week, &format!("{i}.5")).to_string()
+                    })
+                    .collect();
+                c.spool_pre = Some(format!("{}\n", rows.join("\n")));
+            },
+            (NO_POST, NO_POST),
+        ),
+        // The clock: half past midnight on Monday is still Monday in Seoul (Sunday in UTC), and
+        // late Sunday night is the week before.
+        s(
+            "monday-half-past-midnight-in-seoul",
+            ALL_DAYS,
+            |c| "2026-09-28T00:30:00+09:00".clone_into(&mut c.now),
+            any,
+        ),
+        s(
+            "sunday-half-past-eleven-in-seoul",
+            ALL_DAYS,
+            |c| "2026-09-27T23:30:00+09:00".clone_into(&mut c.now),
+            any,
         ),
         // The pins: the post, and what the engine can say.
         s("engine-answers", ALL_DAYS, |_| {}, any),
@@ -624,6 +684,39 @@ fn scenes() -> Vec<Scene> {
             },
             (FAILED_RUN, FAILED_RUN),
         ),
+        // A number urlopen cannot take raises outside the `except`, so the run ends at 3.
+        s(
+            "events-sink-timeout-is-nan",
+            FULL_ONLY,
+            |c| {
+                c.env.push(("BORING_EVENT_SINK_TIMEOUT", "nan".to_owned()));
+            },
+            (FAILED_RUN, FAILED_RUN),
+        ),
+        s(
+            "events-sink-timeout-is-negative",
+            FULL_ONLY,
+            |c| {
+                c.env.push(("BORING_EVENT_SINK_TIMEOUT", "-1".to_owned()));
+            },
+            (FAILED_RUN, FAILED_RUN),
+        ),
+        s(
+            "events-sink-timeout-is-infinite",
+            FULL_ONLY,
+            |c| {
+                c.env.push(("BORING_EVENT_SINK_TIMEOUT", "inf".to_owned()));
+            },
+            (FAILED_RUN, FAILED_RUN),
+        ),
+        s(
+            "events-sink-timeout-is-ten-billion-seconds",
+            FULL_ONLY,
+            |c| {
+                c.env.push(("BORING_EVENT_SINK_TIMEOUT", "1e10".to_owned()));
+            },
+            (FAILED_RUN, FAILED_RUN),
+        ),
         s(
             "a-vault-file-is-not-utf8",
             SOME_DAYS,
@@ -690,7 +783,7 @@ struct Seen {
 struct Fake {
     engine: Option<(u16, Vec<u8>)>,
     slack: (u16, Vec<u8>),
-    events_get: (u16, String),
+    events_get: (u16, Vec<u8>),
     events_post: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
@@ -731,7 +824,7 @@ async fn route(
         return answer(fake.slack.0, fake.slack.1.clone());
     }
     match (method.as_str(), path.trim_start_matches('/')) {
-        ("GET", "events") => answer(fake.events_get.0, fake.events_get.1.clone().into_bytes()),
+        ("GET", "events") => answer(fake.events_get.0, fake.events_get.1.clone()),
         ("POST", "events") => answer(fake.events_post, b"{}".to_vec()),
         ("POST", "weekly") => match &fake.engine {
             Some((status, text)) => answer(*status, text.clone()),
@@ -846,6 +939,13 @@ fn run_side(python_side: bool, case: &Case, world: &Path, urls: &Urls) -> Out {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", world)
         .env("BORING_EVENT_LOG", spool_path(world, case))
+        // reqwest and urllib both send what is not loopback to the proxy; the fakes are loopback
+        .env("HTTP_PROXY", &case.proxy)
+        .env("HTTPS_PROXY", &case.proxy)
+        .env("http_proxy", &case.proxy)
+        .env("https_proxy", &case.proxy)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .env("BORING_SLACK_API_URL", &urls.slack)
         .env(
             "BORING_DOOR_URL",
@@ -1128,6 +1228,78 @@ async fn weekly_card_answers_like_weekly_card_py() {
     }
     let verdicts = run_all(cases).await;
     report(&verdicts);
+}
+
+/// The guard under every case: an address that is not on this machine is sent to the proxy the
+/// harness names and goes nowhere else. Slack's address is pointed at a name that cannot resolve
+/// (`.invalid`) and the proxy is a listener that hangs up, so each side must try the proxy (a
+/// connection counted there), post nothing to the fake, and give up in seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_off_the_machine_goes_to_the_proxy_and_nowhere_else() {
+    python_ready();
+    let (proxy, proxied) = dropping_listener();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fake = Fake {
+        engine: Some(reply(ANSWER)),
+        slack: (200, br#"{"ok": true, "ts": "1.2"}"#.to_vec()),
+        events_get: (200, json!({"entries": []}).to_string().into_bytes()),
+        events_post: 200,
+        seen: Arc::clone(&seen),
+    };
+    let base_url = serve(Router::new().fallback(route).with_state(fake)).await;
+    let urls = Arc::new(Urls {
+        door: base_url.clone(),
+        sink: None,
+        slack: format!("{base_url}/slack"),
+    });
+    let case = Case {
+        name: "off-the-machine".to_owned(),
+        proxy,
+        env: vec![(
+            "BORING_SLACK_API_URL",
+            "https://slack.invalid/api".to_owned(),
+        )],
+        expect: None,
+        ..base()
+    };
+    let work = tempfile::tempdir().unwrap();
+    let mut codes = Vec::new();
+    for python_side in [true, false] {
+        let world = work.path().join(if python_side { "py" } else { "rs" });
+        std::fs::create_dir_all(&world).unwrap();
+        build_world(&world, &case);
+        seen.lock().unwrap().clear();
+        let before = proxied.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let (c, w, u) = (case.clone(), world.clone(), Arc::clone(&urls));
+        let out = tokio::task::spawn_blocking(move || run_side(python_side, &c, &w, &u))
+            .await
+            .unwrap();
+        let side = if python_side { "python" } else { "rust" };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{side}: a refused proxy must end the run in seconds, it took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            proxied.load(Ordering::SeqCst) > before,
+            "{side}: the off-machine address never reached the proxy, so it went somewhere else"
+        );
+        let slack_seen = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.target.starts_with("/slack/"))
+            .count();
+        assert_eq!(slack_seen, 0, "{side}: the fake Slack must see nothing");
+        assert_ne!(out.code, 0, "{side}: stderr {}", out.stderr);
+        codes.push(out.code);
+    }
+    assert_eq!(
+        codes[0], codes[1],
+        "exit codes python={} rust={}",
+        codes[0], codes[1]
+    );
 }
 
 /// The owner's real daily briefs, one window per day that has a brief, read in place (nothing is
