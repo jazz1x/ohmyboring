@@ -220,6 +220,32 @@ enum CardCmd {
     /// The weekly card: the week's daily briefs (or the engine's /weekly) as one Block Kit message
     /// to SLACK_CARD_CHANNEL (replaces agents/slack/weekly_card.py)
     Weekly(WeeklyArgs),
+    /// The daily 「이름 맞추기」 judgment: a model sorts the door's candidate groups into same name,
+    /// common phrase or unsure, one event per group (replaces agents/slack/card_repair_judge.py)
+    RepairJudge(RepairJudgeArgs),
+}
+
+/// Test-only knob, like [`WeeklyArgs`]: a shipped binary has none.
+#[derive(clap::Args)]
+struct RepairJudgeArgs {
+    /// Pin the clock (RFC 3339), so the rows a test compares carry the same time
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, value_parser = pinned_clock)]
+    now: Option<chrono::DateTime<Utc>>,
+}
+
+impl RepairJudgeArgs {
+    #[cfg(feature = "test-knobs")]
+    fn clock(&self) -> drudge::weekly::Clock {
+        self.now
+            .map_or(drudge::weekly::Clock::Real, drudge::weekly::Clock::Pinned)
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn clock(&self) -> drudge::weekly::Clock {
+        drudge::weekly::Clock::Real
+    }
 }
 
 /// Test-only knobs ride in builds with the `test-knobs` feature; a shipped binary has none.
@@ -463,6 +489,7 @@ async fn main() -> Result<()> {
         let env = drudge::hook::Env::from_process();
         let outcome = match sub {
             CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
+            CardCmd::RepairJudge(args) => drudge::repair_judge::run(&env, args.clock()).await,
         };
         finish(&outcome);
     }

@@ -37,6 +37,7 @@ pub mod pg_detail;
 pub mod pii;
 pub mod projects;
 pub mod redact;
+pub mod repair_judge;
 pub mod retention;
 pub mod retrieve;
 pub mod rules;

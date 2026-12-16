@@ -7,6 +7,9 @@
 //! `reasoning_effort:"none"` = OpenAI-standard knob that turns off reasoning/thinking mode (avoids latency).
 //! Verified on Ollama `/v1`: `think:false` is dropped there (only works on native `/api/chat`), but
 //! `reasoning_effort:"none"` is honored (0.6s vs 8s on gemma4). Servers that don't reason ignore it gracefully.
+//!
+//! The native `/api/chat` (the card crons' LLM seat: `think`, `format`, `num_ctx` ride there and
+//! nowhere on `/v1`) is [`ollama`], a client of its own — not a second implementation of this one.
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -14,6 +17,8 @@ use serde::Deserialize;
 use tokio::time::sleep;
 
 use crate::config::env_set;
+
+pub mod ollama;
 
 pub struct Llm {
     base_url: String, // OpenAI-compatible base — e.g. http://localhost:11434/v1
