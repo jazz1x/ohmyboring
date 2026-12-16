@@ -16,9 +16,9 @@ mod fold;
 mod prompt;
 
 use crate::hook::events;
-use crate::hook::pyfmt::{collapse, py_repr_value, py_str, py_type_name, strip};
+use crate::hook::pyfmt::{collapse, py_repr_value, py_str, py_type_name};
 use crate::hook::{Env, Outcome};
-use crate::llm::ollama::{ChatRequest, Message, OllamaChat, OllamaError};
+use crate::llm::ollama::{ChatRequest, Message, OllamaChat};
 use crate::weekly::Clock;
 use door::Door;
 use fold::OwnerComment;
@@ -49,13 +49,7 @@ const DEFAULT_ENGINE_TIMEOUT: f64 = 30.0;
 /// are read where Python reads them, so a group missing one ends the run at the same step.
 pub(crate) type Group = Map<String, Value>;
 
-/// How a run ends early. `Refused` is what `main` catches (`ValueError`, `OSError`): one line,
-/// exit 3. `Crashed` is what nothing catches (a traceback in Python): exit 1.
-#[derive(Debug)]
-pub(crate) enum Stop {
-    Refused(String),
-    Crashed(String),
-}
+pub(crate) use crate::card::{Stop, stop_of};
 
 fn key_error(key: &str) -> Stop {
     Stop::Crashed(format!("KeyError: {}", crate::verdict_window::py_repr(key)))
@@ -99,15 +93,7 @@ pub(crate) fn variants_of(group: &Group) -> Result<Vec<String>, Stop> {
 
 /// `os.environ.get("CARD_ENGINE_TIMEOUT") or "30"` as `float(...)`, which Python does at import.
 fn engine_timeout(env: &Env) -> Result<f64, String> {
-    let Some(raw) = env.nonempty("CARD_ENGINE_TIMEOUT") else {
-        return Ok(DEFAULT_ENGINE_TIMEOUT);
-    };
-    strip(raw).parse::<f64>().map_err(|_| {
-        format!(
-            "ValueError: could not convert string to float: {}",
-            crate::verdict_window::py_repr(raw)
-        )
-    })
+    crate::card::env_float(env, "CARD_ENGINE_TIMEOUT", DEFAULT_ENGINE_TIMEOUT)
 }
 
 /// A judgment pydantic would refuse: a group with fewer than two spellings is no group.
@@ -121,16 +107,6 @@ fn too_few_variants(model: &str, variants: &[String]) -> Stop {
         variants.len(),
         shown.join(", ")
     ))
-}
-
-fn stop_of(error: &OllamaError) -> Stop {
-    let text = crate::llm::ollama::one_line(error);
-    match error {
-        OllamaError::NoData | OllamaError::BadLine(_) | OllamaError::Invalid(_) => {
-            Stop::Refused(text)
-        }
-        _ => Stop::Crashed(text),
-    }
 }
 
 /// What one group's run leaves behind: the event to write and whether it counts as a judgment.

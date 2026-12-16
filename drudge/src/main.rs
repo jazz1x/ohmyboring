@@ -223,6 +223,9 @@ enum CardCmd {
     /// The daily 「이름 맞추기」 judgment: a model sorts the door's candidate groups into same name,
     /// common phrase or unsure, one event per group (replaces agents/slack/card_repair_judge.py)
     RepairJudge(RepairJudgeArgs),
+    /// The pre-card advice step: picks the day's proposals, rewrites each once for a first-time
+    /// reader and stores them as events the card reads back (replaces agents/slack/card_advice_write.py)
+    AdviceWrite(RepairJudgeArgs),
 }
 
 /// Test-only knob, like [`WeeklyArgs`]: a shipped binary has none.
@@ -490,6 +493,7 @@ async fn main() -> Result<()> {
         let outcome = match sub {
             CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
             CardCmd::RepairJudge(args) => drudge::repair_judge::run(&env, args.clock()).await,
+            CardCmd::AdviceWrite(args) => drudge::advice_write::run(&env, args.clock()).await,
         };
         finish(&outcome);
     }
