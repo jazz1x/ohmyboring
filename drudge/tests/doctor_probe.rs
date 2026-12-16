@@ -1887,8 +1887,9 @@ fn duplicate_cases() -> Vec<V> {
         d("dup-recent-an-old-row-is-outside").file(
             "ledger.jsonl",
             &ledger(&[
-                row("@now-34560000@", "s1", r#""a""#),
-                row("@now-34559999.9@", "s1", r#""a""#),
+                // 2026-09-22: older than seven days and before the window on every day to come.
+                row("1790000000", "s1", r#""a""#),
+                row("1790000000.1", "s1", r#""a""#),
                 row("@now-60@", "s9", r#""q""#),
             ]),
         ),
@@ -2464,6 +2465,8 @@ fn window_edges_read_the_same_on_every_day() {
         &'static str,
         Vec<(bool, f64, &'static str, &'static str)>,
         [&'static str; 5],
+        // `recent_rows`, `recent_duplicates` on 12-10.
+        (&'static str, &'static str),
     );
     // `true` = measured from UNTIL, `false` = from SINCE.
     let cases: Vec<Edge> = vec![
@@ -2476,40 +2479,48 @@ fn window_edges_read_the_same_on_every_day() {
                 (false, 100.9, "w2", "b"),
             ],
             ["2", "4", "2", "0", "1"],
+            ("5", "2"),
         ),
         (
             "since-midnight-is-inside",
             vec![(false, -0.5, "w1", "a"), (false, 0.0, "w1", "a")],
             ["1", "1", "1", "0", "2"],
+            ("2", "0"),
         ),
         (
             "before-since-both-outside",
             vec![(false, -1.0, "w1", "a"), (false, -0.5, "w1", "a")],
             ["0", "0", "0", "1", "3"],
+            ("1", "0"),
         ),
         (
             "until-midnight-is-outside",
             vec![(true, -0.5, "w1", "a"), (true, 0.0, "w1", "a")],
             ["0", "1", "0", "1", "2"],
+            ("3", "1"),
         ),
         (
             "last-second-is-inside",
             vec![(true, -1.0, "w1", "a"), (true, -0.5, "w1", "a")],
             ["1", "2", "1", "0", "1"],
+            ("3", "1"),
         ),
         (
             "exactly-one-second-apart",
             vec![(false, 500.0, "w1", "a"), (false, 501.0, "w1", "a")],
             ["1", "2", "1", "0", "1"],
+            ("3", "1"),
         ),
     ];
-    // 2026-12-10, 2026-12-20 and 2027-03-01, each at 00:00 +09:00.
+    // 2026-12-10 and 2026-12-20, each at 00:00 +09:00. 12-10 is the day the seven-day floor sits
+    // on SINCE; from 12-20 on nothing of the window is recent, so a later day (2027-03-01) is the
+    // same side as 12-20 and would test nothing new.
     #[allow(clippy::cast_precision_loss)]
-    let days = [1, 11, 81].map(|d| (UNTIL + d * 86_400) as f64);
+    let days = [1, 11].map(|d| (UNTIL + d * 86_400) as f64);
     let dir = tempfile::tempdir().unwrap();
     let env = drudge::hook::Env::from_pairs(&[]);
     let mut failures = Vec::new();
-    for (name, rows, want) in &cases {
+    for (name, rows, want, day0) in &cases {
         for (i, now) in days.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let (since, until) = (SINCE as f64, UNTIL as f64);
@@ -2542,13 +2553,16 @@ fn window_edges_read_the_same_on_every_day() {
             }
             // From 12-20 on the window's rows are older than seven days: only the `now - 60` row
             // is recent, so nothing is a repeat and the probe is quiet.
-            if i > 0 {
-                let quiet = got.exit == 0
-                    && f.get("recent_rows").map(String::as_str) == Some("1")
-                    && f.get("recent_duplicates").map(String::as_str) == Some("0");
-                if !quiet {
-                    failures.push(format!("{name} @day{i}: rc={} {}", got.exit, got.stdout));
-                }
+            // On 12-10 00:00 the seven-day floor is exactly SINCE, so a row at SINCE is recent
+            // (`ts >= cutoff`) and the rows at the window's end are too.
+            let (recent_rows, recent_dups) = if i == 0 { *day0 } else { ("1", "0") };
+            let rc = i32::from(recent_dups != "0");
+            let recent = [
+                f.get("recent_rows").map_or("", String::as_str),
+                f.get("recent_duplicates").map_or("", String::as_str),
+            ];
+            if got.exit != rc || recent != [recent_rows, recent_dups] {
+                failures.push(format!("{name} @day{i}: rc={} {}", got.exit, got.stdout));
             }
         }
     }
