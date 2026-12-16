@@ -84,6 +84,7 @@ struct Scene {
     search: Value,
     handover_status: u16,
     door: Door,
+    env: Vec<(&'static str, &'static str)>,
     // What the plugin must have produced, so that two silences cannot pass for a match.
     has: Vec<&'static str>,
     searches: usize,
@@ -103,6 +104,7 @@ fn scene(name: &'static str) -> Scene {
         search: json!({"hits": []}),
         handover_status: 200,
         door: Door::Live,
+        env: Vec::new(),
         has: Vec::new(),
         searches: 1,
         handovers: 0,
@@ -363,6 +365,49 @@ fn scenes() -> Vec<Scene> {
             ..scene("hit_without_lines")
         },
         Scene {
+            message: json!("토큰 상한이 0 인 질문입니다"),
+            env: vec![("RECALL_MAX_TOKENS", "0")],
+            search: json!({"hits": [hits[1].clone()]}),
+            has: vec!["두 번째 노트 본문"],
+            handovers: 1,
+            ..scene("knob_max_tokens_zero_is_not_sent")
+        },
+        Scene {
+            message: json!("결과 상한이 0 인 질문입니다"),
+            env: vec![("RECALL_MAX_RESULTS", "0"), ("RECALL_CONTROL_RESULTS", "0")],
+            search: json!({"hits": hits}),
+            ..scene("knob_zero_budget_omits_related_heads")
+        },
+        Scene {
+            message: json!("음수 결과 상한인 질문입니다"),
+            env: vec![("RECALL_MAX_RESULTS", "-1")],
+            search: json!({"hits": hits}),
+            has: vec!["[wiki-1234.md]"],
+            handovers: 1,
+            ..scene("knob_negative_max_results_slices_from_the_end")
+        },
+        Scene {
+            message: json!("wiki-2121 음수 claim 상한 질문입니다"),
+            env: vec![("RECALL_CLAIMS_PER_HIT", "-1")],
+            searches: 0,
+            stderr_lines: 1,
+            ..scene("knob_negative_claims_is_refused")
+        },
+        Scene {
+            message: json!("wiki-2121 음수 토큰 상한 질문입니다"),
+            env: vec![("RECALL_MAX_TOKENS", "-5")],
+            searches: 0,
+            stderr_lines: 1,
+            ..scene("knob_negative_max_tokens_is_refused")
+        },
+        Scene {
+            message: json!("wiki-2121 음수 예산 질문입니다"),
+            env: vec![("RECALL_MAX_RESULTS", "-5")],
+            searches: 0,
+            stderr_lines: 1,
+            ..scene("knob_negative_budget_is_refused")
+        },
+        Scene {
             message: json!("wiki-2121 이 바뀌었나요 확인해 주세요"),
             door: Door::Dead,
             searches: 0,
@@ -492,6 +537,7 @@ fn run_side(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd.envs(s.env.iter().copied());
     match s.door {
         Door::Live => cmd.env("BORING_DOOR_URL", urls.0),
         Door::Dead => cmd.env("BORING_DOOR_URL", urls.1),

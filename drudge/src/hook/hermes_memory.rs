@@ -95,6 +95,34 @@ fn message_text(message: Option<&Value>) -> Result<String, String> {
     }
 }
 
+/// The plugin searched through `BoringStore` → `BoringRetriever`, which differs from the Claude
+/// Code hook's request only at the edges of the knobs: a negative knob is refused before any
+/// request leaves (no context), and `max_tokens` / `related_heads` ride the body only when set.
+fn retriever_body(prompt: &str, k: &Knobs) -> Result<J, String> {
+    for (name, value) in [
+        ("claims", k.claims_per_hit),
+        ("max_tokens", k.max_tokens),
+        ("related_heads", k.max_results + k.control_results),
+    ] {
+        if value < 0 {
+            return Err(format!(
+                "search filter {name:?} must be a non-negative int, got {value}"
+            ));
+        }
+    }
+    let J::Obj(pairs) = search_body(prompt, k) else {
+        return Err("search body is not an object".to_owned());
+    };
+    Ok(J::Obj(
+        pairs
+            .into_iter()
+            .filter(|(key, v)| {
+                !(matches!(key.as_str(), "max_tokens" | "related_heads") && *v == J::Int(0))
+            })
+            .collect(),
+    ))
+}
+
 /// The recall block for the whole message, `None` when there is nothing to hand over. The door
 /// must be named (`BORING_DOOR_URL`): the plugin never guessed one.
 async fn recall_block(
@@ -114,9 +142,10 @@ async fn recall_block(
         ceiling_in_python: true,
         ..Knobs::from_env(env).map_err(|c| c.to_string())?
     };
+    let body = retriever_body(prompt, &knobs)?;
     let search = Client::new(door, SEARCH_TIMEOUT, 0).map_err(|f| f.to_string())?;
     let reply = search
-        .post("/search", &search_body(prompt, &knobs))
+        .post("/search", &body)
         .await
         .map_err(|f| format!("engine /search failed: {f}"))?;
     let hits = reply

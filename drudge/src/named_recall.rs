@@ -293,6 +293,19 @@ mod tests {
     }
 
     #[test]
+    fn the_door_prefix_keeps_the_whole_body() {
+        // The door promises the full note (`FULL_BODY_HINT`); only the Slack hook cuts at 800.
+        let body = format!("{} 끝", "가나다 ".repeat(500));
+        let text = format!("---\ntitle: t\n---\n{body}");
+        let prefix = prefix_for("wiki-1234", |_| Ok(Some(text.clone())))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert!(prefix.ends_with("가나다 끝"), "{prefix}");
+        assert!(prefix.chars().count() > 1500);
+    }
+
+    #[test]
     fn body_cap_counts_characters_after_folding() {
         let text = format!(
             "---\ntitle: t\n---\n{}\n\n{}",

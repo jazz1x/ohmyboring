@@ -253,6 +253,14 @@
     "handover": {"status": 500, "body": "nope"}
   },
   {
+    "name": "recall_over_ceiling_line_comes_before_the_handover_failure_line",
+    "hook": "recall",
+    "env": {"RECALL_RETRIES": "0"},
+    "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s10b"},
+    "search": {"body": {"hits": [{"source_path": "/v/far.md", "snippet": "one two three four five six seven eight nine ten eleven", "dist": 0.9, "dist_kind": "vector_cosine", "over_ceiling": true}]}},
+    "handover": {"status": 500, "body": "nope"}
+  },
+  {
     "name": "recall_handover_non_json_keeps_the_context",
     "hook": "recall",
     "stdin": {"prompt": "a perfectly ordinary long prompt", "session_id": "s10"},
