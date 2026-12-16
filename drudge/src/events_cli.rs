@@ -389,6 +389,11 @@ fn checked_timeout(env: &Env) -> Result<bool, String> {
     let Ok(parsed) = strip(raw).parse::<f64>() else {
         return Ok(false);
     };
+    refused_timeout(parsed)
+}
+
+/// [`checked_timeout`] for a number already read; the repair judge's door reads share it.
+pub(crate) fn refused_timeout(parsed: f64) -> Result<bool, String> {
     if parsed.is_nan() {
         Err("ValueError: Invalid value NaN (not a number)".to_owned())
     } else if parsed < 0.0 && parsed.is_finite() {
@@ -402,7 +407,7 @@ fn checked_timeout(env: &Env) -> Result<bool, String> {
 
 /// `str(URLError)` of the refused non-blocking connect: `EINPROGRESS`, whose number is the
 /// platform's.
-fn in_progress_text() -> String {
+pub(crate) fn in_progress_text() -> String {
     let errno = if cfg!(target_os = "macos") { 36 } else { 115 };
     format!("<urlopen error [Errno {errno}] Operation now in progress>")
 }
