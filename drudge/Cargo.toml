@@ -41,7 +41,13 @@ tree-sitter-python = "=0.25.0"
 tree-sitter-bash = "=0.25.1"
 flate2 = "1.1.10"
 
+[features]
+# Test-only knobs of `drudge card weekly` (--now, --budget-secs). Off in every build that ships:
+# the only way it turns on is the self dev-dependency below, which cargo applies to test builds.
+test-knobs = []
+
 [dev-dependencies]
+drudge = { path = ".", features = ["test-knobs"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

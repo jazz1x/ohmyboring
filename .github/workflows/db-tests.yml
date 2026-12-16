@@ -61,6 +61,9 @@ jobs:
       # --skip 한 시험 셋 더: tests/record_parity.rs. 소유자 Mac 의 ~/.claude/projects · ~/.codex/sessions · 주입 장부 사본과
       # python3.14 를 읽는 로컬 전사 대조다. 이 잡의 재료는 pg 와 surreal 뿐이라 러너에는 그 자료가 없다 (NotFound).
       # 로컬에서는 `cargo test --test record_parity -- --ignored` 로 돈다 (자료가 없으면 경로를 대며 실패한다).
+      # --skip 한 시험 하나 더: tests/weekly_card_parity.rs 의 real_vault_windows_match_weekly_card_py. 소유자 볼트의 실제
+      # daily-brief 로 주간 카드를 Python 과 대조한다. 러너에는 그 볼트와 Python 의존성이 없다.
+      # 로컬: `WEEKLY_PARITY_VAULT=<볼트 디렉터리> cargo test --test weekly_card_parity real_vault -- --ignored`
       - name: cargo test -- --ignored
         env:
           BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
@@ -74,7 +77,8 @@ jobs:
             --skip delete_notes_until_the_claim_count_is_gone \
             --skip every_claude_transcript_reads_the_same \
             --skip every_codex_transcript_reads_the_same \
-            --skip the_ledger_copy_scores_the_same_against_every_transcript
+            --skip the_ledger_copy_scores_the_same_against_every_transcript \
+            --skip real_vault_windows_match_weekly_card_py
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal

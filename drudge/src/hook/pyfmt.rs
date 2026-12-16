@@ -227,6 +227,40 @@ pub fn py_str(v: &Value) -> String {
     }
 }
 
+/// `type(v).__name__` of a JSON-decoded value.
+#[must_use]
+pub fn py_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// `str(UnicodeDecodeError)` of `bytes.decode("utf-8")` failing at `err`.
+#[must_use]
+pub fn utf8_error_text(bytes: &[u8], err: &std::str::Utf8Error) -> String {
+    let at = err.valid_up_to();
+    let lead = bytes[at];
+    let (reason, span) = match err.error_len() {
+        None => ("unexpected end of data", bytes.len() - at),
+        Some(_) if matches!(lead, 0x80..=0xC1 | 0xF5..=0xFF) => ("invalid start byte", 1),
+        Some(_) => ("invalid continuation byte", 1),
+    };
+    if span == 1 {
+        format!("'utf-8' codec can't decode byte 0x{lead:02x} in position {at}: {reason}")
+    } else {
+        format!(
+            "'utf-8' codec can't decode bytes in position {at}-{}: {reason}",
+            at + span - 1
+        )
+    }
+}
+
 /// `str.splitlines()`: the line ends Python knows, `\r\n` as one.
 #[must_use]
 pub fn splitlines(s: &str) -> Vec<&str> {

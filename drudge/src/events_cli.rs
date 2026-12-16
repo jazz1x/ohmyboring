@@ -296,7 +296,7 @@ fn normalize(entry: &Map<String, Value>) -> Map<String, Value> {
 
 /// `events._fetch_engine_events(limit, event_name=…)`: `None` = the sink is off or the read failed
 /// (one stderr line says why, except for a reply that is JSON of the wrong shape).
-async fn fetch_engine_events(
+pub(crate) async fn fetch_engine_events(
     env: &Env,
     limit: u32,
     event_name: &str,
@@ -352,6 +352,27 @@ async fn fetch_engine_events(
             .map(normalize)
             .collect(),
     )
+}
+
+/// `events.recent_events(limit, event_name=…)`, oldest first: the engine's rows when it answers,
+/// else the spool's last `limit` rows of that event. `Err` = a spool read that raised.
+pub(crate) async fn recent_events(
+    env: &Env,
+    limit: u32,
+    event_name: &str,
+    out: &mut Outcome,
+) -> Result<Vec<Map<String, Value>>, String> {
+    if let Some(rows) = fetch_engine_events(env, limit, event_name, out).await {
+        return Ok(rows);
+    }
+    let mut named: Vec<Map<String, Value>> = spool_events(env)?
+        .into_iter()
+        .filter(|row| row.get("event").and_then(Value::as_str) == Some(event_name))
+        .collect();
+    let keep_from = named
+        .len()
+        .saturating_sub(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok(named.split_off(keep_from))
 }
 
 /// `events.iter_events()`: the spool's JSON-object lines; `Err` = a read that raised.

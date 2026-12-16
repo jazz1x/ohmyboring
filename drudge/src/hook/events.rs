@@ -103,6 +103,17 @@ fn trace_span(run_key: &str, component: &str, event: &str, status: &str) -> (J, 
     (J::str(&digest[..32]), J::str(&digest[32..48]))
 }
 
+/// `datetime.isoformat()` of a UTC instant: the six fractional digits are left out when they are
+/// all zero, which only a pinned clock reaches.
+fn iso(now: DateTime<Utc>) -> String {
+    let form = if now.timestamp_subsec_micros() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    now.to_rfc3339_opts(form, false)
+}
+
 /// The row as `_event_payload` builds it: `ts`, `component`, `event`, `status`, the non-null
 /// extra fields (`run_id` defaults to `session_id`), then the `otel` envelope.
 fn payload(
@@ -113,10 +124,7 @@ fn payload(
     now: DateTime<Utc>,
 ) -> J {
     let mut pairs: Vec<(String, J)> = vec![
-        (
-            "ts".to_owned(),
-            J::str(now.to_rfc3339_opts(SecondsFormat::Micros, false)),
-        ),
+        ("ts".to_owned(), J::str(iso(now))),
         ("component".to_owned(), J::str(component)),
         ("event".to_owned(), J::str(event)),
         ("status".to_owned(), J::str(status)),
@@ -161,10 +169,7 @@ fn payload(
     #[allow(clippy::cast_possible_truncation)]
     let nanos = nanos as i64;
     let otel = J::obj([
-        (
-            "observed_timestamp",
-            J::str(now.to_rfc3339_opts(SecondsFormat::Micros, false)),
-        ),
+        ("observed_timestamp", J::str(iso(now))),
         ("time_unix_nano", J::Int(nanos)),
         ("severity_text", J::str(sev_text)),
         ("severity_number", J::Int(sev_num)),
@@ -290,7 +295,20 @@ pub async fn append(
     fields: &[(&str, Value)],
     out: &mut Outcome,
 ) -> std::io::Result<()> {
-    let row = payload(component, event, status, fields, Utc::now());
+    append_at(env, component, event, status, fields, out, Utc::now()).await
+}
+
+/// [`append`] with the row's instant handed in, for the caller that owns a clock (the weekly card).
+pub async fn append_at(
+    env: &Env,
+    component: &str,
+    event: &str,
+    status: &str,
+    fields: &[(&str, Value)],
+    out: &mut Outcome,
+    now: DateTime<Utc>,
+) -> std::io::Result<()> {
+    let row = payload(component, event, status, fields, now);
     // A test that points BORING_EVENT_LOG at its own file and sets BORING_EVENT_ISOLATED_LOG reads
     // its events back from there; only the default spool is swapped for the isolated file.
     if let Some(isolated) = env.nonempty("BORING_EVENT_ISOLATED_LOG") {
