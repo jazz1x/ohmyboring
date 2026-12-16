@@ -26,14 +26,13 @@ compact_home="$tmp/compact-home"
 mkdir -p "$compact_home"
 install_host_cli "$compact_home"
 
-serve_once() {
-    python3 "$STUB" "$1" "$2" &
+. "$ROOT/scripts/lib/stub_port.sh"
+serve_once() {  # serve_once <body> — the stub picks its own port; it lands in $port
+    rm -f "$tmp/stub.port"
+    python3 "$STUB" "$1" "$tmp/stub.port" &
     SRV=$!
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        curl -sf -m1 "http://127.0.0.1:$2/health" >/dev/null 2>&1 && return 0
-        sleep 0.3
-    done
-    echo "FAIL: stub server did not come up on $2"
+    port="$(await_stub_port "$tmp/stub.port")" && return 0
+    echo "FAIL: stub server did not come up"
     fails=$((fails + 1))
     return 1
 }
@@ -66,13 +65,13 @@ check_compact() {
 healthy='{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}'
 failing='{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true,"compact_failure":{"at":"2026-09-09T12:00:00Z","consecutive":37,"error":"reindex table claim: could not resize shared memory segment"}}'
 
-if serve_once "$healthy" 7861; then
-    check_compact "a healthy engine says nothing about compact" 0 "http://127.0.0.1:7861"
+if serve_once "$healthy"; then
+    check_compact "a healthy engine says nothing about compact" 0 "http://127.0.0.1:$port"
 fi
 stop_server
 
-if serve_once "$failing" 7862; then
-    check_compact "a failing compact is reported" 1 "http://127.0.0.1:7862"
+if serve_once "$failing"; then
+    check_compact "a failing compact is reported" 1 "http://127.0.0.1:$port"
 fi
 stop_server
 

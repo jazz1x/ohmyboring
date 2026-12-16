@@ -18,22 +18,22 @@ trap '[ -n "$srv" ] && kill "$srv" 2>/dev/null; rm -rf "$tmp"' EXIT
 . "$ROOT/scripts/lib/fake_host_cli.sh"
 install_host_cli "$tmp/boring"
 
-serve() {  # serve <port> <stub args...>
-    port="$1"; shift
-    python3 "$STUB" "$@" "$port" &
+. "$ROOT/scripts/lib/stub_port.sh"
+serve() {  # serve <stub args...> — the stub picks its own port; it lands in $port
+    rm -f "$tmp/stub.port"
+    python3 "$STUB" "$@" "$tmp/stub.port" &
     srv=$!
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        curl -s -m1 -o /dev/null "http://127.0.0.1:$port/events" && return 0
-        sleep 0.3
-    done
-    echo "FAIL: stub did not come up on $port"; fails=$((fails + 1))
+    if ! port="$(await_stub_port "$tmp/stub.port")"; then
+        port=1  # nothing listens there: the scene reads as cannot-measure, next to the FAIL below
+        echo "FAIL: stub did not come up"; fails=$((fails + 1))
+    fi
 }
 stop() { [ -n "$srv" ] && { kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; }; srv=""; }
 
-# scene <label> <port> <want-mark ✗|✓> <want-text> <stub args...>
+# scene <label> <want-mark ✗|✓> <want-text> <stub args...>
 scene() {
-    label="$1"; port="$2"; mark="$3"; text="$4"; shift 4
-    serve "$port" "$@"
+    label="$1"; mark="$2"; text="$3"; shift 3
+    serve "$@"
     out="$(env HOME="$tmp/home" BORING_HOME="$tmp/boring" BORING_URL="http://127.0.0.1:$port" \
         BORING_EVENT_LOG="$tmp/home/.cache/oh-my-boring/events.ndjson" \
         BORING_SKIP_LEDGER_PROBE=1 BORING_SKIP_CONFIG_PROBE=1 BORING_HERMES_HOME="$tmp/hermes" \
@@ -46,34 +46,34 @@ scene() {
     esac
 }
 
-scene "stalled: failed and dead, no ok = red"          7871 "✗" "distill ingest is failing — 0 ok of 9" 0 7 2
-scene "healthy: ok present = green"                    7872 "✓" "distill ingest: 5 ok of 5"             5 0 0
-scene "control: one ok among many failures = green"    7873 "✓" "distill ingest: 1 ok of 11"            1 8 2
-scene "engine answers 500 = cannot measure"            7875 "✗" "cannot measure distill ingest — could not read" down
+scene "stalled: failed and dead, no ok = red"          "✗" "distill ingest is failing — 0 ok of 9" 0 7 2
+scene "healthy: ok present = green"                    "✓" "distill ingest: 5 ok of 5"             5 0 0
+scene "control: one ok among many failures = green"    "✓" "distill ingest: 1 ok of 11"            1 8 2
+scene "engine answers 500 = cannot measure"            "✗" "cannot measure distill ingest — could not read" down
 
 # No row in the window is read against the queue: quiet weekend, just queued, nobody draining.
 queue="$tmp/home/.cache/boring-distill/queue"
-scene "no row, empty queue = nothing to do"            7874 "✓" "distill ingest: nothing to do" 0 0 0
+scene "no row, empty queue = nothing to do"            "✓" "distill ingest: nothing to do" 0 0 0
 echo '{}' >"$queue/a.json"
-scene "no row, item just queued = green"               7876 "✓" "distill ingest: 0 ingest_queue events" 0 0 0
+scene "no row, item just queued = green"               "✓" "distill ingest: 0 ingest_queue events" 0 0 0
 touch -t 202001010000 "$queue/a.json"
-scene "no row, item waiting over 1h = cannot measure"  7877 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
+scene "no row, item waiting over 1h = cannot measure"  "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
 rm -rf "$queue"
-scene "no row, queue unreadable = cannot measure"      7878 "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
+scene "no row, queue unreadable = cannot measure"      "✗" "cannot measure distill ingest — no ingest_queue" 0 0 0
 
 # A host CLI whose answer is not the line this doctor expects (an older or newer build): red with the
 # answer in the line, and doctor still runs to its end. The stub holds 5 ok, so only the CLI is wrong.
-answer_scene() {  # answer_scene <label> <port> <want-text> <shell that answers ingest-queue>
+answer_scene() {  # answer_scene <label> <want-text> <shell that answers ingest-queue>
     write_host_cli "$tmp/boring/drudge/target/release/drudge" \
-        "[ \"\${1:-} \${2:-}\" = \"doctor-probe ingest-queue\" ] && { $4; }"
-    scene "$1" "$2" "✗" "$3" 5 0 0
+        "[ \"\${1:-} \${2:-}\" = \"doctor-probe ingest-queue\" ] && { $3; }"
+    scene "$1" "✗" "$2" 5 0 0
     case "$out" in
         *"doctor: drudge is "*) ;;
         *) echo "FAIL: $1 — doctor stopped before its closing line"; fails=$((fails + 1)) ;;
     esac
 }
-answer_scene "COUNT with no fields = cannot measure"     7879 "cannot measure distill ingest" "echo COUNT; exit 0"
-answer_scene "COUNT with words = cannot measure"         7880 "cannot measure distill ingest" "printf 'COUNT\\ta\\tb\\tc\\n'; exit 0"
-answer_scene "CLI without the subcommand = cannot measure" 7881 "ingest-queue exited 2" "exit 2"
+answer_scene "COUNT with no fields = cannot measure"     "cannot measure distill ingest" "echo COUNT; exit 0"
+answer_scene "COUNT with words = cannot measure"         "cannot measure distill ingest" "printf 'COUNT\\ta\\tb\\tc\\n'; exit 0"
+answer_scene "CLI without the subcommand = cannot measure" "ingest-queue exited 2" "exit 2"
 
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi

@@ -33,59 +33,49 @@ check() {
 }
 
 # A one-shot HTTP server per case keeps this hermetic: no drudge, no postgres, no docker.
+# The stub picks its own port (a fixed one collides with a second run of this suite); it lands in $port.
+. "$ROOT/scripts/lib/stub_port.sh"
 serve_once() {
-    body="$1"; port="$2"
-    python3 - "$body" "$port" <<'PY' &
-import sys, http.server
-body, port = sys.argv[1].encode(), int(sys.argv[2])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('content-length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *a):
-        pass
-http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
-PY
+    rm -f "$TMP/stub.port"
+    python3 "$ROOT/scripts/lib/health_stub.py" "$1" "$TMP/stub.port" &
     SRV=$!
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        curl -sf -m1 "http://127.0.0.1:$port/health" >/dev/null 2>&1 && return 0
-        sleep 0.3
-    done
-    echo "FAIL: stub server did not come up on $port"
-    fails=$((fails + 1))
+    if ! port="$(await_stub_port "$TMP/stub.port")"; then
+        port=1  # nothing listens there: the check below fails next to this FAIL
+        echo "FAIL: stub server did not come up"
+        fails=$((fails + 1))
+    fi
 }
 
 stop_server() { [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null; SRV=""; sleep 0.2; }
 
 # The case the `//` bug silently inverted.
-serve_once '{"status":"degraded","vector":true,"sync":"idle","corpus_count":5,"db_healthy":false}' 7841
-check "db_healthy=false blocks" 1 "http://127.0.0.1:7841"
+serve_once '{"status":"degraded","vector":true,"sync":"idle","corpus_count":5,"db_healthy":false}'
+check "db_healthy=false blocks" 1 "http://127.0.0.1:$port"
 stop_server
 
-serve_once '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' 7842
-check "db_healthy=true passes" 0 "http://127.0.0.1:7842"
+serve_once '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}'
+check "db_healthy=true passes" 0 "http://127.0.0.1:$port"
 stop_server
 
 # Wiki-first engine or a build older than the probe: absence must not fail a gate.
-serve_once '{"status":"ok","vector":false,"sync":"idle","corpus_count":5}' 7843
-check "absent db_healthy passes" 0 "http://127.0.0.1:7843"
+serve_once '{"status":"ok","vector":false,"sync":"idle","corpus_count":5}'
+check "absent db_healthy passes" 0 "http://127.0.0.1:$port"
 stop_server
 
-serve_once 'not json at all' 7844
-check "non-JSON body passes" 0 "http://127.0.0.1:7844"
+serve_once 'not json at all'
+check "non-JSON body passes" 0 "http://127.0.0.1:$port"
 stop_server
 
 # Engine reachability is the callers' own check; this helper must not double-fail it.
-check "unreachable engine passes" 0 "http://127.0.0.1:7845"
+# Port 1 is never served (tcpmux), unlike a number another run's stub might hold.
+check "unreachable engine passes" 0 "http://127.0.0.1:1"
 
 # Without jq the helper cannot parse anything, so it must fail open rather than red.
 PATH_BACKUP="$PATH"
 mkdir -p "$TMP/nojq"
 PATH="$TMP/nojq"
 serve_once_status=0
-check "missing jq passes" 0 "http://127.0.0.1:7846"
+check "missing jq passes" 0 "http://127.0.0.1:1"
 PATH="$PATH_BACKUP"
 
 if [ "$fails" -ne 0 ]; then

@@ -19,13 +19,15 @@ chmod +x "$boring/scripts/verify-llm.sh"
 . "$ROOT/scripts/lib/fake_host_cli.sh"
 install_host_cli "$boring"
 
-stub_url="http://127.0.0.1:7865"
-python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' 7865 &
+. "$ROOT/scripts/lib/stub_port.sh"
+python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' "$tmp/health-stub.port" &
 srv=$!
 # (d7d) a worker that landed something, so the strict base below is not red for the ingest line.
-python3 "$ROOT/scripts/lib/events_stub.py" 5 0 0 7887 &
+python3 "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$tmp/events-stub.port" &
 srv2=$!
 trap 'kill "$srv" "$srv2" 2>/dev/null; rm -rf "$tmp"' EXIT
+stub_url="http://127.0.0.1:$(await_stub_port "$tmp/health-stub.port")"
+ingest_url="http://127.0.0.1:$(await_stub_port "$tmp/events-stub.port")"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     curl -sf -m1 "$stub_url/health" >/dev/null 2>&1 && break
     sleep 0.3
@@ -42,7 +44,7 @@ run_doctor() {
     env HOME="$tmp/home" \
         BORING_HOME="$boring" \
         BORING_URL="$stub_url" \
-        BORING_INGEST_EVENTS_URL="http://127.0.0.1:7887" \
+        BORING_INGEST_EVENTS_URL="$ingest_url" \
         BORING_EVENT_LOG="$tmp/home/.cache/oh-my-boring/events.ndjson" \
         BORING_SKIP_LEDGER_PROBE=1 \
         BORING_SKIP_CONFIG_PROBE=1 \
@@ -80,7 +82,7 @@ run_doctor_strict() {
     env HOME="$tmp/home" \
         BORING_HOME="$boring" \
         BORING_URL="$stub_url" \
-        BORING_INGEST_EVENTS_URL="http://127.0.0.1:7887" \
+        BORING_INGEST_EVENTS_URL="$ingest_url" \
         DOOR_URL="http://127.0.0.1:1" \
         PATH="$tmp/fakebin:$PATH" \
         DOCKER_BIN="$tmp/fakebin/docker" \
