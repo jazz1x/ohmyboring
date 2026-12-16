@@ -306,8 +306,12 @@ pub(crate) async fn fetch_engine_events(
     let Some(url) = events::sink_url(env) else {
         return Ok(None);
     };
-    if let Some(raised) = unusable_timeout(env) {
-        return Err(raised);
+    if checked_timeout(env)? {
+        out.warn(&format!(
+            "[event-log] DB read failed: {}",
+            in_progress_text()
+        ));
+        return Ok(None);
     }
     let limit_text = limit.to_string();
     let Some(query) = reqwest::Url::parse_with_params(
@@ -375,21 +379,32 @@ pub(crate) async fn fetch_engine_events(
 
 /// What `urlopen(url, timeout=float(BORING_EVENT_SINK_TIMEOUT))` raises for a number a socket
 /// cannot take, outside the `except` of `_fetch_engine_events`: NaN and a negative are a
-/// `ValueError`, one beyond the platform's time range an `OverflowError`. (Zero is a refused
-/// non-blocking connect there, whose wording differs by platform; it keeps the 0.5 s fallback.)
-fn unusable_timeout(env: &Env) -> Option<String> {
-    let parsed = strip(env.nonempty("BORING_EVENT_SINK_TIMEOUT")?)
-        .parse::<f64>()
-        .ok()?;
+/// `ValueError`, one beyond the platform's time range (2**63 ns, 9223372036.854776 s) an
+/// `OverflowError`. `Ok(true)` = zero (or -0): a non-blocking connect, which never completes, so
+/// `urlopen` raises the `OSError` the `except` does catch.
+fn checked_timeout(env: &Env) -> Result<bool, String> {
+    let Some(raw) = env.nonempty("BORING_EVENT_SINK_TIMEOUT") else {
+        return Ok(false);
+    };
+    let Ok(parsed) = strip(raw).parse::<f64>() else {
+        return Ok(false);
+    };
     if parsed.is_nan() {
-        Some("ValueError: Invalid value NaN (not a number)".to_owned())
+        Err("ValueError: Invalid value NaN (not a number)".to_owned())
     } else if parsed < 0.0 && parsed.is_finite() {
-        Some("ValueError: Timeout value out of range".to_owned())
-    } else if parsed.abs() >= 9.223_372_036_854_775e9 {
-        Some("OverflowError: timestamp out of range for platform time_t".to_owned())
+        Err("ValueError: Timeout value out of range".to_owned())
+    } else if parsed.abs() >= 9_223_372_036.854_776 {
+        Err("OverflowError: timestamp out of range for platform time_t".to_owned())
     } else {
-        None
+        Ok(parsed == 0.0)
     }
+}
+
+/// `str(URLError)` of the refused non-blocking connect: `EINPROGRESS`, whose number is the
+/// platform's.
+fn in_progress_text() -> String {
+    let errno = if cfg!(target_os = "macos") { 36 } else { 115 };
+    format!("<urlopen error [Errno {errno}] Operation now in progress>")
 }
 
 /// How the engine read fails: a line on stderr and the spool instead, or an exception that ends

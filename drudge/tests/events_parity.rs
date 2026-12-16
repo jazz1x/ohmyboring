@@ -34,6 +34,8 @@ struct Engine {
     /// (status, body) for POST and for GET; `None` = 200 with `{}`
     post: Arc<Mutex<Option<(u16, String)>>>,
     get: Arc<Mutex<Option<(u16, String)>>>,
+    /// a GET answered with these bytes as they are (200), for a body that is not text
+    get_raw: Arc<Mutex<Option<Vec<u8>>>>,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -43,7 +45,7 @@ async fn engine_answer(
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> (StatusCode, Vec<u8>) {
     engine.seen.lock().unwrap().push((
         method.to_string(),
         uri.path_and_query()
@@ -52,13 +54,18 @@ async fn engine_answer(
         String::from_utf8_lossy(&body).into_owned(),
         headers.contains_key("content-type"),
     ));
+    if method != Method::POST
+        && let Some(raw) = engine.get_raw.lock().unwrap().clone()
+    {
+        return (StatusCode::OK, raw);
+    }
     let scripted = if method == Method::POST {
         engine.post.lock().unwrap().clone()
     } else {
         engine.get.lock().unwrap().clone()
     };
     let (status, text) = scripted.unwrap_or((200, "{}".to_owned()));
-    (StatusCode::from_u16(status).unwrap(), text)
+    (StatusCode::from_u16(status).unwrap(), text.into_bytes())
 }
 
 async fn serve(app: Router) -> String {
@@ -114,6 +121,7 @@ struct Spec {
     gh: bool,
     post: Option<(u16, String)>,
     get: Option<(u16, String)>,
+    get_raw: Option<Vec<u8>>,
 }
 
 fn strs(items: &[&str]) -> Vec<String> {
@@ -191,6 +199,7 @@ fn run_side(world: &Path, spec: &Spec, engine: &Engine, url: &str, python_side: 
     }
     engine.post.lock().unwrap().clone_from(&spec.post);
     engine.get.lock().unwrap().clone_from(&spec.get);
+    engine.get_raw.lock().unwrap().clone_from(&spec.get_raw);
     engine.seen.lock().unwrap().clear();
 
     let path = if spec.gh {
@@ -735,6 +744,96 @@ async fn recent_resolution_failures_read_like_events_py() {
                     failing("good", 1.0)
                 )),
                 ..resolution_spec(&[], &[], false, &[])
+            },
+        ),
+        // A timeout urlopen cannot take raises outside the `except` (exit 1, even though the spool
+        // holds a failure to fall back on); zero is the one `OSError` it does catch.
+        (
+            "sink-timeout-nan-raises-instead-of-reading-the-spool",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "nan")])
+            },
+        ),
+        (
+            "sink-timeout-negative-raises",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "-1")])
+            },
+        ),
+        (
+            "sink-timeout-infinite-raises",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "inf")])
+            },
+        ),
+        (
+            "sink-timeout-ten-billion-seconds-raises",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "1e10")])
+            },
+        ),
+        (
+            "sink-timeout-first-overflowing-float-raises",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(
+                    &[],
+                    &[],
+                    true,
+                    &[("BORING_EVENT_SINK_TIMEOUT", "9223372036.854776")],
+                )
+            },
+        ),
+        (
+            "sink-timeout-last-accepted-float-reads-the-engine",
+            resolution_spec(
+                &[],
+                &[failing("e1", 1.0)],
+                true,
+                &[("BORING_EVENT_SINK_TIMEOUT", "9223372036.854774")],
+            ),
+        ),
+        (
+            "sink-timeout-zero-warns-and-reads-the-spool",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "0")])
+            },
+        ),
+        (
+            "sink-timeout-negative-zero-warns-and-reads-the-spool",
+            Spec {
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "-0")])
+            },
+        ),
+        // A reply that is not UTF-8 is a UnicodeDecodeError nobody catches: exit 1, no fallback.
+        (
+            "engine-reply-not-utf8-raises-instead-of-reading-the-spool",
+            Spec {
+                get_raw: Some(b"{\"entries\": [\xff]}".to_vec()),
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[])
+            },
+        ),
+        (
+            "engine-reply-not-utf8-with-timeout-zero-reads-the-spool",
+            Spec {
+                get_raw: Some(b"{\"entries\": [\xff]}".to_vec()),
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "0")])
+            },
+        ),
+        (
+            "engine-reply-not-utf8-with-negative-zero-reads-the-spool",
+            Spec {
+                get_raw: Some(b"{\"entries\": [\xff]}".to_vec()),
+                spool_before: Some(spool_of(&[failing("spooled", 1.0)])),
+                ..resolution_spec(&[], &[], true, &[("BORING_EVENT_SINK_TIMEOUT", "-0")])
             },
         ),
         (
