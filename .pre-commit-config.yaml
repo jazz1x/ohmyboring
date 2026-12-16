@@ -8,8 +8,12 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
+      # agents/hermes/patches/*.patch must stay byte-exact: a blank context line is " " and the
+      # fixer would strip it, so git apply would no longer match the hermes tree.
       - id: trailing-whitespace
+        exclude: \.patch$
       - id: end-of-file-fixer
+        exclude: \.patch$
       - id: check-toml
       - id: check-yaml
       - id: check-merge-conflict

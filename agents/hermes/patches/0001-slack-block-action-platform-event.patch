@@ -1,0 +1,572 @@
+diff --git a/hermes_cli/plugins.py b/hermes_cli/plugins.py
+index cca7c7b2b0..96698b1da1 100644
+--- a/hermes_cli/plugins.py
++++ b/hermes_cli/plugins.py
+@@ -193,7 +193,7 @@ VALID_HOOKS: set[str] = {
+     # Gateway platform-boundary observer hooks (#64176). Observer-only; each callback isolated by
+     # invoke_hook. This surface grants no adapter handles or platform actions. Fired today: Telegram
+     # "reaction" + "message_edited"; Discord "message_edited", "message_deleted", "thread_created",
+-    # "thread_renamed". Each event type carries its own event-local additive payload contract (see
++    # "thread_renamed"; Slack "block_action" (Block Kit clicks no named handler or plugin owns). Each event type carries its own event-local additive payload contract (see
+     # hooks.md). Other event types and hook names land here only together with real fire-sites and payload
+     # contracts; no inert VALID_HOOKS surface is registered ahead of implementation.
+     "gateway_platform_event",
+diff --git a/plugins/platforms/slack/adapter.py b/plugins/platforms/slack/adapter.py
+index 82ff19058b..dc010dde5e 100644
+--- a/plugins/platforms/slack/adapter.py
++++ b/plugins/platforms/slack/adapter.py
+@@ -1675,7 +1675,7 @@ class SlackAdapter(BasePlatformAdapter):
+         self._app.action("hermes_feedback")(self._handle_feedback_action)
+         # Clarify buttons (tools/clarify_gateway.py); indexed action IDs because
+         # Block Kit requires unique IDs within an actions block.
+-        self._app.action(re.compile(r"^hermes_clarify_choice_\d+$"))(self._handle_clarify_action)
++        self._app.action(self._CLARIFY_CHOICE_PATTERN)(self._handle_clarify_action)
+         self._app.action("hermes_clarify_other")(self._handle_clarify_action)
+         # Register Block Kit action handlers for the model picker
+         # (provider/model static_select + Back/Cancel buttons).
+@@ -1685,6 +1685,12 @@ class SlackAdapter(BasePlatformAdapter):
+         # ctx.register_platform_handler("slack", ...) factories get the full
+         # AsyncApp surface (event/action/command), wired before Socket Mode starts.
+         self._wire_plugin_handlers(self._app)
++        # gateway_platform_event "block_action": catch-all, registered LAST. slack_bolt runs only the
++        # first listener that matches (async_app.py: ``if listener_response is not None: return``), so
++        # every named handler above keeps its clicks. The matcher also leaves claimed ids alone for
++        # plugin listeners wired AFTER this one (late rewire), which would otherwise lose to this.
++        self._app.action(re.compile(r".*"), matchers=[self._block_action_unclaimed])(
++            self._handle_block_action_event)
+ 
+     def _register_plugin_action_handlers(self) -> None:
+         """Wire ``ctx.register_slack_action_handler`` callbacks; each is wrapped so a plugin
+@@ -1699,6 +1705,7 @@ class SlackAdapter(BasePlatformAdapter):
+             _plugin_handlers = []
+         if self._plugin_actions_app is not self._app:
+             self._plugin_actions_app, self._plugin_actions_wired = self._app, set()
++            self._plugin_claimed_actions = ()
+         _plugin_handlers = [(a, cb, n) for a, cb, n in _plugin_handlers
+                             if (repr(a), n) not in self._plugin_actions_wired]
+         # Closure factory: slack_bolt passes ``None`` for unrecognised listener params, so loop
+@@ -1722,6 +1729,7 @@ class SlackAdapter(BasePlatformAdapter):
+         for _action_id, _cb, _plugin_name in _plugin_handlers:
+             self._app.action(_action_id)(_make_wrapper(_cb, _plugin_name))
+             self._plugin_actions_wired.add((repr(_action_id), _plugin_name))
++            self._plugin_claimed_actions = (*self._plugin_claimed_actions, _action_id)
+             logger.debug(
+                 "[Slack] Registered plugin action handler %s (from %s)", _action_id, _plugin_name)
+         if _plugin_handlers:
+@@ -1730,6 +1738,9 @@ class SlackAdapter(BasePlatformAdapter):
+     # ``(repr(action_id), plugin)`` pairs registered on ``_plugin_actions_app``; reset per AsyncApp.
+     _plugin_actions_app: Any = None
+     _plugin_actions_wired: set = frozenset()
++    # Raw ``action_id`` constraints plugins claimed on ``_plugin_actions_app``; the block_action
++    # catch-all skips them.
++    _plugin_claimed_actions: tuple = ()
+ 
+     def rewire_plugin_handlers(self) -> None:
+         """Late plugin loads carry both registries: action handlers and ``register_platform_handler``
+@@ -5507,6 +5518,92 @@ class SlackAdapter(BasePlatformAdapter):
+             body.get("channel", {}).get("id", ""), body.get("user", {}).get("name", "unknown"),
+             body.get("user", {}).get("id", ""))
+ 
++    _CLARIFY_CHOICE_PATTERN: ClassVar[re.Pattern] = re.compile(r"^hermes_clarify_choice_\d+$")
++
++    @classmethod
++    def _builtin_action_constraints(cls) -> tuple:
++        """``action_id`` constraints the named handlers in ``_register_bolt_handlers`` claim."""
++        return (
++            *cls._APPROVAL_CHOICES, *cls._CONFIRM_CHOICES, "hermes_feedback",
++            cls._CLARIFY_CHOICE_PATTERN, "hermes_clarify_other", *_MODEL_PICKER_ACTION_IDS)
++
++    def _is_claimed_action_id(self, action_id: str) -> bool:
++        """Whether a named handler or a plugin already owns ``action_id``."""
++        for constraint in (*self._builtin_action_constraints(), *self._plugin_claimed_actions):
++            if isinstance(constraint, dict):
++                constraint = constraint.get("action_id")
++            if isinstance(constraint, str):
++                if constraint == action_id:
++                    return True
++            elif hasattr(constraint, "match") and constraint.match(action_id) is not None:
++                return True
++        return False
++
++    async def _block_action_unclaimed(self, action) -> bool:
++        """Bolt matcher for the block_action catch-all: False for ids another listener owns."""
++        action_id = action.get("action_id") if isinstance(action, dict) else None
++        return isinstance(action_id, str) and not self._is_claimed_action_id(action_id)
++
++    @staticmethod
++    def _block_action_subscribed() -> bool:
++        """has_hook fast path: no subscriber, no normalization."""
++        try:
++            from hermes_cli.lifecycle import has_hook
++            return has_hook("gateway_platform_event")
++        except Exception:
++            return False
++
++    def _normalize_block_action(self, body: dict, action: dict):
++        """``(envelope, auth source)`` for one click, or None (fail closed) without a clicker and a
++        channel. Only bounded strings leave this method: no SDK objects, no tokens."""
++        def _s(value, limit: int = 256) -> Optional[str]:
++            return value[:limit] if isinstance(value, str) and value else None
++
++        user = body.get("user") if isinstance(body.get("user"), dict) else {}
++        channel = body.get("channel") if isinstance(body.get("channel"), dict) else {}
++        message = body.get("message") if isinstance(body.get("message"), dict) else {}
++        container = body.get("container") if isinstance(body.get("container"), dict) else {}
++        user_id = _s(user.get("id"))
++        channel_id = _s(channel.get("id")) or _s(container.get("channel_id"))
++        if not user_id or not channel_id:
++            return None
++        team_id = _s(self._event_team_id({}, body))
++        message_ts = _s(message.get("ts")) or _s(container.get("message_ts"))
++        thread_ts = _s(message.get("thread_ts")) or _s(container.get("thread_ts"))
++        payload: dict[str, Any] = {
++            "action_id": _s(action.get("action_id")), "block_id": _s(action.get("block_id")),
++            "user_id": user_id, "team_id": team_id, "channel_id": channel_id,
++            "message_ts": message_ts, "thread_ts": thread_ts,
++            "trigger_id": _s(body.get("trigger_id")),
++            "response_url": _s(body.get("response_url"), 2048)}
++        if (value := _s(action.get("value"), 2000)) is not None:
++            payload["value"] = value
++        selected = action.get("selected_option")
++        if isinstance(selected, dict) and (opt := _s(selected.get("value"), 2000)) is not None:
++            payload["selected_option"] = opt
++        source = self.build_source(
++            chat_id=channel_id, chat_type="dm" if channel_id.startswith("D") else "group",
++            user_id=user_id, user_name=_s(user.get("name")), thread_id=thread_ts,
++            scope_id=team_id, message_id=message_ts)
++        return {"platform": "slack", "event_type": "block_action", "payload": payload}, source
++
++    async def _handle_block_action_event(self, ack, body, action) -> None:
++        """Catch-all Block Kit click: ack first (Slack's 3s limit), then emit one
++        ``gateway_platform_event`` envelope. Never raises into Bolt."""
++        await ack()
++        handler = getattr(self, "_platform_event_handler", None)
++        if handler is None or not self._block_action_subscribed():
++            return
++        try:
++            built = self._normalize_block_action(
++                body if isinstance(body, dict) else {}, action if isinstance(action, dict) else {})
++            if built is None:
++                return
++            event, source = built
++            await handler(event, source)
++        except Exception:
++            logger.debug("[Slack] block_action gateway_platform_event error", exc_info=True)
++
+     async def _begin_interaction(
+         self, ack, body: dict, action: dict, kind: str, *, team_scoped: bool = True
+     ) -> Optional[tuple[str, str, str, dict, str, str, str, str]]:
+diff --git a/tests/gateway/test_slack.py b/tests/gateway/test_slack.py
+index 31155d845d..e5c656a609 100644
+--- a/tests/gateway/test_slack.py
++++ b/tests/gateway/test_slack.py
+@@ -429,7 +429,7 @@ class TestAppMentionHandler:
+         config = PlatformConfig(enabled=True, token="xoxb-default")
+         adapter = SlackAdapter(config)
+ 
+-        def _noop_decorator(_matcher):
++        def _noop_decorator(_matcher, matchers=None):
+             def decorator(fn):
+                 return fn
+ 
+@@ -511,7 +511,7 @@ class TestSlackConnectCleanup:
+ 
+         mock_app = MagicMock()
+ 
+-        def _noop_decorator(event_type):
++        def _noop_decorator(event_type, matchers=None):
+             def decorator(fn):
+                 return fn
+ 
+@@ -657,7 +657,7 @@ class TestSlackSocketWatchdog:
+         """Return a list of patcher context managers to keep active for the test."""
+         mock_app = MagicMock()
+ 
+-        def _noop_decorator(_):
++        def _noop_decorator(_, matchers=None):
+             def decorator(fn):
+                 return fn
+ 
+@@ -912,7 +912,7 @@ class TestSlackProxyBehavior:
+ 
+                 return decorator
+ 
+-            def action(self, action_id):
++            def action(self, action_id, matchers=None):
+                 self.registered_actions.append(action_id)
+ 
+                 def decorator(fn):
+@@ -980,7 +980,7 @@ class TestSlackProxyBehavior:
+         clarify_choice_patterns = [
+             action_id
+             for action_id in created_apps[0].registered_actions
+-            if hasattr(action_id, "fullmatch")
++            if hasattr(action_id, "fullmatch") and action_id.pattern != ".*"  # not the block_action catch-all
+         ]
+         assert any(
+             pattern.fullmatch("hermes_clarify_choice_0")
+diff --git a/tests/gateway/test_slack_platform_events.py b/tests/gateway/test_slack_platform_events.py
+new file mode 100644
+index 0000000000..395c19cafc
+--- /dev/null
++++ b/tests/gateway/test_slack_platform_events.py
+@@ -0,0 +1,316 @@
++"""Slack ``gateway_platform_event`` fire-site: Block Kit ``block_action``.
++
++Guardrails owned here:
++* a click nobody else owns -> exactly one plain-dict envelope + an auth source
++* an action_id a named handler or plugin owns -> the catch-all does not match (0 envelopes)
++* missing clicker / channel -> dropped (fail closed), but the click is still acked
++* no gateway_platform_event subscriber -> no normalization work
++* the click is acked BEFORE the event is dispatched (Slack's 3s limit)
++* the catch-all is registered LAST (slack_bolt runs only the first matching listener)
++"""
++
++import json
++import re
++import sys
++from pathlib import Path
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++
++_repo = str(Path(__file__).resolve().parents[2])
++if _repo not in sys.path:
++    sys.path.insert(0, _repo)
++
++
++def _ensure_slack_mock():
++    """Same minimal shim as test_slack_approval_buttons so SlackAdapter imports, installed only when
++    the real SDKs are missing: a shim that wins the import race would hand test_slack.py (which wants
++    the real slack_bolt) a MagicMock when this file runs first."""
++    try:
++        import slack_bolt  # noqa: F401
++        import slack_sdk  # noqa: F401
++        return
++    except ImportError:
++        pass
++    if "slack_bolt" in sys.modules:
++        return
++    slack_bolt = MagicMock()
++    slack_bolt.async_app.AsyncApp = MagicMock
++    sys.modules["slack_bolt"] = slack_bolt
++    sys.modules["slack_bolt.async_app"] = slack_bolt.async_app
++    handler_mod = MagicMock()
++    handler_mod.AsyncSocketModeHandler = MagicMock
++    sys.modules["slack_bolt.adapter"] = MagicMock()
++    sys.modules["slack_bolt.adapter.socket_mode"] = MagicMock()
++    sys.modules["slack_bolt.adapter.socket_mode.async_handler"] = handler_mod
++    sdk_mod = MagicMock()
++    sdk_mod.web = MagicMock()
++    sdk_mod.web.async_client = MagicMock()
++    sdk_mod.web.async_client.AsyncWebClient = MagicMock
++    sys.modules["slack_sdk"] = sdk_mod
++    sys.modules["slack_sdk.web"] = sdk_mod.web
++    sys.modules["slack_sdk.web.async_client"] = sdk_mod.web.async_client
++
++
++_ensure_slack_mock()
++
++from gateway.config import Platform, PlatformConfig
++from plugins.platforms.slack.adapter import SlackAdapter
++
++
++def _adapter() -> SlackAdapter:
++    adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-test-token"))
++    adapter._app = MagicMock()
++    adapter._platform_event_handler = AsyncMock()
++    return adapter
++
++
++def _body(**over):
++    body = {
++        "type": "block_actions",
++        "team": {"id": "T1"},
++        "user": {"id": "U1", "name": "kim"},
++        "channel": {"id": "C1"},
++        "message": {"ts": "1700000000.000100", "thread_ts": "1700000000.000001"},
++        "trigger_id": "trig.1",
++        "response_url": "https://hooks.slack.com/actions/T1/1/abc",
++        "token": "legacy-verification-token",
++    }
++    body.update(over)
++    return body
++
++
++def _action(**over):
++    action = {"action_id": "card:agree", "block_id": "b1", "type": "button", "value": "claim-7"}
++    action.update(over)
++    return action
++
++
++@pytest.fixture
++def subscribed():
++    with patch("hermes_cli.lifecycle.has_hook", return_value=True) as m:
++        yield m
++
++
++class TestEnvelope:
++    @pytest.mark.asyncio
++    async def test_click_emits_exactly_one_plain_envelope(self, subscribed):
++        adapter, ack = _adapter(), AsyncMock()
++        await adapter._handle_block_action_event(ack, _body(), _action())
++        adapter._platform_event_handler.assert_awaited_once()
++        event, source = adapter._platform_event_handler.await_args.args
++        assert event == {
++            "platform": "slack",
++            "event_type": "block_action",
++            "payload": {
++                "action_id": "card:agree", "block_id": "b1", "user_id": "U1", "team_id": "T1",
++                "channel_id": "C1", "message_ts": "1700000000.000100",
++                "thread_ts": "1700000000.000001", "trigger_id": "trig.1",
++                "response_url": "https://hooks.slack.com/actions/T1/1/abc", "value": "claim-7",
++            },
++        }
++        assert source.platform == Platform.SLACK
++        assert (source.user_id, source.chat_id, source.scope_id) == ("U1", "C1", "T1")
++        assert source.chat_type == "group"
++
++    @pytest.mark.asyncio
++    async def test_select_option_value_and_no_tokens_or_sdk_objects(self, subscribed):
++        adapter = _adapter()
++        action = _action(type="static_select", selected_option={"value": "opt-2", "text": {"text": "x"}})
++        del action["value"]
++        await adapter._handle_block_action_event(AsyncMock(), _body(), action)
++        event, _ = adapter._platform_event_handler.await_args.args
++        assert event["payload"]["selected_option"] == "opt-2"
++        assert "value" not in event["payload"]
++        dumped = json.dumps(event)  # plain data only
++        assert "legacy-verification-token" not in dumped and "xoxb" not in dumped
++
++    @pytest.mark.asyncio
++    async def test_dm_channel_gets_dm_chat_type(self, subscribed):
++        adapter = _adapter()
++        await adapter._handle_block_action_event(AsyncMock(), _body(channel={"id": "D9"}), _action())
++        _, source = adapter._platform_event_handler.await_args.args
++        assert source.chat_type == "dm"
++
++    @pytest.mark.asyncio
++    async def test_dispatch_error_never_escapes(self, subscribed):
++        adapter = _adapter()
++        adapter._platform_event_handler.side_effect = RuntimeError("boom")
++        await adapter._handle_block_action_event(AsyncMock(), _body(), _action())
++
++
++class TestFailClosed:
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize("body", [
++        _body(user={}), _body(user={"name": "kim"}), _body(channel={}), _body(user="U1"),
++    ])
++    async def test_missing_user_or_channel_emits_nothing_but_still_acks(self, subscribed, body):
++        adapter, ack = _adapter(), AsyncMock()
++        await adapter._handle_block_action_event(ack, body, _action())
++        ack.assert_awaited_once()
++        adapter._platform_event_handler.assert_not_awaited()
++
++    @pytest.mark.asyncio
++    async def test_container_channel_is_accepted_when_channel_missing(self, subscribed):
++        adapter = _adapter()
++        body = _body(channel={}, container={"channel_id": "C7", "message_ts": "9.9"}, message={})
++        await adapter._handle_block_action_event(AsyncMock(), body, _action())
++        event, _ = adapter._platform_event_handler.await_args.args
++        assert event["payload"]["channel_id"] == "C7" and event["payload"]["message_ts"] == "9.9"
++
++    @pytest.mark.asyncio
++    async def test_no_gateway_callback_means_no_fire(self, subscribed):
++        adapter, ack = _adapter(), AsyncMock()
++        adapter._platform_event_handler = None
++        with patch.object(SlackAdapter, "_normalize_block_action") as normalize:
++            await adapter._handle_block_action_event(ack, _body(), _action())
++        ack.assert_awaited_once()
++        normalize.assert_not_called()
++
++
++class TestNoSubscriber:
++    @pytest.mark.asyncio
++    async def test_no_hook_means_no_normalization(self):
++        adapter, ack = _adapter(), AsyncMock()
++        with patch("hermes_cli.lifecycle.has_hook", return_value=False), \
++                patch.object(SlackAdapter, "_normalize_block_action") as normalize:
++            await adapter._handle_block_action_event(ack, _body(), _action())
++        ack.assert_awaited_once()  # the click is still acked
++        normalize.assert_not_called()
++        adapter._platform_event_handler.assert_not_awaited()
++
++
++class TestAckOrder:
++    @pytest.mark.asyncio
++    async def test_ack_happens_before_the_event_is_dispatched(self, subscribed):
++        adapter, order = _adapter(), []
++        ack = AsyncMock(side_effect=lambda *a, **k: order.append("ack"))
++        adapter._platform_event_handler.side_effect = lambda *a, **k: order.append("handler")
++        await adapter._handle_block_action_event(ack, _body(), _action())
++        assert order == ["ack", "handler"]
++
++
++class TestClaimedActions:
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize("action_id", [
++        "hermes_approve_once", "hermes_deny", "hermes_feedback", "hermes_clarify_other",
++        "hermes_clarify_choice_3",
++    ])
++    async def test_builtin_action_ids_are_not_matched(self, action_id):
++        assert await _adapter()._block_action_unclaimed({"action_id": action_id}) is False
++
++    @pytest.mark.asyncio
++    async def test_model_picker_ids_are_not_matched(self):
++        from plugins.platforms.slack.adapter import _MODEL_PICKER_ACTION_IDS
++        adapter = _adapter()
++        for action_id in _MODEL_PICKER_ACTION_IDS:
++            assert await adapter._block_action_unclaimed({"action_id": action_id}) is False
++
++    @pytest.mark.asyncio
++    async def test_plugin_claimed_ids_are_not_matched_even_when_wired_late(self):
++        adapter = _adapter()
++        handlers = [("card:agree", AsyncMock(), "boring"), (re.compile(r"^card:x\d$"), AsyncMock(), "boring")]
++        manager = MagicMock()
++        manager.get_slack_action_handlers.return_value = handlers
++        with patch("hermes_cli.plugins.get_plugin_manager", return_value=manager):
++            adapter._register_plugin_action_handlers()
++        assert await adapter._block_action_unclaimed({"action_id": "card:agree"}) is False
++        assert await adapter._block_action_unclaimed({"action_id": "card:x1"}) is False
++        assert await adapter._block_action_unclaimed({"action_id": "card:other"}) is True
++
++    @pytest.mark.asyncio
++    async def test_unowned_and_malformed_actions(self):
++        adapter = _adapter()
++        assert await adapter._block_action_unclaimed({"action_id": "card:other"}) is True
++        assert await adapter._block_action_unclaimed({}) is False
++        assert await adapter._block_action_unclaimed(None) is False
++
++
++class TestRegistrationOrder:
++    def test_catch_all_is_registered_last_with_the_claim_matcher(self):
++        adapter, calls = _adapter(), []
++
++        class _App:
++            def __getattr__(self, name):
++                def _register(*args, **kwargs):
++                    calls.append((name, args, kwargs))
++                    return lambda fn: fn
++                return _register
++
++        adapter._app = _App()
++        with patch.object(SlackAdapter, "_wire_plugin_handlers",
++                          lambda self, native=None: calls.append(("wire", (), {}))), \
++                patch("hermes_cli.plugins.get_plugin_manager") as manager:
++            manager.return_value.get_slack_action_handlers.return_value = [
++                ("card:agree", AsyncMock(), "boring")]
++            adapter._register_bolt_handlers()
++
++        names = [c[0] for c in calls]
++        assert names[-1] == "action"
++        last_args, last_kwargs = calls[-1][1], calls[-1][2]
++        assert last_args[0].pattern == ".*"
++        assert last_kwargs["matchers"] == [adapter._block_action_unclaimed]
++        # every other action listener (approval, clarify, model picker, plugin) and the plugin
++        # factory wiring come before it; exactly one catch-all exists
++        catch_alls = [c for c in calls if c[0] == "action" and getattr(c[1][0], "pattern", None) == ".*"]
++        assert len(catch_alls) == 1
++        assert names.index("wire") < len(names) - 1
++        assert ("action", ("card:agree",), {}) in calls[:-1]
++
++
++class TestRealBoltDispatch:
++    """Drive a real slack_bolt AsyncApp: only the first matching listener runs."""
++
++    @staticmethod
++    def _real_app():
++        if isinstance(sys.modules.get("slack_bolt"), MagicMock):
++            pytest.skip("slack_bolt is a shim here")
++        from slack_bolt.async_app import AsyncApp
++        from slack_bolt.authorization import AuthorizeResult
++
++        async def authorize(**_kw):
++            return AuthorizeResult(enterprise_id=None, team_id="T1", bot_token="xoxb-t", bot_user_id="UB")
++
++        return AsyncApp(authorize=authorize, signing_secret="s", request_verification_enabled=False,
++                        ignoring_self_events_enabled=False)
++
++    @staticmethod
++    async def _click(app, action_id):
++        from slack_bolt.request.async_request import AsyncBoltRequest
++        body = {
++            "type": "block_actions", "team": {"id": "T1"}, "user": {"id": "U1", "name": "kim"},
++            "channel": {"id": "C1"}, "message": {"ts": "1.1"}, "trigger_id": "t",
++            "actions": [{"action_id": action_id, "block_id": "b", "type": "button", "value": "v"}],
++        }
++        return await app.async_dispatch(AsyncBoltRequest(body=body, mode="socket_mode"))
++
++    @pytest.mark.asyncio
++    async def test_catch_all_only_gets_unclaimed_clicks_even_with_a_late_plugin_listener(self, subscribed):
++        adapter = _adapter()
++        adapter._app = self._real_app()
++        named, late = AsyncMock(), AsyncMock()
++
++        async def _named(ack, body, action):
++            await ack()
++            await named()
++
++        async def _late_plugin(ack, body, action):
++            await ack()
++            await late()
++
++        adapter._app.action("hermes_approve_once")(_named)
++        adapter._app.action(re.compile(r".*"), matchers=[adapter._block_action_unclaimed])(
++            adapter._handle_block_action_event)
++        adapter._plugin_claimed_actions = ("card:agree",)  # plugin wired after the catch-all
++        adapter._app.action("card:agree")(_late_plugin)
++
++        await self._click(adapter._app, "hermes_approve_once")
++        await self._click(adapter._app, "card:agree")
++        assert named.await_count == 1 and late.await_count == 1
++        adapter._platform_event_handler.assert_not_awaited()
++
++        resp = await self._click(adapter._app, "card:other")
++        assert resp.status == 200  # acked by the catch-all, not a 404
++        adapter._platform_event_handler.assert_awaited_once()
++        event, _ = adapter._platform_event_handler.await_args.args
++        assert event["payload"]["action_id"] == "card:other"
+diff --git a/tests/gateway/test_slack_plugin_action_handlers.py b/tests/gateway/test_slack_plugin_action_handlers.py
+index 836330e308..90c0622d59 100644
+--- a/tests/gateway/test_slack_plugin_action_handlers.py
++++ b/tests/gateway/test_slack_plugin_action_handlers.py
+@@ -149,7 +149,7 @@ def _connect_with_recording_app(
+     """
+     registered_actions: list = []  # list of (action_id, callback)
+ 
+-    def mock_action(action_id):
++    def mock_action(action_id, matchers=None):
+         def decorator(fn):
+             registered_actions.append((action_id, fn))
+             return fn
+@@ -224,7 +224,7 @@ class TestSlackAdapterPluginActionWiring:
+ 
+         registered_actions: list = []
+ 
+-        def mock_action(action_id):
++        def mock_action(action_id, matchers=None):
+             def decorator(fn):
+                 registered_actions.append((action_id, fn))
+                 return fn
+diff --git a/website/docs/user-guide/features/hooks.md b/website/docs/user-guide/features/hooks.md
+index c867d976e8..49b575ca14 100644
+--- a/website/docs/user-guide/features/hooks.md
++++ b/website/docs/user-guide/features/hooks.md
+@@ -1464,7 +1464,7 @@ def register(ctx):
+ 
+ | Parameter | Type | Description |
+ |-----------|------|-------------|
+-| `platform` | `str` | Stable platform id (`"telegram"`, `"discord"`). |
++| `platform` | `str` | Stable platform id (`"telegram"`, `"discord"`, `"slack"`). |
+ | `event_type` | `str` | Event-local contract id (see the table below). |
+ | `payload` | `dict` | Event-type-specific fields, documented per event type below. |
+ 
+@@ -1479,6 +1479,7 @@ Every payload is additive and event-specific; there is no monolithic gateway pay
+ | `message_deleted` | discord | `chat_id: str`, `message_id: str`, `thread_id: str \| None`, `author_id: str \| None`. Discord's delete event does not identify the deleter; the authorized source is the deleted message's author, and uncached deletions never fire. |
+ | `thread_created` | discord | `thread_id: str`, `parent_chat_id: str \| None`, `name: str \| None`, `owner_id: str \| None`. |
+ | `thread_renamed` | discord | `thread_id: str`, `parent_chat_id: str \| None`, `old_name: str \| None`, `new_name: str`. Fired only when the name actually changed; other thread updates (archive, slowmode, tags) are dropped. Discord's thread-update event carries no actor, so the thread owner is the authorized source. |
++| `block_action` | slack | `action_id: str`, `block_id: str \| None`, `user_id: str`, `team_id: str \| None`, `channel_id: str`, `message_ts: str \| None`, `thread_ts: str \| None`, `trigger_id: str \| None`, `response_url: str \| None`, plus `value: str` and `selected_option: str` (the chosen option's value) only when the click carries them. Fired for Block Kit button and select clicks whose `action_id` no built-in handler (approval, slash-confirm, clarify, feedback, model picker) or plugin `register_slack_action_handler` owns. The click is acknowledged before the event fires; a click without a user or a channel is dropped. |
+ 
+ The bot's own progressive message edits (streaming) never fire `message_edited` on Discord — bot-authored events are dropped at the fire-site.
+ 

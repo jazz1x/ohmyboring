@@ -18,4 +18,12 @@ RUN cd /opt/hermes && uv pip install --python /opt/hermes/.venv/bin/python3 -r /
 RUN /opt/hermes/.venv/bin/python3 -c "import pathlib, sysconfig; pathlib.Path(sysconfig.get_path('purelib'), 'ohmyboring-src.pth').write_text('/host/oh-my-boring/src\n')"
 RUN groupmod -o -g "${HERMES_GID}" hermes && usermod -u "${HERMES_UID}" -g "${HERMES_GID}" hermes
 
+# Our patches on top of the pinned hermes tree (agents/hermes/patches/). A patch that does not
+# apply FAILS the build (git apply exits non-zero, `set -e`): no silent skip. `patch` is not in the
+# image, git is; /opt/hermes is not a git checkout, so git apply works on the plain tree.
+COPY agents/hermes/patches/ /tmp/ohmyboring-patches/
+RUN set -eu; cd /opt/hermes; \
+    for p in /tmp/ohmyboring-patches/*.patch; do echo "applying $p"; git apply --verbose "$p"; done; \
+    rm -rf /tmp/ohmyboring-patches
+
 USER hermes
