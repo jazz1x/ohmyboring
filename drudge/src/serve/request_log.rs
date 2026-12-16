@@ -26,12 +26,17 @@ fn line(status: u16, method: &str, path: &str, elapsed_ms: u128) -> String {
 
 pub(super) async fn log_5xx(sink: LineSink, req: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = req.method().to_string();
-    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
     let res = next.run(req).await;
     let status = res.status().as_u16();
     if status >= 500 {
-        sink(&line(status, &method, &path, started.elapsed().as_millis()));
+        sink(&line(
+            status,
+            method.as_str(),
+            uri.path(),
+            started.elapsed().as_millis(),
+        ));
     }
     res
 }
@@ -71,64 +76,127 @@ mod tests {
         }
     }
 
-    async fn hit(uri: &str) -> (u16, Vec<u8>, Vec<String>) {
+    struct Seen {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        lines: Vec<String>,
+    }
+
+    fn request(method: &str, uri: &str) -> axum::extract::Request {
+        axum::extract::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap()
+    }
+
+    async fn read(res: axum::response::Response) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let status = res.status().as_u16();
+        let mut headers: Vec<_> = res
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+            .collect();
+        headers.sort();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    async fn hit(method: &str, uri: &str) -> Seen {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink = {
+        let mut state = state();
+        state.request_sink = {
             let lines = Arc::clone(&lines);
             RequestSink(Arc::new(move |l: &str| {
                 lines.lock().unwrap().push(l.to_owned());
             }))
         };
-        let mut state = state();
-        state.request_sink = sink;
-        let req = axum::extract::Request::builder()
-            .uri(uri)
-            .body(axum::body::Body::empty())
+        let res = build_router(state)
+            .oneshot(request(method, uri))
+            .await
             .unwrap();
-        let res = build_router(state).oneshot(req).await.unwrap();
-        let status = res.status().as_u16();
-        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
-        let got = lines.lock().unwrap().clone();
-        (status, body.to_vec(), got)
+        let (status, headers, body) = read(res).await;
+        let lines = lines.lock().unwrap().clone();
+        Seen {
+            status,
+            headers,
+            body,
+            lines,
+        }
+    }
+
+    fn ms_ok(line: &str, prefix: &str) -> bool {
+        line.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix("ms"))
+            .is_some_and(|n| n.parse::<u64>().is_ok())
     }
 
     #[tokio::test]
     async fn five_xx_writes_one_line_without_query() {
-        let (status, _, lines) = hit("/approved?since_hours=24&secret=hunter2").await;
-        assert_eq!(status, 503);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let got = &lines[0];
-        assert!(got.starts_with("[http] 503 GET /approved "), "{got}");
-        assert!(got.ends_with("ms"), "{got}");
-        assert!(!got.contains('?') && !got.contains("hunter2"), "{got}");
-        let ms = got.trim_end_matches("ms").rsplit(' ').next().unwrap();
-        assert!(ms.parse::<u64>().is_ok(), "{got}");
+        let seen = hit("GET", "/approved?since_hours=24&secret=hunter2").await;
+        assert_eq!(seen.status, 503);
+        assert_eq!(seen.lines.len(), 1, "{:?}", seen.lines);
+        assert!(
+            ms_ok(&seen.lines[0], "[http] 503 GET /approved "),
+            "{}",
+            seen.lines[0]
+        );
     }
 
     #[tokio::test]
-    async fn non_five_xx_writes_nothing_and_bytes_match_unlogged_router() {
-        for (uri, want) in [("/health", 200u16), ("/approved?since_hours=abc", 400)] {
-            let (status, body, lines) = hit(uri).await;
-            assert_eq!(status, want, "{uri}");
-            assert!(lines.is_empty(), "{uri}: {lines:?}");
-            let bare = crate::serve::route_table(state())
-                .oneshot(
-                    axum::extract::Request::builder()
-                        .uri(uri)
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let bare_body = axum::body::to_bytes(bare.into_body(), 4096).await.unwrap();
-            assert_eq!(body, bare_body.to_vec(), "{uri}");
+    async fn exactly_500_is_logged_with_its_own_status() {
+        let seen = hit("GET", "/projects").await;
+        assert_eq!(seen.status, 500);
+        assert_eq!(seen.lines.len(), 1, "{:?}", seen.lines);
+        assert!(
+            ms_ok(&seen.lines[0], "[http] 500 GET /projects "),
+            "{}",
+            seen.lines[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_5xx_logs_its_method() {
+        let seen = hit("POST", "/decisions").await;
+        assert!(seen.status >= 500, "{}", seen.status);
+        assert_eq!(seen.lines.len(), 1, "{:?}", seen.lines);
+        let want = format!("[http] {} POST /decisions ", seen.status);
+        assert!(ms_ok(&seen.lines[0], &want), "{}", seen.lines[0]);
+    }
+
+    #[tokio::test]
+    async fn non_five_xx_writes_nothing() {
+        for (uri, want) in [
+            ("/health", 200u16),
+            ("/approved?since_hours=abc", 400),
+            ("/nope", 404),
+        ] {
+            let seen = hit("GET", uri).await;
+            assert_eq!(seen.status, want, "{uri}");
+            assert!(seen.lines.is_empty(), "{uri}: {:?}", seen.lines);
         }
     }
 
     #[tokio::test]
-    async fn unknown_path_404_writes_nothing() {
-        let (status, _, lines) = hit("/nope").await;
-        assert_eq!(status, 404);
-        assert!(lines.is_empty(), "{lines:?}");
+    async fn layer_leaves_status_headers_and_body_as_the_bare_router_has_them() {
+        for (method, uri) in [
+            ("GET", "/health"),
+            ("GET", "/approved?since_hours=abc"),
+            ("GET", "/approved"),
+            ("GET", "/projects"),
+            ("POST", "/decisions"),
+        ] {
+            let seen = hit(method, uri).await;
+            let bare = crate::serve::route_table(state())
+                .oneshot(request(method, uri))
+                .await
+                .unwrap();
+            let (status, headers, body) = read(bare).await;
+            assert_eq!(seen.status, status, "{uri}");
+            assert_eq!(seen.headers, headers, "{uri}");
+            assert_eq!(seen.body, body, "{uri}");
+        }
     }
 }
