@@ -106,6 +106,9 @@ fn rich_week() -> Vec<(String, Vec<u8>)> {
         if n.is_multiple_of(2) {
             s += "- Blocked: 배포 키 만료\n";
         }
+        // a Stalled-only project with more days than the Blocked foodspring-front: the
+        // intervention order is (days desc, label order), and only this tells the two keys apart
+        s += "# late-stall\n- Stalled: 늦은 정체\n";
         if n.is_multiple_of(3) {
             s += "# oh-my-codereview\n- Stalled: 리뷰 대기\n- Done: 완료됨\n";
         }
