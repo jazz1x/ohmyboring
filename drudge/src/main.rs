@@ -316,6 +316,9 @@ enum HookCmd {
     /// SessionEnd / PreCompact: score what the session did with its injections, queue its text
     /// for the ingest worker (replaces agents/claude-code/distill-session.py)
     Distill,
+    /// hermes pre_llm_call shell hook: named notes + recall for Slack turns, as {"context": …}
+    /// (replaces the boring-memory plugin)
+    HermesMemory,
 }
 
 #[derive(Subcommand)]
@@ -358,6 +361,7 @@ async fn main() -> Result<()> {
             HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
             HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
+            HookCmd::HermesMemory => drudge::hook::hermes_memory::run(&stdin, &env).await,
         };
         let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());

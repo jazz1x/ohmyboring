@@ -249,6 +249,31 @@ async fn run_inner(stdin: &str, env: &Env, out: &mut Outcome) -> Result<(), Cras
     Ok(())
 }
 
+/// The `/search` request body: the `recall_core` knobs, with `max_dist` only when the engine
+/// judges the ceiling.
+pub(crate) fn search_body(prompt: &str, k: &Knobs) -> J {
+    let total = k.max_results + k.control_results;
+    let mut payload = vec![
+        ("query", J::str(prompt)),
+        ("max_results", J::Int(total)),
+        ("max_tokens", J::Int(k.max_tokens)),
+        ("related", J::Int(1)),
+        ("related_heads", J::Int(total)),
+    ];
+    if k.claims_per_hit != 0 {
+        payload.push(("claims", J::Int(k.claims_per_hit)));
+    }
+    if !k.ceiling_in_python {
+        payload.push(("max_dist", J::Float(k.relevance_max_dist)));
+    }
+    J::Obj(
+        payload
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
 async fn search_and_inject(
     data: &Map<String, Value>,
     prompt: &str,
@@ -264,26 +289,7 @@ async fn search_and_inject(
     let Ok(client) = Client::new(&env.door_url(), timeout, retries) else {
         return Ok(());
     };
-    let total = k.max_results + k.control_results;
-    let mut payload = vec![
-        ("query", J::str(prompt)),
-        ("max_results", J::Int(total)),
-        ("max_tokens", J::Int(k.max_tokens)),
-        ("related", J::Int(1)),
-        ("related_heads", J::Int(total)),
-    ];
-    if k.claims_per_hit != 0 {
-        payload.push(("claims", J::Int(k.claims_per_hit)));
-    }
-    if !k.ceiling_in_python {
-        payload.push(("max_dist", J::Float(k.relevance_max_dist)));
-    }
-    let body = J::Obj(
-        payload
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect(),
-    );
+    let body = search_body(prompt, k);
     match client.post("/search", &body).await {
         Ok(reply) => {
             // `data.get("hits", [])` on a dict; anything else reads as no hits.
@@ -322,6 +328,56 @@ async fn inject(
     }
     let session_id = data.get("session_id").and_then(Value::as_str).unwrap_or("");
     let already = ledger::sources_already_injected(env, session_id)?;
+    let rendered = render(k, hits, &already)?;
+    if let Some(line) = &rendered.warn {
+        out.warn(line);
+    }
+    let Some(body) = rendered.body else {
+        return Ok(()); // nothing to inject — never block the prompt
+    };
+
+    #[allow(clippy::cast_precision_loss)]
+    let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
+    if let Some(record) =
+        ledger::injection_record(session_id, prompt, &body.handed, &body.controls, now)
+    {
+        ledger::append_record(env, &record);
+    }
+    hand_over(client, session_id, &body.handed, out).await;
+
+    let printed = J::obj([(
+        "hookSpecificOutput",
+        J::obj([
+            ("hookEventName", J::str("UserPromptSubmit")),
+            ("additionalContext", J::Str(body.context)),
+        ]),
+    )]);
+    out.stdout.push_str(&dumps(&printed, true, false));
+    out.stdout.push('\n');
+    Ok(())
+}
+
+/// What one search answer turned into: the over-ceiling measurement line, and — when there is
+/// anything to hand over — the context text with the notes it names.
+pub(crate) struct Rendered {
+    pub warn: Option<String>,
+    pub body: Option<Body>,
+}
+
+pub(crate) struct Body {
+    pub context: String,
+    /// The hits handed over, related ones after the injected ones.
+    pub handed: Vec<Value>,
+    pub controls: Vec<Value>,
+}
+
+/// `recall_core._inject` up to the printing: drop what the session already saw, take the first
+/// `max_results`, render lines. No side effect — the callers decide what to record.
+pub(crate) fn render(
+    k: &Knobs,
+    hits: &[Value],
+    already: &HashSet<String>,
+) -> Result<Rendered, Crash> {
     let fresh: Vec<Value> = hits
         .iter()
         .filter(|h| !already.contains(&source_name(h)))
@@ -330,9 +386,12 @@ async fn inject(
     let cut = split_at(fresh.len(), k.max_results);
     let (injected, controls) = fresh.split_at(cut);
     if injected.is_empty() {
-        return Ok(());
+        return Ok(Rendered {
+            warn: None,
+            body: None,
+        });
     }
-    let related = fresh_related(injected, &already);
+    let related = fresh_related(injected, already);
 
     let mut lines: Vec<String> = Vec::new();
     let mut over: Vec<(String, Option<f64>)> = Vec::new();
@@ -354,7 +413,9 @@ async fn inject(
             ));
         }
     }
-    if !over.is_empty() {
+    let warn = if over.is_empty() {
+        None
+    } else {
         // The hit is kept and the measurement is printed anyway: this line is the only record of
         // what a filter on this ceiling would have cost.
         let mut detail = Vec::new();
@@ -362,48 +423,43 @@ async fn inject(
             let d = d.ok_or_else(|| Crash("over-ceiling hit has no numeric dist".to_owned()))?;
             detail.push(format!("{s}@{d:.4}"));
         }
-        out.warn(&format!(
+        Some(format!(
             "[omb-recall] would drop {}/{} over dist {:?}: {}",
             over.len(),
             injected.len(),
             k.relevance_max_dist,
             detail.join(", ")
-        ));
-    }
+        ))
+    };
     if lines.is_empty() {
-        return Ok(()); // nothing to inject — never block the prompt
+        return Ok(Rendered { warn, body: None });
     }
 
-    let mut everything: Vec<Value> = injected.to_vec();
+    let mut handed: Vec<Value> = injected.to_vec();
     // Python appends `[r for rs in related.values() for r in rs]` in dict insertion order, which
     // follows the injected hits; the map here is unordered, so walk the hits again.
     for h in injected {
         for r in related.get(&source_name(h)).into_iter().flatten() {
-            everything.push((*r).clone());
+            handed.push((*r).clone());
         }
     }
-    #[allow(clippy::cast_precision_loss)]
-    let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
-    if let Some(record) = ledger::injection_record(session_id, prompt, &everything, controls, now) {
-        ledger::append_record(env, &record);
-    }
-    hand_over(client, session_id, &everything, out).await;
-
-    let ctx = format!("{FENCE}{}", lines.join("\n"));
-    let printed = J::obj([(
-        "hookSpecificOutput",
-        J::obj([
-            ("hookEventName", J::str("UserPromptSubmit")),
-            ("additionalContext", J::Str(ctx)),
-        ]),
-    )]);
-    out.stdout.push_str(&dumps(&printed, true, false));
-    out.stdout.push('\n');
-    Ok(())
+    Ok(Rendered {
+        warn,
+        body: Some(Body {
+            context: format!("{FENCE}{}", lines.join("\n")),
+            handed,
+            controls: controls.to_vec(),
+        }),
+    })
 }
 
 /// `recall_core.hand_over` — tell the engine what was handed to the session. Never fails the hook.
-async fn hand_over(client: &Client, session_id: &str, hits: &[Value], out: &mut Outcome) {
+pub(crate) async fn hand_over(
+    client: &Client,
+    session_id: &str,
+    hits: &[Value],
+    out: &mut Outcome,
+) {
     let paths: Vec<J> = hits
         .iter()
         .filter_map(|h| h.get("source_path").and_then(Value::as_str))
