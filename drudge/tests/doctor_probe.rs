@@ -1830,9 +1830,6 @@ fn ledger(rows: &[String]) -> String {
 
 fn duplicate_cases() -> Vec<V> {
     let d = |name: &str| V::new(name, "duplicate-injections").arg("$W/ledger.jsonl");
-    #[allow(clippy::cast_precision_loss)]
-    let (since, until) = (SINCE as f64, UNTIL as f64);
-    let at = |t: f64| format!("{t}");
     vec![
         d("dup-empty-ledger").file("ledger.jsonl", ""),
         d("dup-missing-ledger"),
@@ -1895,56 +1892,10 @@ fn duplicate_cases() -> Vec<V> {
                 row("@now-60@", "s9", r#""q""#),
             ]),
         ),
-        d("dup-window-double-inside").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(since + 100.0), "w1", r#""a""#),
-                row(&at(since + 100.5), "w1", r#""a""#),
-                row(&at(since + 100.6), "w2", r#""b""#),
-                row(&at(since + 100.9), "w2", r#""b""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
-        d("dup-window-since-midnight-is-inside").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(since - 0.5), "w1", r#""a""#),
-                row(&at(since), "w1", r#""a""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
-        d("dup-window-before-since-both-outside").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(since - 1.0), "w1", r#""a""#),
-                row(&at(since - 0.5), "w1", r#""a""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
-        d("dup-window-until-midnight-is-outside").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(until - 0.5), "w1", r#""a""#),
-                row(&at(until), "w1", r#""a""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
-        d("dup-window-last-second-is-inside").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(until - 1.0), "w1", r#""a""#),
-                row(&at(until - 0.5), "w1", r#""a""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
-        d("dup-window-exactly-one-second-apart").file(
-            "ledger.jsonl",
-            &ledger(&[
-                row(&at(since + 500.0), "w1", r#""a""#),
-                row(&at(since + 501.0), "w1", r#""a""#),
-                row("@now-60@", "s9", r#""q""#),
-            ]),
-        ),
+        // The cases that put rows at the fixed verdict window's edges (SINCE/UNTIL) are not in this
+        // table: the probe's seven-day "recent" window follows the wall clock, so a row at a fixed
+        // date moves in and out of it as days pass (`recent_rows` of those cases flipped on
+        // 12-16). They run with an injected `now` in `window_edges_*` below.
         d("dup-window-microseconds-in-oldest").file(
             "ledger.jsonl",
             &ledger(&[
@@ -2489,6 +2440,119 @@ fn verdict_probes_answer_as_the_scripts_did() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("PASS verdict probe table: {} cases", all.len());
+}
+
+/// What `duplicate-injections` printed, `key=value` by key.
+fn probe_fields(stdout: &str) -> std::collections::HashMap<String, String> {
+    stdout
+        .split_whitespace()
+        .filter_map(|w| w.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// The verdict window's edges, asked with an injected `now` instead of the wall clock. The
+/// window counts (`in_window_*`, `out_of_window_*`) do not depend on `now` at all, so they must
+/// read the same on every day; `recent_*` do, and a `now` well past the window leaves only the
+/// row written at `now - 60`.
+///
+/// (case, rows as (offset from SINCE or UNTIL in seconds, session, words),
+///  in dup/rows/sessions, out dup/rows)
+#[test]
+fn window_edges_read_the_same_on_every_day() {
+    type Edge = (
+        &'static str,
+        Vec<(bool, f64, &'static str, &'static str)>,
+        [&'static str; 5],
+    );
+    // `true` = measured from UNTIL, `false` = from SINCE.
+    let cases: Vec<Edge> = vec![
+        (
+            "double-inside",
+            vec![
+                (false, 100.0, "w1", "a"),
+                (false, 100.5, "w1", "a"),
+                (false, 100.6, "w2", "b"),
+                (false, 100.9, "w2", "b"),
+            ],
+            ["2", "4", "2", "0", "1"],
+        ),
+        (
+            "since-midnight-is-inside",
+            vec![(false, -0.5, "w1", "a"), (false, 0.0, "w1", "a")],
+            ["1", "1", "1", "0", "2"],
+        ),
+        (
+            "before-since-both-outside",
+            vec![(false, -1.0, "w1", "a"), (false, -0.5, "w1", "a")],
+            ["0", "0", "0", "1", "3"],
+        ),
+        (
+            "until-midnight-is-outside",
+            vec![(true, -0.5, "w1", "a"), (true, 0.0, "w1", "a")],
+            ["0", "1", "0", "1", "2"],
+        ),
+        (
+            "last-second-is-inside",
+            vec![(true, -1.0, "w1", "a"), (true, -0.5, "w1", "a")],
+            ["1", "2", "1", "0", "1"],
+        ),
+        (
+            "exactly-one-second-apart",
+            vec![(false, 500.0, "w1", "a"), (false, 501.0, "w1", "a")],
+            ["1", "2", "1", "0", "1"],
+        ),
+    ];
+    // 2026-12-10, 2026-12-20 and 2027-03-01, each at 00:00 +09:00.
+    #[allow(clippy::cast_precision_loss)]
+    let days = [1, 11, 81].map(|d| (UNTIL + d * 86_400) as f64);
+    let dir = tempfile::tempdir().unwrap();
+    let env = drudge::hook::Env::from_pairs(&[]);
+    let mut failures = Vec::new();
+    for (name, rows, want) in &cases {
+        for (i, now) in days.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let (since, until) = (SINCE as f64, UNTIL as f64);
+            let mut lines: Vec<String> = rows
+                .iter()
+                .map(|(from_until, off, sid, word)| {
+                    let t = if *from_until { until } else { since } + off;
+                    row(&format!("{t}"), sid, &format!("\"{word}\""))
+                })
+                .collect();
+            lines.push(row(&format!("{}", now - 60.0), "s9", r#""q""#));
+            let path = dir.path().join(format!("{name}-{i}.jsonl"));
+            std::fs::write(&path, ledger(&lines)).unwrap();
+            let got = drudge::ledger_probe::duplicate_injections(
+                &env,
+                Some(path.to_str().unwrap()),
+                *now,
+            );
+            let f = probe_fields(&got.stdout);
+            let seen = [
+                "in_window_duplicates",
+                "in_window_rows",
+                "in_window_sessions",
+                "out_of_window_duplicates",
+                "out_of_window_rows",
+            ]
+            .map(|k| f.get(k).cloned().unwrap_or_default());
+            if seen.as_slice() != want.as_slice() {
+                failures.push(format!("{name} @day{i}: want {want:?} got {seen:?}"));
+            }
+            // From 12-20 on the window's rows are older than seven days: only the `now - 60` row
+            // is recent, so nothing is a repeat and the probe is quiet.
+            if i > 0 {
+                let quiet = got.exit == 0
+                    && f.get("recent_rows").map(String::as_str) == Some("1")
+                    && f.get("recent_duplicates").map(String::as_str) == Some("0");
+                if !quiet {
+                    failures.push(format!("{name} @day{i}: rc={} {}", got.exit, got.stdout));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // ── the window's dates: Rust holds them once, Python owns them, and this is where they meet ──
