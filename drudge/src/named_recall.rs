@@ -300,7 +300,7 @@ mod tests {
             "나".repeat(5)
         );
         assert_eq!(
-            note_block("wiki-1234", Some(&text), Some(7)),
+            note_block("wiki-1234", Some(&text), Some(8)),
             "- 노트 wiki-1234 — t\n  가가가가가 나나"
         );
         assert!(note_block("wiki-1234", Some(&text), None).ends_with("나나나나나"));
