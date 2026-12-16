@@ -53,6 +53,77 @@ pub struct Proposal {
     pub evidence: Vec<Evidence>,
 }
 
+/// What a repair row merges: claim subjects or concept names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairKind {
+    Subject,
+    Concept,
+}
+
+impl RepairKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Subject => "subject",
+            Self::Concept => "concept",
+        }
+    }
+}
+
+/// The agent's judgment on one repair group (`card_types.RepairJudgment`): what the card draws of
+/// it. `variants` are the judged group's spellings, sorted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepairJudgment {
+    pub verdict: String,
+    pub reason: String,
+    pub variants: Vec<String>,
+}
+
+/// One group of the execute lane (`card_types.Repair`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repair {
+    pub subject: String,
+    pub variants: Vec<String>,
+    pub rows: i64,
+    pub notes: i64,
+    pub judgment: Option<RepairJudgment>,
+    pub kind: RepairKind,
+}
+
+/// One session-end call the agent made (`card_types.ProposedVerdict`, without the claim pairs the
+/// live card looks up). `sessions` and `works` are the grouped row's parallel lists, empty on an
+/// ungrouped one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Review {
+    pub session_id: String,
+    pub note: String,
+    /// `used` or `contested`.
+    pub kind: String,
+    pub at: String,
+    pub note_title: String,
+    pub work: String,
+    pub sessions: Vec<String>,
+    pub works: Vec<String>,
+    pub reason: String,
+}
+
+impl Review {
+    /// `r.sessions or [r.session_id]`.
+    pub fn session_ids(&self) -> Vec<&str> {
+        if self.sessions.is_empty() {
+            vec![&self.session_id]
+        } else {
+            self.sessions.iter().map(String::as_str).collect()
+        }
+    }
+}
+
+/// The 채점 줄's reading: the owner's tally, or the fact that it could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Score {
+    Scored { agreed: i64, compared: i64 },
+    Unreadable,
+}
+
 /// What a subject resolves to through `/claim-source`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resolved {

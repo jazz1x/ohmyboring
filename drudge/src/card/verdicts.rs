@@ -21,7 +21,7 @@ type PairKey = (String, String, i64);
 fn before(at: &str, cutoff: DateTime<Utc>) -> Result<bool, Stop> {
     match from_iso(at).map_err(Stop::Refused)? {
         Moment::Aware(t) => Ok(t < cutoff),
-        Moment::Naive => Err(Stop::Crashed(
+        Moment::Naive(_) => Err(Stop::Crashed(
             "TypeError: can't compare offset-naive and offset-aware datetimes".to_owned(),
         )),
     }

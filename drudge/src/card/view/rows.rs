@@ -1,0 +1,707 @@
+//! The card's blocks (`card_view`'s block builders): every key in the order Python writes it,
+//! because the card is compared byte for byte.
+//!
+//! A row is built whole before the card decides whether it fits, so a row the card then leaves
+//! out can still refuse it: a note that is not a flat `/vault/wiki/<name>.md` or a button value
+//! over Slack's cap is a refusal, never a button the owner cannot answer.
+
+use super::text::{
+    escape_mrkdwn, evidence_excerpt, flat_note, head, is_korean, is_whole_sentence, mrkdwn_plain,
+    note_label, thousands,
+};
+use crate::card::Stop;
+use crate::card::config::NoteLink;
+use crate::card::cross_check::Confirmation;
+use crate::card::door::quote_but;
+use crate::card::i18n::{Labels, Strings, fill};
+use crate::card::score::{AGREEMENT_FLOOR, MIN_COMPARED};
+use crate::card::types::{Proposal, Repair, RepairKind, Review, Score};
+use crate::hook::pyfmt::{J, dumps_compact};
+
+/// Slack's own hard cap on a button `value`'s length.
+pub const VALUE_CHAR_LIMIT: usize = 2000;
+/// How much of a cited quote shows on the card.
+const EVIDENCE_QUOTE_CHARS: usize = 60;
+/// Evidence lines shown per proposal.
+const EVIDENCE_LINES_SHOWN: usize = 2;
+const REPAIR_ICON: &str = "\u{1F9E9}";
+/// The `sample` value a 확인용 무작위 표본 row's buttons carry.
+const SAMPLE_CONFIRM: &str = "confirm";
+const SAMPLES_BLOCK_ID: &str = "card:samples";
+pub const MORE_ACTION_PREFIX: &str = "card:more:";
+
+/// What a row is built from: the language's words and the card's links.
+pub struct Ctx<'a> {
+    pub strings: &'static Strings,
+    pub labels: &'static Labels,
+    pub links: &'a [NoteLink],
+}
+
+fn icon(register: &str) -> &'static str {
+    match register {
+        "recurrences" => "\u{1F501}",
+        "risks" => "\u{26A0}\u{FE0F}",
+        "stalled" => "\u{1F9CA}",
+        _ => "\u{27A1}\u{FE0F}",
+    }
+}
+
+fn label_of(labels: &Labels, register: &str) -> &'static str {
+    match register {
+        "recurrences" => labels.recurrences,
+        "risks" => labels.risks,
+        "stalled" => labels.stalled,
+        _ => labels.next_actions,
+    }
+}
+
+fn mrkdwn(text: &str) -> J {
+    J::obj([("type", J::str("mrkdwn")), ("text", J::str(text))])
+}
+
+fn plain(text: &str) -> J {
+    J::obj([
+        ("type", J::str("plain_text")),
+        ("text", J::str(text)),
+        ("emoji", J::Bool(true)),
+    ])
+}
+
+pub fn context(text: &str) -> J {
+    J::obj([
+        ("type", J::str("context")),
+        ("elements", J::Arr(vec![mrkdwn(text)])),
+    ])
+}
+
+fn section(text: &str) -> J {
+    J::obj([("type", J::str("section")), ("text", mrkdwn(text))])
+}
+
+pub fn divider() -> J {
+    J::obj([("type", J::str("divider"))])
+}
+
+/// A lane title — Slack's `header` block.
+pub fn lane_header(label: &str) -> J {
+    J::obj([("type", J::str("header")), ("text", plain(label))])
+}
+
+/// The value a row stands for: the lane first, then the lane's own data, a note by its label.
+pub fn lane_data(lane: &str, data: Vec<(&str, J)>, note: Option<&str>) -> Result<J, Stop> {
+    let mut fields: Vec<(String, J)> = vec![("lane".to_owned(), J::str(lane))];
+    fields.extend(data.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    if let Some(note) = note {
+        flat_note(note).map_err(Stop::Refused)?;
+        fields.push(("note".to_owned(), J::str(note_label(note))));
+    }
+    Ok(J::Obj(fields))
+}
+
+/// One button value: compact JSON. Slack refuses an over-long one, so an over-limit card must
+/// not ship.
+fn button_value(data: &J) -> Result<String, Stop> {
+    let value = dumps_compact(data, false);
+    if value.chars().count() > VALUE_CHAR_LIMIT {
+        return Err(Stop::Refused(format!(
+            "button value over {VALUE_CHAR_LIMIT} chars"
+        )));
+    }
+    Ok(value)
+}
+
+fn button_fields(idx: i64, choice: &str, label: &str) -> Vec<(String, J)> {
+    vec![
+        ("type".to_owned(), J::str("button")),
+        ("text".to_owned(), plain(label)),
+        (
+            "action_id".to_owned(),
+            J::str(format!("card:{idx}:{choice}")),
+        ),
+    ]
+}
+
+fn style_of(choice: &str) -> Option<&'static str> {
+    match choice {
+        "do" => Some("primary"),
+        "drop" => Some("danger"),
+        _ => None,
+    }
+}
+
+/// A button that carries nothing but its action_id — the row's values live in `card_row`.
+fn bare_button(idx: i64, choice: &str, label: &str) -> J {
+    let mut fields = button_fields(idx, choice, label);
+    if let Some(style) = style_of(choice) {
+        fields.push(("style".to_owned(), J::str(style)));
+    }
+    J::Obj(fields)
+}
+
+fn actions(elements: Vec<J>) -> J {
+    J::obj([("type", J::str("actions")), ("elements", J::Arr(elements))])
+}
+
+fn button_label(strings: &Strings, choice: &str) -> &'static str {
+    match choice {
+        "do" => strings.button_do,
+        "defer" => strings.button_defer,
+        _ => strings.button_drop,
+    }
+}
+
+fn advice_buttons(idx: i64, p: &Proposal, strings: &Strings) -> Result<Vec<J>, Stop> {
+    let mut out = Vec::new();
+    for choice in ["do", "defer", "drop"] {
+        let value = button_value(&lane_data("advice", Vec::new(), Some(&p.note))?)?;
+        let mut fields = button_fields(idx, choice, button_label(strings, choice));
+        fields.push(("value".to_owned(), J::str(value)));
+        if let Some(style) = style_of(choice) {
+            fields.push(("style".to_owned(), J::str(style)));
+        }
+        out.push(J::Obj(fields));
+    }
+    Ok(out)
+}
+
+fn note_link_url(label: &str, link: &NoteLink) -> String {
+    match link {
+        NoteLink::Obsidian { vault, folder } => {
+            let target = if folder.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{folder}/{label}")
+            };
+            format!(
+                "obsidian://open?vault={}&file={}",
+                quote_but(vault, ""),
+                quote_but(&target, "")
+            )
+        }
+        NoteLink::File { folder, editor } => format!(
+            "{}://file{}",
+            quote_but(editor, ""),
+            quote_but(&format!("{folder}/{label}.md"), "/")
+        ),
+    }
+}
+
+/// ` · <obsidian://…|Obsidian 으로 열기> · <…|파일로 열기>` for the configured links, or "".
+pub fn note_links_text(label: &str, links: &[NoteLink], strings: &Strings) -> String {
+    let mut text = String::new();
+    for link in links {
+        let word = match link {
+            NoteLink::Obsidian { .. } => strings.note_link_obsidian,
+            NoteLink::File { .. } => strings.note_link_file,
+        };
+        text.push_str(" · <");
+        text.push_str(&note_link_url(label, link));
+        text.push('|');
+        text.push_str(word);
+        text.push('>');
+    }
+    text
+}
+
+fn tag_block(idx: usize, total: usize, p: &Proposal, ctx: &Ctx, links_text: &str) -> J {
+    let mut parts = vec![format!(
+        "{} *{}*",
+        icon(&p.register),
+        label_of(ctx.labels, &p.register)
+    )];
+    if !p.project.is_empty() {
+        parts.push(p.project.clone());
+    }
+    parts.push(format!("`{}`{links_text}", note_label(&p.note)));
+    parts.push(format!("{}/{total}", idx + 1));
+    context(&parts.join(" · "))
+}
+
+fn quote_block(p: &Proposal, strings: &Strings) -> J {
+    let mut elements: Vec<J> = Vec::new();
+    for (i, e) in p.evidence.iter().take(EVIDENCE_LINES_SHOWN).enumerate() {
+        if i > 0 {
+            elements.push(J::obj([("type", J::str("text")), ("text", J::str("\n\n"))]));
+        }
+        elements.push(J::obj([
+            ("type", J::str("text")),
+            ("text", J::str(head(&e.quote, EVIDENCE_QUOTE_CHARS))),
+        ]));
+        let superseded = if e.superseded_by.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " · {} → {}",
+                strings.superseded_label,
+                e.superseded_by.join(", ")
+            )
+        };
+        elements.push(J::obj([
+            ("type", J::str("text")),
+            (
+                "text",
+                J::str(format!("\n{} L{}{superseded}", note_label(&e.note), e.line)),
+            ),
+            ("style", J::obj([("code", J::Bool(true))])),
+        ]));
+    }
+    J::obj([
+        ("type", J::str("rich_text")),
+        (
+            "elements",
+            J::Arr(vec![J::obj([
+                ("type", J::str("rich_text_quote")),
+                ("elements", J::Arr(elements)),
+            ])]),
+        ),
+    ])
+}
+
+/// An advice row: divider, tag, advice and bottleneck, the evidence quote, the buttons.
+pub fn proposal_row(
+    ctx: &Ctx,
+    idx: usize,
+    total: usize,
+    p: &Proposal,
+    action_idx: i64,
+) -> Result<Vec<J>, Stop> {
+    let links_text = note_links_text(&note_label(&p.note), ctx.links, ctx.strings);
+    let buttons = advice_buttons(action_idx, p, ctx.strings)?;
+    Ok(vec![
+        divider(),
+        tag_block(idx, total, p, ctx, &links_text),
+        section(&format!("*{}*\n{}", p.advice, p.bottleneck)),
+        quote_block(p, ctx.strings),
+        actions(buttons),
+    ])
+}
+
+pub fn confirmation_block(c: &Confirmation, strings: &Strings) -> J {
+    let total = c.total.to_string();
+    let done = c.done.len().to_string();
+    let pending = c.pending.len().to_string();
+    let mut text = fill(
+        strings.confirmation_line,
+        &[("total", &total), ("done", &done), ("pending", &pending)],
+    );
+    if !c.unknown.is_empty() {
+        text.push_str(&fill(
+            strings.confirmation_unknown,
+            &[("unknown", &c.unknown.len().to_string())],
+        ));
+    }
+    context(&text)
+}
+
+pub fn repairs_headline_block(total: i64, merged: Option<i64>, strings: &Strings) -> J {
+    let remaining = total.to_string();
+    let text = match merged {
+        Some(m) => fill(
+            strings.repairs_headline_with_merged,
+            &[("remaining", &remaining), ("merged", &m.to_string())],
+        ),
+        None => fill(strings.repairs_headline, &[("remaining", &remaining)]),
+    };
+    context(&text)
+}
+
+/// The value a repair row stands for.
+pub fn repair_row_value(r: &Repair) -> Result<J, Stop> {
+    let mut data = vec![
+        ("subject", J::str(&r.subject)),
+        ("variants", J::Arr(r.variants.iter().map(J::str).collect())),
+    ];
+    if r.kind != RepairKind::Subject {
+        data.push(("kind", J::str(r.kind.name())));
+    }
+    lane_data("repair", data, None)
+}
+
+fn repair_actions_block(idx: i64, strings: &Strings) -> J {
+    let mut elements: Vec<J> = ["do", "defer", "drop"]
+        .into_iter()
+        .map(|choice| {
+            let label = match choice {
+                "do" => strings.repair_button_do,
+                "defer" => strings.repair_button_defer,
+                _ => strings.repair_button_drop,
+            };
+            bare_button(idx, choice, label)
+        })
+        .collect();
+    elements.push(bare_button(idx, "comment", strings.repair_button_comment));
+    elements.push(bare_button(idx, "unclear", strings.button_unclear));
+    actions(elements)
+}
+
+fn repair_judgment_block(r: &Repair, strings: &Strings) -> Option<J> {
+    let judgment = r.judgment.as_ref()?;
+    let label = if judgment.verdict == "unsure" {
+        strings.repair_judgment_unsure
+    } else {
+        strings.repair_judgment_same_name
+    };
+    let variants = judgment
+        .variants
+        .iter()
+        .map(|v| format!("`{v}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = [
+        fill(
+            strings.repair_judgment_line,
+            &[
+                ("verdict", label),
+                ("reason", &escape_mrkdwn(&judgment.reason)),
+            ],
+        ),
+        fill(strings.repair_variants_line, &[("variants", &variants)]),
+    ]
+    .join("\n");
+    Some(context(&text))
+}
+
+fn repair_section_block(r: &Repair, strings: &Strings) -> J {
+    let notes = r.notes.to_string();
+    if r.kind == RepairKind::Concept {
+        let variant = r.variants.get(1..).unwrap_or_default().join("`, `");
+        return section(&fill(
+            strings.repair_body_concept,
+            &[
+                ("variant", &variant),
+                ("notes", &notes),
+                ("subject", &r.subject),
+            ],
+        ));
+    }
+    section(&fill(
+        strings.repair_body,
+        &[
+            ("variant", r.variants.first().map_or("", String::as_str)),
+            ("rows", &thousands(r.rows)),
+            ("notes", &notes),
+            ("subject", &r.subject),
+        ],
+    ))
+}
+
+/// A repair row: divider, tag, body, the agent's judgment when it has one, the buttons.
+pub fn repair_row(idx: usize, total: usize, r: &Repair, strings: &Strings) -> Vec<J> {
+    let label = if r.kind == RepairKind::Concept {
+        strings.repair_tag_label_concept
+    } else {
+        strings.repair_tag_label
+    };
+    let mut row = vec![
+        divider(),
+        context(&format!(
+            "{REPAIR_ICON} *{label}* · `{}` · {}/{total}",
+            r.subject,
+            idx + 1
+        )),
+        repair_section_block(r, strings),
+    ];
+    row.extend(repair_judgment_block(r, strings));
+    row.push(repair_actions_block(
+        i64::try_from(idx).unwrap_or(i64::MAX),
+        strings,
+    ));
+    row
+}
+
+fn review_evidence_shown(r: &Review) -> bool {
+    let quote = evidence_excerpt(&r.reason);
+    !quote.is_empty() && is_whole_sentence(&r.reason, &quote) && is_korean(&quote)
+}
+
+fn review_row_slot(r: &Review) -> &'static str {
+    if review_evidence_shown(r) {
+        "evidence"
+    } else {
+        "judge_reason"
+    }
+}
+
+fn review_work_line(r: &Review, strings: &Strings, text_max: usize) -> String {
+    let sessions: Vec<&str> = r.session_ids();
+    let works: Vec<&str> = if r.works.is_empty() {
+        vec![r.work.as_str()]
+    } else {
+        r.works.iter().map(String::as_str).collect()
+    };
+    if sessions.len() == 1 && works[0].is_empty() {
+        return fill(
+            strings.review_work_unknown,
+            &[("session", &head(sessions[0], 8))],
+        );
+    }
+    let mut parts: Vec<String> = sessions
+        .iter()
+        .zip(&works)
+        .map(|(session, work)| {
+            if work.is_empty() {
+                fill(
+                    strings.review_work_session,
+                    &[("session", &head(session, 8))],
+                )
+            } else {
+                mrkdwn_plain(work, text_max)
+            }
+        })
+        .collect();
+    if parts.len() > 2 {
+        parts.truncate(2);
+        parts.push(fill(
+            strings.review_work_more,
+            &[("n", &(sessions.len() - 2).to_string())],
+        ));
+    }
+    fill(strings.review_work, &[("work", &parts.join("; "))])
+}
+
+fn review_tag_block(r: &Review, ctx: &Ctx, text_max: usize, show_work: bool) -> J {
+    let label = note_label(&r.note);
+    let mut note_line = if r.note_title.is_empty() {
+        fill(ctx.strings.review_note_bare, &[("note", &label)])
+    } else {
+        fill(
+            ctx.strings.review_note_titled,
+            &[
+                ("title", &mrkdwn_plain(&r.note_title, text_max)),
+                ("note", &label),
+            ],
+        )
+    };
+    note_line.push_str(&note_links_text(&label, ctx.links, ctx.strings));
+    let judged = if r.kind == "contested" {
+        ctx.strings.review_judged_contested
+    } else {
+        ctx.strings.review_judged_used
+    };
+    let mut lines = vec![judged.to_owned()];
+    if review_evidence_shown(r) {
+        lines.push(fill(
+            ctx.strings.review_evidence,
+            &[("quote", &escape_mrkdwn(&evidence_excerpt(&r.reason)))],
+        ));
+    }
+    lines.push(note_line);
+    if show_work {
+        lines.push(review_work_line(r, ctx.strings, text_max));
+    }
+    section(&lines.join("\n"))
+}
+
+fn review_row_data(r: &Review) -> Vec<(&'static str, J)> {
+    let mut data = vec![
+        ("session", J::str(&r.session_id)),
+        ("kind", J::str(&r.kind)),
+    ];
+    if !r.sessions.is_empty() {
+        data.push(("sessions", J::Arr(r.sessions.iter().map(J::str).collect())));
+    }
+    data
+}
+
+/// The value a review row stands for, with the prose slot it showed.
+pub fn review_row_value(r: &Review) -> Result<J, Stop> {
+    let J::Obj(mut fields) = lane_data("review", review_row_data(r), Some(&r.note))? else {
+        return Ok(J::Null);
+    };
+    fields.push(("slot".to_owned(), J::str(review_row_slot(r))));
+    Ok(J::Obj(fields))
+}
+
+/// The value a 확인용 표본 row's buttons carry.
+pub fn sample_row_value(r: &Review) -> Result<J, Stop> {
+    let mut data = review_row_data(r);
+    data.push(("sample", J::str(SAMPLE_CONFIRM)));
+    lane_data("review", data, Some(&r.note))
+}
+
+pub fn advice_row_value(p: &Proposal) -> Result<J, Stop> {
+    lane_data("advice", Vec::new(), Some(&p.note))
+}
+
+fn review_buttons(idx: i64, strings: &Strings) -> Vec<J> {
+    let mut out: Vec<J> = ["do", "drop", "delegate", "defer"]
+        .into_iter()
+        .map(|choice| {
+            let label = match choice {
+                "do" => strings.review_button_do,
+                "drop" => strings.review_button_drop,
+                "delegate" => strings.review_button_delegate,
+                _ => strings.review_button_defer,
+            };
+            bare_button(idx, choice, label)
+        })
+        .collect();
+    out.push(bare_button(idx, "comment", strings.review_button_comment));
+    out.push(bare_button(idx, "unclear", strings.button_unclear));
+    out
+}
+
+/// A 표본 row's buttons: 맞아요 / 아니에요 only, each carrying the row's value.
+fn sample_actions(idx: i64, r: &Review, strings: &Strings) -> Result<J, Stop> {
+    let value = button_value(&sample_row_value(r)?)?;
+    let elements = ["do", "drop"]
+        .into_iter()
+        .map(|choice| {
+            let label = if choice == "do" {
+                strings.review_button_do
+            } else {
+                strings.review_button_drop
+            };
+            let mut fields = button_fields(idx, choice, label);
+            if let Some(style) = style_of(choice) {
+                fields.push(("style".to_owned(), J::str(style)));
+            }
+            fields.push(("value".to_owned(), J::str(&value)));
+            J::Obj(fields)
+        })
+        .collect();
+    Ok(actions(elements))
+}
+
+/// A review row (or, with `sample`, a 확인용 표본 row): divider, what the agent judged, buttons.
+pub fn review_row(
+    ctx: &Ctx,
+    idx: i64,
+    r: &Review,
+    text_max: usize,
+    sample: bool,
+    show_work: bool,
+) -> Result<Vec<J>, Stop> {
+    let tag = review_tag_block(r, ctx, text_max, show_work);
+    let last = if sample {
+        sample_actions(idx, r, ctx.strings)?
+    } else {
+        actions(review_buttons(idx, ctx.strings))
+    };
+    Ok(vec![divider(), tag, last])
+}
+
+/// Per row: does it say its work? A row of the same session(s) as the one before rides under
+/// that row's work line instead of repeating it.
+pub fn works_once(rows: &[Review]) -> Vec<bool> {
+    (0..rows.len())
+        .map(|i| i == 0 || rows[i].session_ids() != rows[i - 1].session_ids())
+        .collect()
+}
+
+/// 채점 줄: the machine's calls against the owner's. Below the minimum neither the count nor the
+/// rate is written (a number reads as evidence).
+pub fn scoreline_block(score: Score, strings: &Strings) -> J {
+    let text = match score {
+        Score::Scored { compared, .. } if compared < MIN_COMPARED => fill(
+            strings.score_line_short,
+            &[
+                ("compared", &compared.to_string()),
+                ("min", &MIN_COMPARED.to_string()),
+            ],
+        ),
+        Score::Scored { agreed, compared } => {
+            #[allow(clippy::cast_precision_loss)]
+            let rate = agreed as f64 / compared as f64;
+            fill(
+                strings.score_line,
+                &[
+                    ("agreed", &agreed.to_string()),
+                    ("compared", &compared.to_string()),
+                    ("pct", &percent(rate)),
+                    ("floor", &percent(AGREEMENT_FLOOR)),
+                ],
+            )
+        }
+        Score::Unreadable => strings.score_line_unreadable.to_owned(),
+    };
+    context(&text)
+}
+
+/// `round(rate * 100)`: Python rounds a tie to the even integer.
+#[allow(clippy::cast_possible_truncation)]
+fn percent(rate: f64) -> String {
+    ((rate * 100.0).round_ties_even() as i64).to_string()
+}
+
+pub fn samples_header_block(strings: &Strings) -> J {
+    J::obj([
+        ("type", J::str("context")),
+        ("block_id", J::str(SAMPLES_BLOCK_ID)),
+        (
+            "elements",
+            J::Arr(vec![mrkdwn(&format!("*{}*", strings.sample_header))]),
+        ),
+    ])
+}
+
+/// The lane's 「N건 더 있음」 line with its one [더보기] button — a section, so the button costs
+/// no block of its own.
+pub fn overflow_block(n: usize, strings: &Strings, lane: &str) -> J {
+    let id = format!("{MORE_ACTION_PREFIX}{lane}");
+    J::obj([
+        ("type", J::str("section")),
+        ("block_id", J::str(&id)),
+        (
+            "text",
+            mrkdwn(&fill(strings.overflow_line, &[("n", &n.to_string())])),
+        ),
+        (
+            "accessory",
+            J::obj([
+                ("type", J::str("button")),
+                ("text", plain(strings.more_button)),
+                ("action_id", J::str(&id)),
+            ]),
+        ),
+    ])
+}
+
+pub fn title_block(strings: &Strings, total: usize) -> J {
+    lane_header(&format!("{} {total}", strings.card_title))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::i18n::strings;
+
+    #[test]
+    fn a_rate_that_lands_on_a_half_rounds_to_the_even_integer() {
+        assert_eq!(percent(0.125), "12");
+        assert_eq!(percent(0.135), "14");
+        assert_eq!(percent(0.8), "80");
+    }
+
+    #[test]
+    fn an_obsidian_link_quotes_every_slash_and_a_file_link_keeps_them() {
+        let obsidian = NoteLink::Obsidian {
+            vault: "내 볼트".to_owned(),
+            folder: "wiki".to_owned(),
+        };
+        let file = NoteLink::File {
+            folder: "/Users/a b".to_owned(),
+            editor: "vscode".to_owned(),
+        };
+        assert_eq!(
+            note_link_url("wiki-1", &obsidian),
+            "obsidian://open?vault=%EB%82%B4%20%EB%B3%BC%ED%8A%B8&file=wiki%2Fwiki-1"
+        );
+        assert_eq!(
+            note_link_url("wiki-1", &file),
+            "vscode://file/Users/a%20b/wiki-1.md"
+        );
+        assert!(note_links_text("wiki-1", &[obsidian], strings("en")).starts_with(" · <obsidian"));
+    }
+
+    #[test]
+    fn the_lane_value_names_the_lane_first_and_the_note_by_its_label_last() {
+        let value = lane_data("advice", Vec::new(), Some("/vault/wiki/wiki-0576.md"));
+        let text = value.map(|v| dumps_compact(&v, false)).ok();
+        assert_eq!(
+            text.as_deref(),
+            Some(r#"{"lane":"advice","note":"wiki-0576"}"#)
+        );
+        assert!(lane_data("advice", Vec::new(), Some("/vault/wiki/a/b.md")).is_err());
+    }
+}

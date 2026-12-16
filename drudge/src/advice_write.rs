@@ -21,7 +21,7 @@ use crate::card::py::{Exc, Py, sorted_keys_repr};
 use crate::card::registers::{self, merge_candidates};
 use crate::card::types::{Proposal, Resolved};
 use crate::card::verdicts::{SUPPRESS_WINDOW_HOURS, resting_notes, suppressed};
-use crate::card::{Stop, door::Door, env_float, pyd, search, stop_of, vault};
+use crate::card::{Stop, config, door::Door, env_float, pyd, search, stop_of, vault};
 use crate::hook::events;
 use crate::hook::pyfmt::{J, collapse, rstrip};
 use crate::hook::{Env, Outcome};
@@ -187,12 +187,7 @@ fn stem(note: &str) -> String {
 
 /// `x in some_dict` hashes `x`: a list or a dict cannot be.
 fn hashed(v: &Py) -> Result<(), Stop> {
-    match v {
-        Py::List(_) | Py::Dict(_) => {
-            Err(Exc::new("TypeError", format!("unhashable type: '{}'", v.type_name())).crash())
-        }
-        _ => Ok(()),
-    }
+    v.hashable().map_err(Exc::crash)
 }
 
 /// The newest `DECISION_LINES` decisions of `project` that resolve to a note, each led by its note
@@ -589,53 +584,6 @@ async fn store(
     Ok(revisions)
 }
 
-/// `boring_config.note_lang()` folded by `resolve_lang`: ko / ja / en stay, anything else reads as
-/// English. A config that is wrong says so on stderr and reads as empty.
-fn note_lang(env: &Env, out: &mut Outcome) -> Result<String, Stop> {
-    use crate::card::pyjson::{JsonError, loads};
-    let Some(path) = crate::hook::repo_table::discover_config(env) else {
-        return Ok("en".to_owned());
-    };
-    let shown = path.display();
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
-            out.warn(&format!(
-                "[boring_config] cannot read {shown}: {e} — using empty policy"
-            ));
-            return Ok("en".to_owned());
-        }
-    };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| Stop::Refused(crate::hook::pyfmt::utf8_error_text(&bytes, &e)))?;
-    let doc = match loads(text) {
-        Ok(doc) => doc,
-        Err(JsonError::Decode { line, column, .. }) => {
-            out.warn(&format!(
-                "[boring_config] {shown} is not valid JSON ({line}:{column}) — using empty policy"
-            ));
-            return Ok("en".to_owned());
-        }
-        Err(JsonError::Unsupported(what)) => {
-            return Err(Stop::Crashed(format!("unsupported: {what}")));
-        }
-    };
-    let Some(raw) = doc.get_truthy("note_lang").map_err(Exc::crash)? else {
-        return Ok("en".to_owned());
-    };
-    match raw.as_str() {
-        Some(lang @ ("ko" | "ja" | "en")) => Ok(lang.to_owned()),
-        Some("auto") => Ok("en".to_owned()),
-        _ => {
-            out.warn(&format!(
-                "[boring_config] note_lang {} is not one of en/ko/ja/auto — using auto",
-                raw.repr()
-            ));
-            Ok("en".to_owned())
-        }
-    }
-}
-
 /// The six nodes in order.
 async fn graph(
     env: &Env,
@@ -651,7 +599,7 @@ async fn graph(
         OllamaChat::from_host(env.get("OLLAMA_HOST").unwrap_or("")).map_err(Stop::Refused)?;
     let name = env.nonempty("CARD_MODEL").unwrap_or(DEFAULT_MODEL);
     let model = Model { chat: &chat, name };
-    let lang = note_lang(env, out)?;
+    let lang = config::note_lang(env, out)?;
     let run = Run {
         env,
         door: &door,

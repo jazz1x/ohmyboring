@@ -27,13 +27,19 @@ pub struct Door {
 
 /// `urllib.parse.quote(text)`: letters, digits and `_.-~/` stay, the rest is `%XX` of its UTF-8.
 pub fn quote(text: &str) -> String {
+    quote_but(text, "/")
+}
+
+/// `urllib.parse.quote(text, safe=safe)`: letters, digits, `_.-~` and the bytes of `safe` stay.
+pub fn quote_but(text: &str, safe: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
                 out.push(char::from(byte));
             }
+            other if safe.as_bytes().contains(&other) => out.push(char::from(other)),
             other => {
                 let _ = write!(out, "%{other:02X}");
             }
@@ -113,5 +119,6 @@ mod tests {
     fn quote_leaves_the_slash_and_escapes_the_rest() {
         assert_eq!(quote("a b/c~d"), "a%20b/c~d");
         assert_eq!(quote("한&+"), "%ED%95%9C%26%2B");
+        assert_eq!(quote_but("a/b c", ""), "a%2Fb%20c");
     }
 }

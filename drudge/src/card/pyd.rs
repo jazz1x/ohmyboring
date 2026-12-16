@@ -19,6 +19,8 @@ pub struct FieldError {
     pub msg: String,
     pub kind: &'static str,
     pub input: Py,
+    /// The input's repr when it is not a JSON value (a keyword-argument dict that holds a model).
+    pub shown: Option<String>,
 }
 
 impl FieldError {
@@ -28,7 +30,15 @@ impl FieldError {
             msg: msg.into(),
             kind,
             input: input.clone(),
+            shown: None,
         }
+    }
+
+    /// The same error, its `input_value=` read from `repr` instead of from the value.
+    #[must_use]
+    pub fn shown_as(mut self, repr: String) -> Self {
+        self.shown = Some(repr);
+        self
     }
 }
 
@@ -41,7 +51,10 @@ pub fn at(loc: &[String], step: impl Into<String>) -> Vec<String> {
 
 /// `pydantic_core`'s `input_value=`: the repr, cut in the middle when it is over 50 bytes.
 pub fn truncated_repr(v: &Py) -> String {
-    let repr = v.repr();
+    truncated(v.repr())
+}
+
+fn truncated(repr: String) -> String {
     if repr.len() <= 50 {
         return repr;
     }
@@ -74,7 +87,9 @@ pub fn render(model: &str, errors: &[FieldError]) -> String {
             "  {} [type={}, input_value={}, input_type={}]\n    For further information visit https://errors.pydantic.dev/{PYDANTIC_DOCS}/v/{}",
             e.msg,
             e.kind,
-            truncated_repr(&e.input),
+            e.shown
+                .clone()
+                .map_or_else(|| truncated_repr(&e.input), truncated),
             e.input.type_name(),
             e.kind
         );
@@ -125,6 +140,88 @@ pub fn int(loc: &[String], v: &Py) -> Result<i64, FieldError> {
             "Input should be a valid integer",
             other,
         )),
+    }
+}
+
+/// An `int` field in lax mode: an int, a bool, a float or a text that reads as a whole number.
+pub fn int_lax(loc: &[String], v: &Py) -> Result<i64, FieldError> {
+    let whole = |f: f64| {
+        #[allow(clippy::cast_possible_truncation)]
+        (f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e18).then_some(f as i64)
+    };
+    match v {
+        Py::Int(i) => Ok(*i),
+        Py::Bool(b) => Ok(i64::from(*b)),
+        Py::Float(f) if !f.is_finite() => Err(FieldError::new(
+            loc,
+            "finite_number",
+            "Input should be a finite number",
+            v,
+        )),
+        Py::Float(f) => whole(*f).ok_or_else(|| {
+            FieldError::new(
+                loc,
+                "int_from_float",
+                "Input should be a valid integer, got a number with a fractional part",
+                v,
+            )
+        }),
+        Py::Str(s) => {
+            let text = crate::hook::pyfmt::strip(s);
+            text.parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    text.parse::<f64>()
+                        .ok()
+                        .filter(|_| {
+                            text.bytes()
+                                .all(|b| b.is_ascii_digit() || b"+-.".contains(&b))
+                        })
+                        .and_then(whole)
+                })
+                .ok_or_else(|| {
+                    FieldError::new(
+                        loc,
+                        "int_parsing",
+                        "Input should be a valid integer, unable to parse string as an integer",
+                        v,
+                    )
+                })
+        }
+        other => Err(FieldError::new(
+            loc,
+            "int_type",
+            "Input should be a valid integer",
+            other,
+        )),
+    }
+}
+
+/// A `list[str]` field with `min_length`: every item is read, each failure keeps its place.
+pub fn string_list(loc: &[String], v: &Py, min: usize) -> Result<Vec<String>, Vec<FieldError>> {
+    let Py::List(items) = v else {
+        return Err(vec![FieldError::new(
+            loc,
+            "list_type",
+            "Input should be a valid list",
+            v,
+        )]);
+    };
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match string(&at(loc, i.to_string()), item, 0) {
+            Ok(s) => out.push(s),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() && out.len() < min {
+        errors.push(list_too_short(loc, v, min, out.len()));
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
     }
 }
 

@@ -88,7 +88,7 @@ impl Pair {
 }
 
 /// `entry.get("attributes") or {}`.
-fn attributes(entry: &Py) -> Result<Py, Exc> {
+pub fn attributes(entry: &Py) -> Result<Py, Exc> {
     Ok(entry
         .get_truthy("attributes")?
         .cloned()
@@ -96,7 +96,7 @@ fn attributes(entry: &Py) -> Result<Py, Exc> {
 }
 
 /// `int(v)`.
-fn to_int(v: &Py) -> Result<i64, Exc> {
+pub fn to_int(v: &Py) -> Result<i64, Exc> {
     match v {
         Py::Int(i) => Ok(*i),
         Py::Bool(b) => Ok(i64::from(*b)),
