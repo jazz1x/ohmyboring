@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Added
 
-- **hermes Slack 어댑터가 Block Kit 버튼 누름을 `gateway_platform_event`(event_type `block_action`)로 낸다 (C-PORT-S10-0)** — 이미지 빌드 때 `agents/hermes/patches/0001-slack-block-action-platform-event.patch` 를 `/opt/hermes`(hermes v0.23.1)에 `git apply` 한다. 안 맞는 패치는 빌드를 실패시킨다(조용히 건너뛰지 않음). 누름은 이벤트 전에 ack 하고, 승인·되묻기·모델 고르기·플러그인 액션이 이미 쥔 `action_id` 는 안 낸다(slack_bolt 는 첫 일치 리스너만 부른다 — 잡이 리스너는 맨 뒤 등록 + 쥔 id 는 일치하지 않는 matcher). 봉투는 평범한 dict(action_id·block_id·value·selected_option·user_id·team_id·channel_id·message_ts·thread_ts·trigger_id·response_url)이고, 사용자·채널이 없으면 버린다. 셸 훅이 이 이벤트로 버튼을 drudge 에 넘기는 길의 첫 돌이며 배달(이미지 재빌드 = hermes 재시작)은 S9 뒤다.
+- **hermes Slack 어댑터가 Block Kit 버튼 누름을 `gateway_platform_event`(event_type `block_action`)로 낸다 (C-PORT-S10-0)** — 이미지 빌드 때 `agents/hermes/patches/0001-slack-block-action-platform-event.patch` 를 `/opt/hermes`(hermes v0.23.1)에 `git apply` 한다. 안 맞는 패치는 빌드를 실패시킨다(조용히 건너뛰지 않음). 누름은 이벤트 전에 ack 하고, 승인·되묻기·모델 고르기·플러그인 액션이 이미 쥔 `action_id` 는 안 낸다(slack_bolt 는 첫 일치 리스너만 부른다(`async_app.py:648-649`) — 잡이 리스너는 맨 뒤 등록, 쥔 id 는 일치하지 않는 matcher(정규식은 Bolt 처럼 `search`), 늦은 rewire 뒤에도 리스너 목록 끝으로 되돌린다). 봉투는 평범한 dict(action_id·block_id·value·selected_option·user_id·team_id·channel_id·message_ts·thread_ts·trigger_id — 30분짜리 쓰기 권한 URL 인 response_url 은 싣지 않는다)이고, 사용자·채널이 없으면 버린다. 셸 훅이 이 이벤트로 버튼을 drudge 에 넘기는 길의 첫 돌이며 배달(이미지 재빌드 = hermes 재시작)은 S9 뒤다.
 
 ### Changed
 
