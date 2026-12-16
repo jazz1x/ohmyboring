@@ -1268,6 +1268,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         }
     }
 

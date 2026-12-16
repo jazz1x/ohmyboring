@@ -37,6 +37,7 @@ mod register_http_tests;
 mod remember_defer;
 #[cfg(test)]
 mod remember_defer_tests;
+mod request_log;
 mod scheduler;
 mod search_route;
 pub(crate) mod split_settle;
@@ -94,6 +95,7 @@ pub struct AppState {
     pub(crate) owner_token: Arc<Option<String>>,
     /// Queues the reread and settles the card row after a split-subjects merge (off by default).
     pub(crate) split_settle: Arc<split_settle::SplitSettle>,
+    pub(crate) request_sink: request_log::RequestSink,
 }
 
 /// Hand-written: `owner_token` is a secret and `llm`/`store` reach keys and the DSN.
@@ -259,6 +261,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let router = super::build_router(state);
         let paths = [
@@ -307,6 +310,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let req = axum::extract::Request::builder()
             .uri("/rules")
@@ -342,6 +346,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let router = super::build_router(state);
         let cases: [(&str, StatusCode, &[u8]); 6] = [
@@ -412,6 +417,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let router = super::build_router(state);
         let cases: [(&str, StatusCode, &[u8]); 5] = [
@@ -477,6 +483,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let router = super::build_router(state);
         let bad = br#"{"error":"since_hours must be an integer in [1, 8760]"}"#;
@@ -544,6 +551,7 @@ mod tests {
             db_healthy_last: std::sync::Arc::default(),
             owner_token: std::sync::Arc::new(None),
             split_settle: std::sync::Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         };
         let router = super::build_router(state);
         let int_msg = r#"{"error":"active_days must be an integer 1..365"}"#.to_string();
@@ -1900,6 +1908,7 @@ pub async fn run(store: Option<Store>, llm: Llm, cfg: config::BoringConfig) -> R
         db_healthy_last: Arc::new(AtomicU8::new(DbHealthState::Unknown.to_u8())),
         owner_token: Arc::new(config::env_set("BORING_OWNER_TOKEN")),
         split_settle: Arc::new(split_settle::SplitSettle::from_env()),
+        request_sink: request_log::RequestSink::default(),
     };
 
     scheduler::spawn_scheduler(
@@ -1986,6 +1995,13 @@ fn spawn_note_index_prefill(state: &AppState) {
 
 /// 서버가 쓰는 라우트 표. 테스트가 같은 표를 라우터로 호출한다.
 pub(crate) fn build_router(state: AppState) -> axum::Router {
+    let sink = Arc::clone(&state.request_sink.0);
+    route_table(state).layer(axum::middleware::from_fn(move |req, next| {
+        request_log::log_5xx(Arc::clone(&sink), req, next)
+    }))
+}
+
+fn route_table(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/health", get(http::health))
         .route("/ask", post(http::handle_ask))
