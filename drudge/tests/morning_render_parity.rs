@@ -3330,6 +3330,78 @@ fn full_scene(name: &str, pad: usize, expect: Vec<Expect>) -> Case {
     with(name, expect, |c| full_world(c, pad))
 }
 
+/// One posted proposal whose note is `n` Korean characters (three bytes each, so the button value
+/// is far over 2000 bytes while `{"lane":"advice","note":"…"}` is 27 + `n` characters).
+fn korean_advice_note(c: &mut Case, n: usize) {
+    empty(c);
+    let mut row = posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT);
+    row["attributes"]["note"] = json!(format!("/vault/wiki/{}.md", "가".repeat(n)));
+    put(c, "card_proposal", vec![row]);
+}
+
+/// Two cards recorded either side of KST midnight (14:59:59Z and 15:00:00Z on the 5th); the run's
+/// clock decides which of them is "today".
+fn clock_scene(name: &str, now: &str, has: &'static str, lacks: &'static str) -> Case {
+    with(name, vec![Expect::Has(has), Expect::Lacks(lacks)], |c| {
+        now.clone_into(&mut c.now);
+        put(
+            c,
+            "card_proposal",
+            vec![
+                posted(
+                    "1790000000.000100",
+                    0,
+                    NOTE_A,
+                    "alpha",
+                    "2026-10-05T14:59:59+00:00",
+                ),
+                posted(
+                    "1790000100.000100",
+                    0,
+                    NOTE_B,
+                    "alpha",
+                    "2026-10-05T15:00:00+00:00",
+                ),
+            ],
+        );
+    })
+}
+
+fn korean_value_scene(name: &str, n: usize, shed: usize) -> Case {
+    with(
+        name,
+        vec![Expect::Fit("left_out_advice", shed as i64)],
+        |c| {
+            korean_advice_note(c, n);
+        },
+    )
+}
+
+/// Three review rows and one sample whose session id is `n` Korean characters: the sample's
+/// buttons carry that id in their value.
+fn korean_sample_session(c: &mut Case, n: usize) {
+    empty(c);
+    let mut rows: Vec<Value> = (0..3)
+        .map(|i| {
+            proposed(
+                &format!("c-{i}"),
+                &format!("/vault/wiki/wiki-00000000{}.md", 400 + i),
+                "contested",
+                "노트가 낡았다.",
+                TODAY_AT,
+            )
+        })
+        .collect();
+    rows.push(proposed(
+        &"가".repeat(n),
+        "/vault/wiki/wiki-00000000500.md",
+        "used",
+        "노트를 읽었다.",
+        YESTERDAY_AT,
+    ));
+    put(c, "verdict_proposed", rows);
+}
+
 fn fit_scenes() -> Vec<Case> {
     vec![
         text_scene(
@@ -3576,6 +3648,40 @@ fn fit_scenes() -> Vec<Case> {
                 row["attributes"]["note"] = json!(format!("/vault/wiki/{}.md", "n".repeat(1974)));
                 put(c, "card_proposal", vec![row]);
             },
+        ),
+        korean_value_scene("button-value-korean-1999-passes", 1972, 1),
+        korean_value_scene("button-value-korean-2000-passes", 1973, 1),
+        dies(
+            "button-value-korean-2001-is-refused",
+            Crash::With("button value over 2000 chars"),
+            |c| korean_advice_note(c, 1974),
+        ),
+        with(
+            "button-value-korean-sample-1999-passes",
+            vec![Expect::Fit("samples_shown", 1)],
+            |c| korean_sample_session(c, 1910),
+        ),
+        with(
+            "button-value-korean-sample-2000-passes",
+            vec![Expect::Fit("samples_shown", 1)],
+            |c| korean_sample_session(c, 1911),
+        ),
+        dies(
+            "button-value-korean-sample-2001-is-refused",
+            Crash::With("button value over 2000 chars"),
+            |c| korean_sample_session(c, 1912),
+        ),
+        clock_scene(
+            "clock-one-second-before-kst-midnight-is-still-yesterday",
+            "2026-10-05T14:59:59+00:00",
+            "`wiki-0100` · 1/1",
+            "`wiki-0200` ·",
+        ),
+        clock_scene(
+            "clock-at-kst-midnight-is-the-new-day",
+            "2026-10-05T15:00:00+00:00",
+            "`wiki-0200` · 1/1",
+            "`wiki-0100` ·",
         ),
     ]
 }
