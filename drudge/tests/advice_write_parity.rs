@@ -190,6 +190,8 @@ struct Case {
     /// What both sides must agree on besides each other: exit code, calls to Ollama, crash.
     exit: i32,
     model_calls: usize,
+    /// The pinned clock of both sides (an RFC 3339 instant with an offset).
+    now: String,
     crash: Crash,
 }
 
@@ -301,6 +303,7 @@ fn base() -> Case {
         proxy: NO_ONE.to_owned(),
         exit: 0,
         model_calls: 2,
+        now: NOW.to_owned(),
         crash: Crash::No,
     }
 }
@@ -876,6 +879,36 @@ fn history_scenes() -> Vec<Case> {
             ));
             c.model_calls = 0;
         }),
+        // NOW is 2026-10-06T03:00:00Z: the rest window opens exactly at 10-03T03:00:00Z and the
+        // suppression window at 09-29T03:00:00Z; a row stamped on the edge is inside
+        sc("unanswered-proposal-exactly-72-hours-old-rests", |c| {
+            c.events.push((
+                "card_proposal",
+                vec![proposal_event("100", "2026-10-03T03:00:00+00:00")],
+            ));
+            c.model_calls = 0;
+        }),
+        sc("judged-do-exactly-a-week-old-rests-the-note", |c| {
+            c.events.push((
+                "card_proposal",
+                vec![proposal_event("100", "2026-09-28T00:00:00+00:00")],
+            ));
+            c.events.push((
+                "card_verdict",
+                vec![past_verdict("100", 0, "do", "2026-09-29T03:00:00+00:00")],
+            ));
+            c.model_calls = 0;
+        }),
+        sc("judged-do-a-second-past-a-week-does-not-rest", |c| {
+            c.events.push((
+                "card_proposal",
+                vec![proposal_event("100", "2026-09-28T00:00:00+00:00")],
+            ));
+            c.events.push((
+                "card_verdict",
+                vec![past_verdict("100", 0, "do", "2026-09-29T02:59:59+00:00")],
+            ));
+        }),
         sc("judged-do-older-than-a-week-does-not-rest", |c| {
             c.events
                 .push(("card_proposal", vec![proposal_event("100", at_old)]));
@@ -1363,6 +1396,22 @@ fn advise_scenes() -> Vec<Case> {
                     {"subject": "배포 정책", "source_path": "/vault/wiki/wiki-0900.md"}]}),
             )];
         }),
+        says(
+            "decisions-same-subject-twice-the-first-path-wins",
+            &[not_worth("x")],
+            |c| {
+                c.decisions = vec![(
+                    "alpha",
+                    json!({
+                        "answer": "* 배포 정책 — 상태: 금요일 배포 금지\n* 점검 — 상태: 매일 한다",
+                        "items": [
+                            {"subject": "배포 정책", "source_path": "/vault/wiki/wiki-0900.md"},
+                            {"subject": "배포 정책", "source_path": "/vault/wiki/wiki-0950.md"},
+                            {"subject": "점검", "source_path": ""},
+                            {"subject": "점검", "source_path": "/vault/wiki/wiki-0901.md"}]}),
+                )];
+            },
+        ),
         stops("decisions-shape-broken", 3, |c| {
             c.decisions = vec![("alpha", json!({"answer": "x"}))];
         }),
@@ -1706,6 +1755,28 @@ fn record_scenes() -> Vec<Case> {
             c.env.push(("BORING_EVENT_SINK", "spool".to_owned()));
             c.model_calls = 2;
         }),
+        // the cron runs at 07:45 KST, which is 22:45Z of the day before: the `day` of every written
+        // row is the KST date, the run stamp stays UTC
+        sc("run-at-22-45-utc-writes-the-next-kst-day", |c| {
+            "2026-10-05T22:45:00+00:00".clone_into(&mut c.now);
+        }),
+        sc("run-at-14-59-59-utc-is-still-the-same-kst-day", |c| {
+            "2026-10-05T14:59:59+00:00".clone_into(&mut c.now);
+        }),
+        sc("run-at-15-00-00-utc-is-the-next-kst-day", |c| {
+            "2026-10-05T15:00:00+00:00".clone_into(&mut c.now);
+        }),
+        sc("run-at-22-45-utc-with-microseconds", |c| {
+            "2026-10-05T22:45:00.250000+00:00".clone_into(&mut c.now);
+        }),
+        says(
+            "run-at-22-45-utc-with-no-proposal-closes-the-run-on-the-kst-day",
+            &[],
+            |c| {
+                "2026-10-05T22:45:00+00:00".clone_into(&mut c.now);
+                c.registers.clear();
+            },
+        ),
         sc("events-post-500-warns-and-spools", |c| {
             c.over
                 .push(over("POST", "/events", "", Resp::Json(500, json!({}))));
@@ -2186,7 +2257,7 @@ fn run_side(python_side: bool, case: &Case, world: &Path, urls: &Urls, shared: &
         c
     } else {
         let mut c = Command::new(env!("CARGO_BIN_EXE_drudge"));
-        c.args(["card", "advice-write", "--now", NOW]);
+        c.args(["card", "advice-write", "--now", &case.now]);
         c
     };
     cmd.env_clear()
@@ -2232,7 +2303,7 @@ fn run_side(python_side: bool, case: &Case, world: &Path, urls: &Urls, shared: &
         cmd.env("PYTHONDONTWRITEBYTECODE", "1")
             .env("NO_COLOR", "1")
             .env("PYTHONPATH", fixtures())
-            .env("ADVICE_WRITE_PARITY_NOW", NOW);
+            .env("ADVICE_WRITE_PARITY_NOW", &case.now);
     }
     for (k, v) in &case.env {
         cmd.env(k, v);

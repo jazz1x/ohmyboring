@@ -390,6 +390,21 @@ mod tests {
         assert!(matches!(parsed, Ok(ref got) if *got == want), "{parsed:?}");
     }
 
+    /// Known divergence from CPython, pinned so that a change is a decision: Python keeps
+    /// `9223372036854775808` an int, here it reads as the float nearest it.
+    #[test]
+    fn an_integer_beyond_i64_reads_as_a_float_where_python_keeps_an_int() {
+        let parsed = loads("[9223372036854775807, 9223372036854775808, -9223372036854775809]");
+        let want = Py::List(vec![
+            Py::Int(i64::MAX),
+            Py::Float(9_223_372_036_854_775_808.0),
+            Py::Float(-9_223_372_036_854_775_808.0),
+        ]);
+        assert!(matches!(parsed, Ok(ref got) if *got == want), "{parsed:?}");
+    }
+
+    /// Known divergence from CPython, pinned so that a change is a decision: `json.loads` keeps a
+    /// lone surrogate in a `str` and goes on; here the document is refused (the caller exits 1).
     #[test]
     fn a_lone_surrogate_is_refused_not_mangled() {
         assert!(matches!(
