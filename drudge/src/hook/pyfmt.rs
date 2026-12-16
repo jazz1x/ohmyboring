@@ -52,11 +52,22 @@ impl J {
 #[must_use]
 pub fn dumps(j: &J, ensure_ascii: bool, sort_keys: bool) -> String {
     let mut out = String::new();
-    write_j(&mut out, j, ensure_ascii, sort_keys);
+    write_j(&mut out, j, ensure_ascii, sort_keys, (", ", ": "));
     out
 }
 
-fn write_j(out: &mut String, j: &J, ascii: bool, sort: bool) {
+/// `json.dumps(j, separators=(",", ":"), ensure_ascii=…)`: the compact form a button value uses.
+#[must_use]
+pub fn dumps_compact(j: &J, ensure_ascii: bool) -> String {
+    let mut out = String::new();
+    write_j(&mut out, j, ensure_ascii, false, (",", ":"));
+    out
+}
+
+/// (item separator, key separator).
+type Seps = (&'static str, &'static str);
+
+fn write_j(out: &mut String, j: &J, ascii: bool, sort: bool, seps: Seps) {
     match j {
         J::Null => out.push_str("null"),
         J::Bool(true) => out.push_str("true"),
@@ -73,9 +84,9 @@ fn write_j(out: &mut String, j: &J, ascii: bool, sort: bool) {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(seps.0);
                 }
-                write_j(out, item, ascii, sort);
+                write_j(out, item, ascii, sort, seps);
             }
             out.push(']');
         }
@@ -89,11 +100,11 @@ fn write_j(out: &mut String, j: &J, ascii: bool, sort: bool) {
             }
             for (i, (k, v)) in ordered.into_iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(seps.0);
                 }
                 write_str(out, k, ascii);
-                out.push_str(": ");
-                write_j(out, v, ascii, sort);
+                out.push_str(seps.1);
+                write_j(out, v, ascii, sort, seps);
             }
             out.push('}');
         }
@@ -314,6 +325,27 @@ pub fn path_str(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dumps_compact_drops_the_spaces_and_keeps_the_key_order() {
+        let j = J::obj([
+            ("lane", J::str("advice")),
+            ("note", J::str("가 나")),
+            ("n", J::Arr(vec![J::Int(1), J::Null])),
+        ]);
+        assert_eq!(
+            dumps_compact(&j, false),
+            r#"{"lane":"advice","note":"가 나","n":[1,null]}"#
+        );
+        assert_eq!(
+            dumps_compact(&j, true),
+            "{\"lane\":\"advice\",\"note\":\"\\uac00 \\ub098\",\"n\":[1,null]}"
+        );
+        assert_eq!(
+            dumps(&j, false, false),
+            r#"{"lane": "advice", "note": "가 나", "n": [1, null]}"#
+        );
+    }
 
     #[test]
     fn splitlines_and_path_str_follow_python() {

@@ -2,23 +2,34 @@
 //! keeps, the past approvals a card confirms, the card's own judged history, what it rests and
 //! suppresses, and the clients for `/search` and `/claim-source`.
 //!
-//! The pre-card advice step ([`crate::advice_write`]) is the first caller; the morning card
-//! (S9-4) reads the same things before it posts. Each piece keeps Python's order of reads and its
-//! refusals: [`Stop`] says whether `main()` catches what went wrong (exit 3) or nothing does
-//! (exit 1).
+//! The pre-card advice step ([`crate::advice_write`]) is the first caller. The morning card's
+//! render-only half ([`morning`]) reads the same things and adds its own lanes (`repairs`,
+//! `review`, `score`, `posted`), the words in three languages (`i18n`, `config`) and the
+//! block-building and fitting (`view`); the posting half is S9-4b. Each piece keeps Python's order
+//! of reads and its refusals: [`Stop`] says whether `main()` catches what went wrong (exit 3) or
+//! nothing does (exit 1) — and a render-only run has no `main()` catch, so both are exit 1.
 
+pub mod config;
 pub mod cross_check;
 pub mod door;
 pub mod history;
+pub mod i18n;
+pub mod morning;
+pub mod mt;
+pub mod posted;
 pub mod py;
 pub mod pyd;
 pub mod pyjson;
 pub mod pytime;
 pub mod registers;
+pub mod repairs;
+pub mod review;
+pub mod score;
 pub mod search;
 pub mod types;
 pub mod vault;
 pub mod verdicts;
+pub mod view;
 pub mod wire;
 
 use crate::hook::Env;

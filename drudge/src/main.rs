@@ -226,6 +226,35 @@ enum CardCmd {
     /// The pre-card advice step: picks the day's proposals, rewrites each once for a first-time
     /// reader and stores them as events the card reads back (replaces agents/slack/card_advice_write.py)
     AdviceWrite(RepairJudgeArgs),
+    /// The morning card (replaces agents/slack/card.py). Only `--render-only` is ported so far: it
+    /// draws today's card from live reads and prints one JSON line, writing and posting nothing
+    Morning(MorningArgs),
+}
+
+/// `CARD_RENDER_ONLY=1 card.py`, as a flag: the posting run joins it with S9-4b.
+#[derive(clap::Args)]
+struct MorningArgs {
+    /// Draw today's card and print `{card_chars, fit, left_out_rows, blocks}`; post nothing
+    #[arg(long, required = true)]
+    render_only: bool,
+    /// Pin the clock (RFC 3339), so the day a test compares is the same every day
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, value_parser = pinned_clock)]
+    now: Option<chrono::DateTime<Utc>>,
+}
+
+impl MorningArgs {
+    #[cfg(feature = "test-knobs")]
+    fn clock(&self) -> drudge::weekly::Clock {
+        self.now
+            .map_or(drudge::weekly::Clock::Real, drudge::weekly::Clock::Pinned)
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn clock(&self) -> drudge::weekly::Clock {
+        drudge::weekly::Clock::Real
+    }
 }
 
 /// Test-only knob, like [`WeeklyArgs`]: a shipped binary has none.
@@ -494,6 +523,7 @@ async fn main() -> Result<()> {
             CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
             CardCmd::RepairJudge(args) => drudge::repair_judge::run(&env, args.clock()).await,
             CardCmd::AdviceWrite(args) => drudge::advice_write::run(&env, args.clock()).await,
+            CardCmd::Morning(args) => drudge::card::morning::render_only(&env, args.clock()).await,
         };
         finish(&outcome);
     }

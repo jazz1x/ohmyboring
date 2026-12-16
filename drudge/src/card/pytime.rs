@@ -4,11 +4,14 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
+/// Seoul is UTC+9, with no daylight saving.
+pub const KST_HOURS: i64 = 9;
+
 /// What `fromisoformat` returns: a moment with an offset, or a clock reading without one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Moment {
     Aware(DateTime<Utc>),
-    Naive,
+    Naive(NaiveDateTime),
 }
 
 fn digits(s: &str, from: usize, n: usize) -> Option<u32> {
@@ -132,19 +135,33 @@ pub fn from_iso(s: &str) -> Result<Moment, String> {
     };
     let date = date.ok_or_else(bad)?;
     if s.len() == after_date {
-        return Ok(Moment::Naive);
+        return Ok(Moment::Naive(date.and_time(NaiveTime::MIN)));
     }
     // one character of any kind separates the date from the time
     let sep_len = s[after_date..].chars().next().map_or(0, char::len_utf8);
     let time_at = after_date + sep_len;
     let (time, end) = clock(s, time_at).ok_or_else(bad)?;
     if end == s.len() {
-        return Ok(Moment::Naive);
+        return Ok(Moment::Naive(date.and_time(time)));
     }
     let seconds = offset(s, end).ok_or_else(bad)?;
     let local: NaiveDateTime = date.and_time(time);
     let utc = local.and_utc() - chrono::Duration::seconds(seconds);
     Ok(Moment::Aware(utc))
+}
+
+/// `datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(KST).date()`. A reading without
+/// an offset is the machine's own time, as `astimezone` takes it. `Err` is the `ValueError` text.
+pub fn kst_date(at: &str) -> Result<NaiveDate, String> {
+    let utc = match from_iso(&at.replace('Z', "+00:00"))? {
+        Moment::Aware(t) => t,
+        Moment::Naive(n) => n
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .ok_or_else(|| format!("no local time for {n}"))?
+            .with_timezone(&Utc),
+    };
+    Ok((utc + chrono::Duration::hours(KST_HOURS)).date_naive())
 }
 
 #[cfg(test)]
@@ -176,8 +193,13 @@ mod tests {
             aware("20261005T120000Z").as_deref(),
             Some("2026-10-05T12:00:00+00:00")
         );
-        assert_eq!(from_iso("2026-10-05T12:00:00"), Ok(Moment::Naive));
-        assert_eq!(from_iso("2026-10-05"), Ok(Moment::Naive));
+        let clock = |h, m| {
+            NaiveDate::from_ymd_opt(2026, 10, 5)
+                .and_then(|d| d.and_hms_opt(h, m, 0))
+                .map(Moment::Naive)
+        };
+        assert_eq!(from_iso("2026-10-05T12:00:00").ok(), clock(12, 0));
+        assert_eq!(from_iso("2026-10-05").ok(), clock(0, 0));
     }
 
     #[test]

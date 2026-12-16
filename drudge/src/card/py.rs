@@ -139,6 +139,30 @@ impl Py {
         Ok(self.get(key)?.filter(|v| v.truthy()))
     }
 
+    /// `member in v` for a text member: a dict's keys, a list's items, a string's substrings.
+    pub fn has_member(&self, member: &str) -> Result<bool, Exc> {
+        match self {
+            Self::Dict(d) => Ok(d.iter().any(|(k, _)| k == member)),
+            Self::List(l) => Ok(l.iter().any(|v| v.as_str() == Some(member))),
+            Self::Str(s) => Ok(s.contains(member)),
+            other => Err(Exc::new(
+                "TypeError",
+                format!("argument of type '{}' is not iterable", other.type_name()),
+            )),
+        }
+    }
+
+    /// What `x in a_set` and `{x: …}` ask of `x`: a list or a dict cannot be hashed.
+    pub fn hashable(&self) -> Result<(), Exc> {
+        match self {
+            Self::List(_) | Self::Dict(_) => Err(Exc::new(
+                "TypeError",
+                format!("unhashable type: '{}'", self.type_name()),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `v[key]` with a string key.
     pub fn item(&self, key: &str) -> Result<&Self, Exc> {
         match self {
