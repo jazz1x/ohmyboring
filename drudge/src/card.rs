@@ -1,0 +1,59 @@
+//! What the Slack cards share, ported from `agents/slack/card_*.py`: the registers the engine
+//! keeps, the past approvals a card confirms, the card's own judged history, what it rests and
+//! suppresses, and the clients for `/search` and `/claim-source`.
+//!
+//! The pre-card advice step ([`crate::advice_write`]) is the first caller; the morning card
+//! (S9-4) reads the same things before it posts. Each piece keeps Python's order of reads and its
+//! refusals: [`Stop`] says whether `main()` catches what went wrong (exit 3) or nothing does
+//! (exit 1).
+
+pub mod cross_check;
+pub mod door;
+pub mod history;
+pub mod py;
+pub mod pyd;
+pub mod pyjson;
+pub mod pytime;
+pub mod registers;
+pub mod search;
+pub mod types;
+pub mod vault;
+pub mod verdicts;
+pub mod wire;
+
+use crate::hook::Env;
+use crate::hook::pyfmt::strip;
+use crate::llm::ollama::{OllamaError, one_line};
+
+/// What `ChatOllama.invoke` raising ends a run as: a reply that is empty or not an object is a
+/// `ValueError` (`main` catches it), anything the transport raises is not.
+pub fn stop_of(error: &OllamaError) -> Stop {
+    let text = one_line(error);
+    match error {
+        OllamaError::NoData | OllamaError::BadLine(_) | OllamaError::Invalid(_) => {
+            Stop::Refused(text)
+        }
+        _ => Stop::Crashed(text),
+    }
+}
+
+/// How a run ends early. `Refused` is what `main` catches (`ValueError`, `OSError`): one line,
+/// exit 3. `Crashed` is what nothing catches (a traceback in Python): exit 1.
+#[derive(Debug, Clone)]
+pub enum Stop {
+    Refused(String),
+    Crashed(String),
+}
+
+/// `float(os.environ.get(name) or default)`, which Python does when the module is imported.
+pub fn env_float(env: &Env, name: &str, default: f64) -> Result<f64, String> {
+    let Some(raw) = env.nonempty(name) else {
+        return Ok(default);
+    };
+    strip(raw).parse::<f64>().map_err(|_| {
+        format!(
+            "ValueError: could not convert string to float: {}",
+            crate::verdict_window::py_repr(raw)
+        )
+    })
+}

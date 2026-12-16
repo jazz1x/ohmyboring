@@ -123,12 +123,6 @@ fn payload(
     fields: &[(&str, Value)],
     now: DateTime<Utc>,
 ) -> J {
-    let mut pairs: Vec<(String, J)> = vec![
-        ("ts".to_owned(), J::str(iso(now))),
-        ("component".to_owned(), J::str(component)),
-        ("event".to_owned(), J::str(event)),
-        ("status".to_owned(), J::str(status)),
-    ];
     let mut normalized: Vec<(&str, &Value)> = fields
         .iter()
         .filter(|(_, v)| !v.is_null())
@@ -144,11 +138,6 @@ fn payload(
     {
         normalized.push(("run_id", sid));
     }
-    // `payload.update(normalized)`: a key already there (`ts`) keeps its place and takes the value.
-    for (key, value) in &normalized {
-        upsert(&mut pairs, key, J::from_value(value));
-    }
-    let attributes = J::Obj(pairs.clone());
     // `str(payload.get("run_id") or payload.get("session_id") or "")`
     let run_key = ["run_id", "session_id"]
         .iter()
@@ -161,8 +150,61 @@ fn payload(
         })
         .map(pyfmt::py_str)
         .unwrap_or_default();
+    let normalized: Vec<(&str, J)> = normalized
+        .iter()
+        .map(|(k, v)| (*k, J::from_value(v)))
+        .collect();
+    build(component, event, status, &normalized, &run_key, now)
+}
+
+/// [`payload`] for fields that keep the order their caller gave them, nested objects included
+/// (`from_value` sorts those). `run_id` / `session_id` are read as text, which is all a caller of
+/// this has ever put there.
+fn payload_ordered(
+    component: &str,
+    event: &str,
+    status: &str,
+    fields: &[(&str, J)],
+    now: DateTime<Utc>,
+) -> J {
+    let normalized: Vec<(&str, J)> = fields
+        .iter()
+        .filter(|(_, v)| !matches!(v, J::Null))
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    let text_of = |name: &str| {
+        normalized.iter().find_map(|(k, v)| match v {
+            J::Str(s) if *k == name && !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })
+    };
+    let run_key = text_of("run_id")
+        .or_else(|| text_of("session_id"))
+        .unwrap_or_default();
+    build(component, event, status, &normalized, &run_key, now)
+}
+
+fn build(
+    component: &str,
+    event: &str,
+    status: &str,
+    normalized: &[(&str, J)],
+    run_key: &str,
+    now: DateTime<Utc>,
+) -> J {
+    let mut pairs: Vec<(String, J)> = vec![
+        ("ts".to_owned(), J::str(iso(now))),
+        ("component".to_owned(), J::str(component)),
+        ("event".to_owned(), J::str(event)),
+        ("status".to_owned(), J::str(status)),
+    ];
+    // `payload.update(normalized)`: a key already there (`ts`) keeps its place and takes the value.
+    for (key, value) in normalized {
+        upsert(&mut pairs, key, value.clone());
+    }
+    let attributes = J::Obj(pairs.clone());
     let (sev_text, sev_num) = severity(status);
-    let (trace_id, span_id) = trace_span(&run_key, component, event, status);
+    let (trace_id, span_id) = trace_span(run_key, component, event, status);
     // `int(now.timestamp() * 1e9)`: the float detour is Python's, kept so the value is the same.
     #[allow(clippy::cast_precision_loss)]
     let nanos = (now.timestamp_micros() as f64 / 1e6) * 1e9;
@@ -309,6 +351,25 @@ pub async fn append_at(
     now: DateTime<Utc>,
 ) -> std::io::Result<()> {
     let row = payload(component, event, status, fields, now);
+    store(env, &row, out).await
+}
+
+/// [`append_at`] for a caller whose fields are ordered JSON: the order they give is the order the
+/// door's `/events` POST carries (the spool sorts its keys either way).
+pub async fn append_ordered_at(
+    env: &Env,
+    component: &str,
+    event: &str,
+    status: &str,
+    fields: &[(&str, J)],
+    out: &mut Outcome,
+    now: DateTime<Utc>,
+) -> std::io::Result<()> {
+    let row = payload_ordered(component, event, status, fields, now);
+    store(env, &row, out).await
+}
+
+async fn store(env: &Env, row: &J, out: &mut Outcome) -> std::io::Result<()> {
     // A test that points BORING_EVENT_LOG at its own file and sets BORING_EVENT_ISOLATED_LOG reads
     // its events back from there; only the default spool is swapped for the isolated file.
     if let Some(isolated) = env.nonempty("BORING_EVENT_ISOLATED_LOG") {
@@ -319,13 +380,13 @@ pub async fn append_at(
         } else {
             own
         };
-        return append_line(&target, &row);
+        return append_line(&target, row);
     }
     let db_enabled = sink_url(env).is_some();
-    let stored = store_in_engine(env, &row, out).await?;
+    let stored = store_in_engine(env, row, out).await?;
     let mode = spool_mode(env, db_enabled);
     if mode == "always" || (mode == "on_failure" && !stored) {
-        return append_line(&spool_path(env), &row);
+        return append_line(&spool_path(env), row);
     }
     Ok(())
 }

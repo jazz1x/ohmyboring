@@ -71,7 +71,7 @@ pub const AUTOMATED_RUN_OPENINGS: [&str; 2] = [
 /// crate's own `\w` also counts combining marks and leaves out `No` such as `²`.)
 const WORD_CLASS: &str = r"\p{L}\p{N}_";
 
-fn py_regex(pattern: &str, ignore_case: bool) -> Result<FancyRegex, fancy_regex::Error> {
+pub(crate) fn py_regex(pattern: &str, ignore_case: bool) -> Result<FancyRegex, fancy_regex::Error> {
     let boundary =
         format!("(?:(?<=[{WORD_CLASS}])(?![{WORD_CLASS}])|(?<![{WORD_CLASS}])(?=[{WORD_CLASS}]))");
     let translated = pattern.replace(r"\b", &boundary).replace(r"\w", WORD_CLASS);
