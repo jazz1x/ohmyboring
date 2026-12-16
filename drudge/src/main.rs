@@ -208,6 +208,74 @@ enum Cmd {
         #[command(subcommand)]
         sub: ProbeCmd,
     },
+    /// Slack cards the engine posts (replaces agents/slack/*_card.py, one by one). Opens no database
+    Card {
+        #[command(subcommand)]
+        sub: CardCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CardCmd {
+    /// The weekly card: the week's daily briefs (or the engine's /weekly) as one Block Kit message
+    /// to SLACK_CARD_CHANNEL (replaces agents/slack/weekly_card.py)
+    Weekly(WeeklyArgs),
+}
+
+/// Test-only knobs ride in builds with the `test-knobs` feature; a shipped binary has none.
+#[derive(clap::Args)]
+struct WeeklyArgs {
+    /// Pin the clock (RFC 3339), so a test sees the same ISO week every day
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, value_parser = pinned_clock)]
+    now: Option<chrono::DateTime<Utc>>,
+    /// Shorten the whole-run budget the 300 s timeout notice stands on
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, value_parser = positive_secs)]
+    budget_secs: Option<f64>,
+}
+
+#[cfg(feature = "test-knobs")]
+fn pinned_clock(raw: &str) -> Result<chrono::DateTime<Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|at| at.with_timezone(&Utc))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "test-knobs")]
+fn positive_secs(raw: &str) -> Result<f64, String> {
+    match raw.parse::<f64>() {
+        Ok(secs) if secs.is_finite() && secs > 0.0 => Ok(secs),
+        _ => Err("must be a positive number of seconds".to_owned()),
+    }
+}
+
+impl WeeklyArgs {
+    #[cfg(feature = "test-knobs")]
+    fn clock(&self) -> drudge::weekly::Clock {
+        self.now
+            .map_or(drudge::weekly::Clock::Real, drudge::weekly::Clock::Pinned)
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn clock(&self) -> drudge::weekly::Clock {
+        drudge::weekly::Clock::Real
+    }
+
+    #[cfg(feature = "test-knobs")]
+    fn budget(&self) -> std::time::Duration {
+        self.budget_secs.map_or(
+            std::time::Duration::from_secs(drudge::weekly::GENEROUS_TIMEOUT_S),
+            std::time::Duration::from_secs_f64,
+        )
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn budget(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(drudge::weekly::GENEROUS_TIMEOUT_S)
+    }
 }
 
 fn field_arg(raw: &str) -> Result<(String, serde_json::Value), String> {
@@ -387,6 +455,14 @@ async fn main() -> Result<()> {
             }
             EventsCmd::SinkMode => drudge::events_cli::sink_mode(&env),
             EventsCmd::VerdictSpoolLoss => drudge::events_cli::verdict_spool_loss(&env),
+        };
+        finish(&outcome);
+    }
+    // A card posts to Slack and reads the vault and the door; like the hook it needs no config.
+    if let Cmd::Card { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
         };
         finish(&outcome);
     }
@@ -890,6 +966,7 @@ async fn main() -> Result<()> {
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }
         | Cmd::Events { .. }
+        | Cmd::Card { .. }
         | Cmd::DoctorProbe { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {

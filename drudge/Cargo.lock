@@ -522,6 +522,7 @@ dependencies = [
  "chrono",
  "clap",
  "deadpool-postgres",
+ "drudge",
  "fancy-regex",
  "flate2",
  "futures-util",

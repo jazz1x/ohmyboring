@@ -6,7 +6,7 @@
 //! ([`crate::hook::events`]); the reads follow `events.py` line by line, Python's slice and
 //! truthiness quirks included, because the doctor lines are built from them.
 
-use crate::hook::pyfmt::{py_str, splitlines, strip, truthy};
+use crate::hook::pyfmt::{py_str, splitlines, strip, truthy, utf8_error_text};
 use crate::hook::{Env, Outcome, events};
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::{Map, Value};
@@ -295,63 +295,144 @@ fn normalize(entry: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// `events._fetch_engine_events(limit, event_name=…)`: `None` = the sink is off or the read failed
-/// (one stderr line says why, except for a reply that is JSON of the wrong shape).
-async fn fetch_engine_events(
+/// (one stderr line says why, except for a reply that is JSON of the wrong shape). `Err` = a reply
+/// body that is not UTF-8, which Python lets escape.
+pub(crate) async fn fetch_engine_events(
     env: &Env,
     limit: u32,
     event_name: &str,
     out: &mut Outcome,
-) -> Option<Vec<Map<String, Value>>> {
-    let url = events::sink_url(env)?;
+) -> Result<Option<Vec<Map<String, Value>>>, String> {
+    let Some(url) = events::sink_url(env) else {
+        return Ok(None);
+    };
+    if checked_timeout(env)? {
+        out.warn(&format!(
+            "[event-log] DB read failed: {}",
+            in_progress_text()
+        ));
+        return Ok(None);
+    }
     let limit_text = limit.to_string();
-    let query = reqwest::Url::parse_with_params(
+    let Some(query) = reqwest::Url::parse_with_params(
         "http://q/",
         [("limit", limit_text.as_str()), ("event", event_name)],
     )
-    .ok()?
-    .query()?
-    .to_owned();
+    .ok()
+    .and_then(|u| u.query().map(str::to_owned)) else {
+        return Ok(None);
+    };
     let span = timeout(env);
-    let client = reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .connect_timeout(span)
         .read_timeout(span)
         .build()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     let reply = async {
         let resp = client
             .get(format!("{url}?{query}"))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Fetch::Warn(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!(
+            return Err(Fetch::Warn(format!(
                 "HTTP Error {}: {}",
                 status.as_u16(),
                 status.canonical_reason().unwrap_or_default()
-            ));
+            )));
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-        serde_json::from_str::<Value>(text).map_err(|e| e.to_string())
+        let bytes = resp.bytes().await.map_err(|e| Fetch::Warn(e.to_string()))?;
+        // `resp.read().decode("utf-8")` raises a UnicodeDecodeError that the `except` clause
+        // of `_fetch_engine_events` does not list, so it escapes instead of being a warning
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            Fetch::Raise(format!(
+                "UnicodeDecodeError: {}",
+                utf8_error_text(&bytes, &e)
+            ))
+        })?;
+        serde_json::from_str::<Value>(text).map_err(|e| Fetch::Warn(e.to_string()))
     }
     .await;
     let body = match reply {
         Ok(body) => body,
-        Err(why) => {
+        Err(Fetch::Warn(why)) => {
             out.warn(&format!("[event-log] DB read failed: {why}"));
-            return None;
+            return Ok(None);
         }
+        Err(Fetch::Raise(why)) => return Err(why),
     };
-    let entries = body.get("entries")?.as_array()?;
-    Some(
+    let Some(entries) = body.get("entries").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    Ok(Some(
         entries
             .iter()
             .rev()
             .filter_map(Value::as_object)
             .map(normalize)
             .collect(),
-    )
+    ))
+}
+
+/// What `urlopen(url, timeout=float(BORING_EVENT_SINK_TIMEOUT))` raises for a number a socket
+/// cannot take, outside the `except` of `_fetch_engine_events`: NaN and a negative are a
+/// `ValueError`, one beyond the platform's time range (2**63 ns, 9223372036.854776 s) an
+/// `OverflowError`. `Ok(true)` = zero (or -0): a non-blocking connect, which never completes, so
+/// `urlopen` raises the `OSError` the `except` does catch.
+fn checked_timeout(env: &Env) -> Result<bool, String> {
+    let Some(raw) = env.nonempty("BORING_EVENT_SINK_TIMEOUT") else {
+        return Ok(false);
+    };
+    let Ok(parsed) = strip(raw).parse::<f64>() else {
+        return Ok(false);
+    };
+    if parsed.is_nan() {
+        Err("ValueError: Invalid value NaN (not a number)".to_owned())
+    } else if parsed < 0.0 && parsed.is_finite() {
+        Err("ValueError: Timeout value out of range".to_owned())
+    } else if parsed.abs() >= 9_223_372_036.854_776 {
+        Err("OverflowError: timestamp out of range for platform time_t".to_owned())
+    } else {
+        Ok(parsed == 0.0)
+    }
+}
+
+/// `str(URLError)` of the refused non-blocking connect: `EINPROGRESS`, whose number is the
+/// platform's.
+fn in_progress_text() -> String {
+    let errno = if cfg!(target_os = "macos") { 36 } else { 115 };
+    format!("<urlopen error [Errno {errno}] Operation now in progress>")
+}
+
+/// How the engine read fails: a line on stderr and the spool instead, or an exception that ends
+/// the run.
+enum Fetch {
+    Warn(String),
+    Raise(String),
+}
+
+/// `events.recent_events(limit, event_name=…)`, oldest first: the engine's rows when it answers,
+/// else the spool's last `limit` rows of that event. `Err` = a spool read that raised.
+pub(crate) async fn recent_events(
+    env: &Env,
+    limit: u32,
+    event_name: &str,
+    out: &mut Outcome,
+) -> Result<Vec<Map<String, Value>>, String> {
+    if let Some(rows) = fetch_engine_events(env, limit, event_name, out).await? {
+        return Ok(rows);
+    }
+    let mut named: Vec<Map<String, Value>> = spool_events(env)?
+        .into_iter()
+        .filter(|row| row.get("event").and_then(Value::as_str) == Some(event_name))
+        .collect();
+    let keep_from = named
+        .len()
+        .saturating_sub(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok(named.split_off(keep_from))
 }
 
 /// `events.iter_events()`: the spool's JSON-object lines; `Err` = a read that raised.
@@ -431,11 +512,12 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
     }
     let mut out = Outcome::default();
     let rows = match fetch_engine_events(env, 1000, "distill_resolution", &mut out).await {
-        Some(rows) => rows,
-        None => match spool_events(env) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => match spool_events(env) {
             Ok(rows) => rows,
             Err(e) => return crash(&e),
         },
+        Err(e) => return crash(&e),
     };
     let mut latest: Vec<((String, String), usize)> = Vec::new();
     let mut anonymous: Vec<usize> = Vec::new();
