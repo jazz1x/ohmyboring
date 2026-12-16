@@ -133,10 +133,18 @@ fn run_python(script: &str, args: &[&str], input: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// These corpora exist only on the owner's Mac. A missing or empty one is a failure that names
+/// the directory: a parity run over nothing proves nothing.
 fn claude_transcripts() -> Vec<PathBuf> {
     let mut found = Vec::new();
     let root = home().join(".claude/projects");
-    for project in std::fs::read_dir(&root).unwrap().flatten() {
+    let projects = std::fs::read_dir(&root).unwrap_or_else(|e| {
+        panic!(
+            "no Claude transcripts to compare at {}: {e}",
+            root.display()
+        )
+    });
+    for project in projects.flatten() {
         let Ok(entries) = std::fs::read_dir(project.path()) else {
             continue;
         };
@@ -147,17 +155,24 @@ fn claude_transcripts() -> Vec<PathBuf> {
             }
         }
     }
+    assert!(!found.is_empty(), "no *.jsonl under {}", root.display());
     found.sort();
     found
 }
 
 fn codex_transcripts() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = walkdir::WalkDir::new(home().join(".codex/sessions"))
+    let root = home().join(".codex/sessions");
+    let mut found: Vec<PathBuf> = walkdir::WalkDir::new(&root)
         .into_iter()
         .flatten()
         .map(walkdir::DirEntry::into_path)
         .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.is_file())
         .collect();
+    assert!(
+        !found.is_empty(),
+        "no Codex *.jsonl under {}",
+        root.display()
+    );
     found.sort();
     found
 }
@@ -333,7 +348,8 @@ fn the_ledger_copy_scores_the_same_against_every_transcript() {
     );
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("ledger.jsonl");
-    std::fs::copy(&live, &copy).expect("a ledger to copy");
+    std::fs::copy(&live, &copy)
+        .unwrap_or_else(|e| panic!("no injection ledger to copy at {}: {e}", live.display()));
     let env = Env::from_pairs(&[
         ("BORING_INJECTION_LEDGER", copy.to_str().unwrap()),
         ("HOME", home().to_str().unwrap()),

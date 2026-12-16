@@ -868,6 +868,8 @@ struct Side {
     nonce: u64,
     dsn: String,
     surreal: Option<drudge::store::SurrealClient>,
+    /// The mtime of the note `put` wrote last.
+    last_mtime: Mutex<SystemTime>,
 }
 
 struct Outcome {
@@ -918,7 +920,19 @@ impl Side {
             nonce: fx.nonce,
             dsn,
             surreal,
+            last_mtime: Mutex::new(UNIX_EPOCH),
         }
+    }
+
+    /// Strictly later than every earlier `put`: on a coarse-clock file system notes written back to
+    /// back tie, and the tie is broken differently on pg (no tiebreak) and Surreal (path).
+    fn next_mtime(&self) -> SystemTime {
+        let mut last = self
+            .last_mtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *last = SystemTime::now().max(*last + Duration::from_millis(1));
+        *last
     }
 
     fn path(&self, id: u32) -> PathBuf {
@@ -959,6 +973,11 @@ impl Side {
         }
         text.push_str(&format!("---\n\nvec {seed} {lo} {hi}\n"));
         std::fs::write(self.path(id), text).expect("write note");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.path(id))
+            .and_then(|f| f.set_modified(self.next_mtime()))
+            .expect("stamp note");
     }
 
     async fn sync(&self) {

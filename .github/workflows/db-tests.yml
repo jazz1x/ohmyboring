@@ -58,6 +58,9 @@ jobs:
       # --skip 한 시험 둘: tests/vector_surreal_seal_note_driver.rs 의 드라이버. 소유자 코퍼스를 `vector-fill` 로 채운
       # surreal 과 BORING_Z3_NAMESPACE · Z3_SEAL_PAIRS · Z3_DELETE_CLAIMS 가 있어야 하고, 없으면 첫 줄에서 panic 한다
       # (로컬 실측: BORING_Z3_NAMESPACE: NotPresent). 회귀 시험이 아니라 손으로 돌리는 도구다.
+      # --skip 한 시험 셋 더: tests/record_parity.rs. 소유자 Mac 의 ~/.claude/projects · ~/.codex/sessions · 주입 장부 사본과
+      # python3.14 를 읽는 로컬 전사 대조다. 이 잡의 재료는 pg 와 surreal 뿐이라 러너에는 그 자료가 없다 (NotFound).
+      # 로컬에서는 `cargo test --test record_parity -- --ignored` 로 돈다 (자료가 없으면 경로를 대며 실패한다).
       - name: cargo test -- --ignored
         env:
           BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
@@ -68,7 +71,10 @@ jobs:
           cd drudge
           cargo test --no-fail-fast -- --ignored --test-threads=1 \
             --skip seal_the_older_note_of_each_pair \
-            --skip delete_notes_until_the_claim_count_is_gone
+            --skip delete_notes_until_the_claim_count_is_gone \
+            --skip every_claude_transcript_reads_the_same \
+            --skip every_codex_transcript_reads_the_same \
+            --skip the_ledger_copy_scores_the_same_against_every_transcript
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal
