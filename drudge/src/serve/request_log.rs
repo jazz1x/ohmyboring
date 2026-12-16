@@ -10,8 +10,14 @@ use axum::response::Response;
 
 pub(super) type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
 
-pub(super) fn stderr_sink() -> LineSink {
-    Arc::new(|line| eprintln!("{line}"))
+/// Where the 5xx lines go; the default is stderr, tests swap in a recorder.
+#[derive(Clone)]
+pub(crate) struct RequestSink(pub(super) LineSink);
+
+impl Default for RequestSink {
+    fn default() -> Self {
+        Self(Arc::new(|line| eprintln!("{line}")))
+    }
 }
 
 fn line(status: u16, method: &str, path: &str, elapsed_ms: u128) -> String {
@@ -38,7 +44,8 @@ mod tests {
 
     use tower::ServiceExt;
 
-    use crate::serve::{AppState, build_router_with_sink};
+    use super::RequestSink;
+    use crate::serve::{AppState, build_router};
 
     fn state() -> AppState {
         let cfg = crate::config::BoringConfig::default();
@@ -60,6 +67,7 @@ mod tests {
             db_healthy_last: Arc::default(),
             owner_token: Arc::new(None),
             split_settle: Arc::default(),
+            request_sink: crate::serve::request_log::RequestSink::default(),
         }
     }
 
@@ -67,16 +75,17 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = {
             let lines = Arc::clone(&lines);
-            Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_owned()))
+            RequestSink(Arc::new(move |l: &str| {
+                lines.lock().unwrap().push(l.to_owned());
+            }))
         };
+        let mut state = state();
+        state.request_sink = sink;
         let req = axum::extract::Request::builder()
             .uri(uri)
             .body(axum::body::Body::empty())
             .unwrap();
-        let res = build_router_with_sink(state(), sink)
-            .oneshot(req)
-            .await
-            .unwrap();
+        let res = build_router(state).oneshot(req).await.unwrap();
         let status = res.status().as_u16();
         let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
         let got = lines.lock().unwrap().clone();

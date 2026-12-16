@@ -75,6 +75,7 @@ async fn state(store: Store) -> AppState {
         db_healthy_last: Arc::default(),
         owner_token: Arc::new(None),
         split_settle: std::sync::Arc::default(),
+        request_sink: crate::serve::request_log::RequestSink::default(),
     }
 }
 

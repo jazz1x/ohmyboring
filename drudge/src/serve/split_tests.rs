@@ -40,6 +40,7 @@ pub(super) fn state_with(store: Option<Store>, owner_token: Option<&str>) -> App
         db_healthy_last: Arc::default(),
         owner_token: Arc::new(owner_token.map(str::to_owned)),
         split_settle: std::sync::Arc::default(),
+        request_sink: crate::serve::request_log::RequestSink::default(),
     }
 }
 
