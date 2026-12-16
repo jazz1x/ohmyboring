@@ -148,6 +148,12 @@ jobs:
         with:
           workspaces: drudge
           shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
+      # tests/hermes_memory_parity.rs runs the boring-memory plugin itself, which imports langgraph and
+      # langchain-core (the `memory` extra) on its first turn; the other parity suites need only stdlib.
+      # The test picks up this checkout's .venv/bin/python, and names the missing module if it is absent.
+      - uses: astral-sh/setup-uv@v7
+      - name: install the plugin's Python dependency (hermes_memory_parity)
+        run: uv sync --locked --extra memory
       - name: DB suites (guard-db.sh)
         env:
           BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring

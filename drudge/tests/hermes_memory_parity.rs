@@ -478,6 +478,30 @@ fn python() -> String {
     })
 }
 
+/// The plugin imports its store lazily, on the first turn: a python without the `memory` extra
+/// registers fine and then fails every scene with one opaque log line. Say so up front instead.
+fn require_plugin_imports() {
+    let py = python();
+    let out = Command::new(&py)
+        .args([
+            "-I",
+            "-c",
+            "import langgraph.store.base, langchain_core.documents, langchain_core.retrievers",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("cannot start python {py:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "Python plugin could not import its dependencies with {py:?} — {}\n\
+         install them with `uv sync --locked --extra memory` (the checkout's .venv is picked up \
+         automatically) or point HERMES_PARITY_PYTHON at a python that has them",
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("no stderr")
+    );
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -611,6 +635,7 @@ async fn rust_hook_hands_hermes_the_context_the_plugin_did() {
         format!("http://{}", l.local_addr().unwrap())
     };
 
+    require_plugin_imports();
     let work = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut matched = 0;
