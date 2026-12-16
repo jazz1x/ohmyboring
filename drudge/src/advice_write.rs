@@ -19,9 +19,10 @@ use crate::card::cross_check::{Resolver, cross_check};
 use crate::card::history::{History, past_verdicts};
 use crate::card::py::{Exc, Py, sorted_keys_repr};
 use crate::card::registers::{self, merge_candidates};
+use crate::card::resolve::{Resolution, resolve as resolve_proposals};
 use crate::card::types::{Proposal, Resolved};
-use crate::card::verdicts::{SUPPRESS_WINDOW_HOURS, resting_notes, suppressed};
-use crate::card::{Stop, config, door::Door, env_float, pyd, search, stop_of, vault};
+use crate::card::verdicts::{SUPPRESS_WINDOW_HOURS, resting_notes};
+use crate::card::{Stop, config, door::Door, env_float, pyd, search, stop_of, vault, write_failed};
 use crate::hook::events;
 use crate::hook::pyfmt::{J, collapse, rstrip};
 use crate::hook::{Env, Outcome};
@@ -146,14 +147,6 @@ fn written_fields(
             ),
         ),
     ]
-}
-
-/// What the resolve node counted besides the proposals it kept.
-struct Resolution {
-    kept: Vec<Proposal>,
-    suppressed: usize,
-    unresolved: usize,
-    same_note: usize,
 }
 
 /// `datetime.now(KST).date().isoformat()`.
@@ -479,40 +472,7 @@ async fn resolve(
     proposals: Vec<Proposal>,
     history: &History,
 ) -> Result<Resolution, Stop> {
-    let mut picked: Vec<Proposal> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let (mut unresolved, mut same_note) = (0, 0);
-    for mut proposal in proposals {
-        match resolver
-            .resolve(&proposal.subject, &proposal.register)
-            .await?
-        {
-            Resolved::Unresolved { .. } => unresolved += 1,
-            Resolved::Note(note) if seen.contains(&note) => same_note += 1,
-            Resolved::Note(note) => {
-                seen.push(note.clone());
-                proposal.note = note;
-                picked.push(proposal);
-            }
-        }
-    }
-    let (kept, dropped) = suppressed(picked, history, run.clock.now())?;
-    Ok(Resolution {
-        kept,
-        suppressed: dropped.len(),
-        unresolved,
-        same_note,
-    })
-}
-
-/// What a failed event write ends the run as: `OSError`, which `main` catches.
-fn write_failed(e: &std::io::Error) -> Stop {
-    let text = e.to_string();
-    Stop::Refused(
-        text.strip_prefix("ValueError: ")
-            .unwrap_or(&text)
-            .to_owned(),
-    )
+    resolve_proposals(resolver, proposals, history, run.clock.now()).await
 }
 
 async fn record(

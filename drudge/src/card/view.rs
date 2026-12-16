@@ -4,8 +4,8 @@
 //!
 //! A card too big gives up the cheapest thing first — shorter prose down to a floor, then the
 //! second 표본, then whole rows into the lane's overflow line (counted, never dropped) — and a
-//! card that still does not fit is refused. The carousel and the value look need the claim
-//! pairs a posting run reads; they join this port with that read (S9-4b), so here every row is
+//! card that still does not fit is refused. The carousel and the value look need the claim pairs
+//! a posting run reads (`Card::pairs`, by note); a render-only run reads none, and every row is
 //! the plain look Python draws for a row with no pairs.
 
 mod rows;
@@ -15,13 +15,15 @@ use super::Stop;
 use super::config::NoteLink;
 use super::cross_check::Confirmation;
 use super::i18n::{labels, strings};
-use super::types::{Proposal, Repair, Review, Score};
+use super::types::{NO_PAIRS, Pairs, Proposal, Repair, Review, Score};
 use crate::hook::pyfmt::{J, dumps};
 use rows::{
     Ctx, advice_row_value, confirmation_block, lane_header, overflow_block, proposal_row,
     repair_row, repair_row_value, repairs_headline_block, review_row, review_row_value,
-    sample_row_value, samples_header_block, scoreline_block, title_block, works_once,
+    sample_row_value, samples_header_block, scoreline_block, title_block, value_block_count,
+    works_once,
 };
+use std::collections::HashMap;
 
 /// Slack's own hard cap on blocks in one message.
 pub const BLOCK_LIMIT: usize = 50;
@@ -53,13 +55,55 @@ impl RowCaps {
 }
 
 /// What one card row stands for (`card_types.CardRow`): the value its buttons used to carry.
-/// `shown` is false for a row the card left out.
+/// `shown` is false for a row the card left out, which then carries `detail` too: the whole row,
+/// so the [더보기] page can draw it later from the event alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardRow {
     pub idx: i64,
     pub lane: &'static str,
     pub value: J,
     pub shown: bool,
+    pub detail: Option<J>,
+}
+
+impl CardRow {
+    /// `CardRow.fields(card_ts)`: `model_dump(exclude_none=True)`, the card's ts first.
+    pub fn fields(&self, card_ts: &str) -> Vec<(&'static str, J)> {
+        let mut fields = vec![
+            ("card_ts", J::str(card_ts)),
+            ("idx", J::Int(self.idx)),
+            ("lane", J::str(self.lane)),
+            ("value", self.value.clone()),
+            ("shown", J::Bool(self.shown)),
+        ];
+        if let Some(detail) = &self.detail {
+            fields.push(("detail", detail.clone()));
+        }
+        fields
+    }
+}
+
+/// `_left_out_row`: a row the card left out, kept whole. `pos` and `total` are where it sat in its
+/// lane — the 「k/N」 tag.
+fn left_out_row(
+    idx: usize,
+    lane: &'static str,
+    value: J,
+    item: J,
+    pos: usize,
+    total: usize,
+) -> CardRow {
+    CardRow {
+        idx: slot(idx),
+        lane,
+        value,
+        shown: false,
+        detail: Some(J::obj([
+            ("item", item),
+            ("pos", J::Int(slot(pos))),
+            ("total", J::Int(slot(total))),
+        ])),
+    }
 }
 
 /// Everything the card draws from.
@@ -74,6 +118,15 @@ pub struct Card<'a> {
     pub note_links: &'a [NoteLink],
     pub score: Option<Score>,
     pub samples: &'a [Review],
+    /// What `/claim-priors` said of each note a proposal or a review stands on; a note missing
+    /// here was never looked up and draws the plain row.
+    pub pairs: &'a HashMap<String, Pairs>,
+}
+
+impl Card<'_> {
+    fn pairs_of(&self, note: &str) -> &Pairs {
+        self.pairs.get(note).unwrap_or(&NO_PAIRS)
+    }
 }
 
 #[derive(Debug)]
@@ -177,18 +230,21 @@ fn build_card(
                     lane: "repair",
                     value: repair_row_value(repair)?,
                     shown: true,
+                    detail: None,
                 });
                 repairs_shown += 1;
             }
             if repairs_shown < n_repairs {
                 blocks.push(overflow_block(n_repairs - repairs_shown, s, "repair"));
                 for (ridx, repair) in repairs.iter().enumerate().skip(repairs_shown) {
-                    card_rows.push(CardRow {
-                        idx: slot(ridx),
-                        lane: "repair",
-                        value: repair_row_value(repair)?,
-                        shown: false,
-                    });
+                    card_rows.push(left_out_row(
+                        ridx,
+                        "repair",
+                        repair_row_value(repair)?,
+                        repair.dump(),
+                        ridx,
+                        n_repairs,
+                    ));
                 }
             }
         }
@@ -197,8 +253,11 @@ fn build_card(
 
     // the review lane below shares the 50-block cap: the advice loop reserves its whole tail,
     // and the 표본's first row is reserved the same way (it never gives way). A review row is
-    // three blocks — the value look that would add more needs the claim pairs.
-    let review_rows = 3 * reviews.len().min(caps.reviews);
+    // three blocks and the value look the row's pairs draw.
+    let mut review_rows = 0;
+    for r in reviews.iter().take(caps.reviews) {
+        review_rows += 3 + value_block_count(&r.note, card.pairs_of(&r.note), s)?;
+    }
     let review_capped = usize::from(reviews.len() > caps.reviews);
     let review_tail = if reviews.is_empty() {
         0
@@ -214,7 +273,15 @@ fn build_card(
                 overflowed = true;
                 break;
             }
-            let row = proposal_row(&ctx, idx, total, &proposals[idx], slot(n_repairs + idx))?;
+            let proposal = &proposals[idx];
+            let row = proposal_row(
+                &ctx,
+                idx,
+                total,
+                proposal,
+                slot(n_repairs + idx),
+                card.pairs_of(&proposal.note),
+            )?;
             let remaining_after = total - shown - 1;
             let reserve = usize::from(remaining_after > 0) + review_tail;
             if blocks.len() + row.len() + reserve > BLOCK_LIMIT {
@@ -233,12 +300,14 @@ fn build_card(
         blocks.push(overflow_block(total - shown, s, "advice"));
         for (idx, p) in proposals.iter().enumerate() {
             if !advice_shown.contains(&idx) {
-                card_rows.push(CardRow {
-                    idx: slot(n_repairs + idx),
-                    lane: "advice",
-                    value: advice_row_value(p)?,
-                    shown: false,
-                });
+                card_rows.push(left_out_row(
+                    n_repairs + idx,
+                    "advice",
+                    advice_row_value(p)?,
+                    p.dump(card.pairs_of(&p.note)),
+                    idx,
+                    total,
+                ));
             }
         }
     }
@@ -261,6 +330,7 @@ fn build_card(
                 text_max,
                 false,
                 say_work[ridx],
+                card.pairs_of(&review.note),
             )?;
             let remaining_after = reviews.len() - ridx - 1;
             let reserve = usize::from(remaining_after > 0) + sample_tail;
@@ -274,18 +344,21 @@ fn build_card(
                 lane: "review",
                 value: review_row_value(review)?,
                 shown: true,
+                detail: None,
             });
             r_shown += 1;
         }
         if r_overflowed {
             blocks.push(overflow_block(reviews.len() - r_shown, s, "review"));
             for (ridx, review) in reviews.iter().enumerate().skip(r_shown) {
-                card_rows.push(CardRow {
-                    idx: slot(n_slots + ridx),
-                    lane: "review",
-                    value: review_row_value(review)?,
-                    shown: false,
-                });
+                card_rows.push(left_out_row(
+                    n_slots + ridx,
+                    "review",
+                    review_row_value(review)?,
+                    review.dump(card.pairs_of(&review.note)),
+                    ridx,
+                    reviews.len(),
+                ));
             }
         }
     }
@@ -303,6 +376,7 @@ fn build_card(
                 text_max,
                 true,
                 say_work[sidx],
+                &NO_PAIRS,
             )?;
             let more_after = usize::from(sidx + 1 < kept.len() || !hidden.is_empty());
             if sidx >= SAMPLES_KEPT && blocks.len() + row.len() + more_after > BLOCK_LIMIT {
@@ -318,12 +392,14 @@ fn build_card(
             blocks.push(overflow_block(s_left.len(), s, "sample"));
         }
         for (k, sample) in s_left.iter().enumerate() {
-            card_rows.push(CardRow {
-                idx: slot(first_slot + s_shown + k),
-                lane: "sample",
-                value: sample_row_value(sample)?,
-                shown: false,
-            });
+            card_rows.push(left_out_row(
+                first_slot + s_shown + k,
+                "sample",
+                sample_row_value(sample)?,
+                sample.dump(&NO_PAIRS),
+                s_shown + k,
+                s_left.len() + s_shown,
+            ));
         }
     }
     Ok(Built {

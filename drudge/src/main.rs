@@ -226,16 +226,17 @@ enum CardCmd {
     /// The pre-card advice step: picks the day's proposals, rewrites each once for a first-time
     /// reader and stores them as events the card reads back (replaces agents/slack/card_advice_write.py)
     AdviceWrite(RepairJudgeArgs),
-    /// The morning card (replaces agents/slack/card.py). Only `--render-only` is ported so far: it
-    /// draws today's card from live reads and prints one JSON line, writing and posting nothing
+    /// The morning card (replaces agents/slack/card.py): posts today's card to SLACK_CARD_CHANNEL
+    /// and leaves its ledger; with `--render-only` it draws the card from live reads and prints one
+    /// JSON line, writing and posting nothing. The dry run (`CARD_DRY_RUN`) is not ported
     Morning(MorningArgs),
 }
 
-/// `CARD_RENDER_ONLY=1 card.py`, as a flag: the posting run joins it with S9-4b.
+/// `CARD_RENDER_ONLY=1 card.py`, as a flag.
 #[derive(clap::Args)]
 struct MorningArgs {
     /// Draw today's card and print `{card_chars, fit, left_out_rows, blocks}`; post nothing
-    #[arg(long, required = true)]
+    #[arg(long)]
     render_only: bool,
     /// Pin the clock (RFC 3339), so the day a test compares is the same every day
     #[cfg(feature = "test-knobs")]
@@ -523,7 +524,10 @@ async fn main() -> Result<()> {
             CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
             CardCmd::RepairJudge(args) => drudge::repair_judge::run(&env, args.clock()).await,
             CardCmd::AdviceWrite(args) => drudge::advice_write::run(&env, args.clock()).await,
-            CardCmd::Morning(args) => drudge::card::morning::render_only(&env, args.clock()).await,
+            CardCmd::Morning(args) if args.render_only => {
+                drudge::card::morning::render_only(&env, args.clock()).await
+            }
+            CardCmd::Morning(args) => drudge::card::post::run(&env, args.clock()).await,
         };
         finish(&outcome);
     }

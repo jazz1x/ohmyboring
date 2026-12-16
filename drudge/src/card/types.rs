@@ -15,6 +15,78 @@ pub const MIN_BOTTLENECK_CHARS: usize = 10;
 pub const MIN_ADVICE_CHARS: usize = 10;
 pub const MIN_QUOTE_CHARS: usize = 12;
 
+/// The value a claim replaced: its text, the note it came from, when it was sealed (ISO UTC).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SealedValue {
+    pub value: String,
+    pub note: String,
+    pub superseded_at: String,
+}
+
+/// One current claim of a row's note and what it replaced (`prior` is none when the engine found
+/// no sealed earlier value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValuePair {
+    pub subject: String,
+    pub predicate: String,
+    pub value: String,
+    pub prior: Option<SealedValue>,
+}
+
+/// What `/claim-priors` said of a row's note: its pairs, or that they could not be read — which
+/// the row says, and never draws as an absent prior.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pairs {
+    Found(Vec<ValuePair>),
+    Unread,
+}
+
+/// A note nobody looked up has no pairs.
+pub static NO_PAIRS: Pairs = Pairs::Found(Vec::new());
+
+impl Pairs {
+    /// `row.pairs_unread or any(p.prior is not None ...)`: the row draws new | prior side by side.
+    pub fn draws_carousel(&self) -> bool {
+        match self {
+            Self::Unread => true,
+            Self::Found(pairs) => pairs.iter().any(|p| p.prior.is_some()),
+        }
+    }
+
+    pub fn unread(&self) -> bool {
+        matches!(self, Self::Unread)
+    }
+
+    /// The `pairs` and `pairs_unread` a model dump ends with.
+    fn dump(&self) -> [(&'static str, J); 2] {
+        let pairs = match self {
+            Self::Unread => Vec::new(),
+            Self::Found(found) => found
+                .iter()
+                .map(|p| {
+                    let prior = p.prior.as_ref().map_or(J::Null, |s| {
+                        J::obj([
+                            ("value", J::str(&s.value)),
+                            ("note", J::str(&s.note)),
+                            ("superseded_at", J::str(&s.superseded_at)),
+                        ])
+                    });
+                    J::obj([
+                        ("subject", J::str(&p.subject)),
+                        ("predicate", J::str(&p.predicate)),
+                        ("value", J::str(&p.value)),
+                        ("prior", prior),
+                    ])
+                })
+                .collect(),
+        };
+        [
+            ("pairs", J::Arr(pairs)),
+            ("pairs_unread", J::Bool(self.unread())),
+        ]
+    }
+}
+
 /// One cited note, its quote found at `line` (1-based) of the note's own text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evidence {
@@ -40,7 +112,7 @@ impl Evidence {
 }
 
 /// One thing the card advises (`card_types.Proposal`, without the value-pair fields that only the
-/// posted card draws).
+/// posted card draws: the card keeps those by note, see [`Pairs`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
     pub subject: String,
@@ -51,6 +123,26 @@ pub struct Proposal {
     pub bottleneck: String,
     pub advice: String,
     pub evidence: Vec<Evidence>,
+}
+
+impl Proposal {
+    /// `model_dump(by_alias=True)` with the pairs the card looked up for its note.
+    pub fn dump(&self, pairs: &Pairs) -> J {
+        let mut fields = vec![
+            ("subject".to_owned(), J::str(&self.subject)),
+            ("note".to_owned(), J::str(&self.note)),
+            ("project".to_owned(), J::str(&self.project)),
+            ("register".to_owned(), J::str(&self.register)),
+            ("bottleneck".to_owned(), J::str(&self.bottleneck)),
+            ("advice".to_owned(), J::str(&self.advice)),
+            (
+                "evidence".to_owned(),
+                J::Arr(self.evidence.iter().map(Evidence::to_j).collect()),
+            ),
+        ];
+        fields.extend(pairs.dump().map(|(k, v)| (k.to_owned(), v)));
+        J::Obj(fields)
+    }
 }
 
 /// What a repair row merges: claim subjects or concept names.
@@ -89,6 +181,33 @@ pub struct Repair {
     pub kind: RepairKind,
 }
 
+impl Repair {
+    /// `model_dump()`. The judgment's other fields are the defaults `judged_map` never sets: its
+    /// subject is the group's, the judge and the prompt version are the repair judge's own.
+    pub fn dump(&self) -> J {
+        let strings = |v: &[String]| J::Arr(v.iter().map(J::str).collect());
+        let judgment = self.judgment.as_ref().map_or(J::Null, |j| {
+            J::obj([
+                ("subject", J::str(&self.subject)),
+                ("variants", strings(&j.variants)),
+                ("verdict", J::str(&j.verdict)),
+                ("reason", J::str(&j.reason)),
+                ("judge", J::str("agent:repair-judge")),
+                ("prompt_version", J::Int(2)),
+                ("comment_ids", J::Arr(Vec::new())),
+            ])
+        });
+        J::obj([
+            ("subject", J::str(&self.subject)),
+            ("variants", strings(&self.variants)),
+            ("rows", J::Int(self.rows)),
+            ("notes", J::Int(self.notes)),
+            ("judgment", judgment),
+            ("kind", J::str(self.kind.name())),
+        ])
+    }
+}
+
 /// One session-end call the agent made (`card_types.ProposedVerdict`, without the claim pairs the
 /// live card looks up). `sessions` and `works` are the grouped row's parallel lists, empty on an
 /// ungrouped one.
@@ -107,6 +226,24 @@ pub struct Review {
 }
 
 impl Review {
+    /// `model_dump()` with the pairs the card looked up for its note.
+    pub fn dump(&self, pairs: &Pairs) -> J {
+        let strings = |v: &[String]| J::Arr(v.iter().map(J::str).collect());
+        let mut fields = vec![
+            ("session_id".to_owned(), J::str(&self.session_id)),
+            ("note".to_owned(), J::str(&self.note)),
+            ("kind".to_owned(), J::str(&self.kind)),
+            ("at".to_owned(), J::str(&self.at)),
+            ("note_title".to_owned(), J::str(&self.note_title)),
+            ("work".to_owned(), J::str(&self.work)),
+            ("sessions".to_owned(), strings(&self.sessions)),
+            ("works".to_owned(), strings(&self.works)),
+            ("reason".to_owned(), J::str(&self.reason)),
+        ];
+        fields.extend(pairs.dump().map(|(k, v)| (k.to_owned(), v)));
+        J::Obj(fields)
+    }
+
     /// `r.sessions or [r.session_id]`.
     pub fn session_ids(&self) -> Vec<&str> {
         if self.sessions.is_empty() {

@@ -4,7 +4,8 @@
 use super::Stop;
 use super::history::History;
 use super::pytime::{Moment, from_iso};
-use super::types::Proposal;
+use super::types::{Proposal, Review};
+use crate::hook::pyfmt::J;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::HashSet;
 
@@ -99,4 +100,64 @@ pub fn suppressed(
         }
     }
     Ok((kept, dropped))
+}
+
+/// `proposal_event_fields`: the `card_proposal` event — everything the owner saw, plus the
+/// `card_ts` and `idx` a later `card_verdict` joins back on.
+pub fn proposal_event_fields(
+    proposal: &Proposal,
+    lang: &str,
+    card_ts: &str,
+    idx: i64,
+) -> Vec<(&'static str, J)> {
+    let evidence = proposal
+        .evidence
+        .iter()
+        .map(|e| {
+            J::obj([
+                ("note", J::str(&e.note)),
+                ("quote", J::str(&e.quote)),
+                ("line", J::Int(e.line)),
+            ])
+        })
+        .collect();
+    vec![
+        ("register", J::str(&proposal.register)),
+        ("project", J::str(&proposal.project)),
+        ("subject", J::str(&proposal.subject)),
+        ("note", J::str(&proposal.note)),
+        ("bottleneck", J::str(&proposal.bottleneck)),
+        ("advice", J::str(&proposal.advice)),
+        ("evidence", J::Arr(evidence)),
+        ("lang", J::str(lang)),
+        ("card_ts", J::str(card_ts)),
+        ("idx", J::Int(idx)),
+    ]
+}
+
+/// `sample_shown_fields`: the one record that says a 확인용 표본 was seen.
+pub fn sample_shown_fields(sample: &Review, card_ts: &str) -> Vec<(&'static str, J)> {
+    vec![
+        ("session_id", J::str(&sample.session_id)),
+        ("note", J::str(&sample.note)),
+        ("proposed_kind", J::str(&sample.kind)),
+        ("card_ts", J::str(card_ts)),
+    ]
+}
+
+/// `handover_paths`: every note path a card cited to the owner — each proposal's own note, then
+/// every note its evidence quoted — de-duplicated, first-seen order.
+pub fn handover_paths(proposals: &[&Proposal]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for proposal in proposals {
+        let cited = std::iter::once(proposal.note.as_str())
+            .chain(proposal.evidence.iter().map(|e| e.note.as_str()));
+        for note in cited {
+            if !note.is_empty() && seen.insert(note) {
+                out.push(note.to_owned());
+            }
+        }
+    }
+    out
 }

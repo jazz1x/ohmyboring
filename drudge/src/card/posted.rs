@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
 
 /// What `Proposal.model_validate` is handed, in the order the dict comprehension reads it.
-const KEYS: [&str; 7] = [
+pub(super) const KEYS: [&str; 7] = [
     "register",
     "project",
     "subject",
@@ -53,22 +53,25 @@ fn order_of(a: &Py, b: &Py) -> Result<Ordering, Exc> {
     ))
 }
 
-/// `sorted(rows, key=idx)`: stable, the first comparison Python makes the later key against the
-/// earlier.
-fn sorted_by_idx(rows: Vec<Py>) -> Result<Vec<Py>, Stop> {
+/// `sorted(rows, key=lambda row: row[key])`: stable, the first comparison Python makes the later
+/// key against the earlier.
+pub(super) fn sorted_by(rows: Vec<Py>, key: &str) -> Result<Vec<Py>, Exc> {
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows {
-        keyed.push((row.item("idx").map_err(Exc::crash)?.clone(), row));
+        keyed.push((row.item(key)?.clone(), row));
     }
     if let Some(pair) = keyed
         .windows(2)
         .find(|w| order_of(&w[0].0, &w[1].0).is_err())
-        && let Err(e) = order_of(&pair[0].0, &pair[1].0)
     {
-        return Err(e.crash());
+        order_of(&pair[0].0, &pair[1].0)?;
     }
     keyed.sort_by(|a, b| order_of(&a.0, &b.0).unwrap_or(Ordering::Equal));
     Ok(keyed.into_iter().map(|(_, row)| row).collect())
+}
+
+fn sorted_by_idx(rows: Vec<Py>) -> Result<Vec<Py>, Stop> {
+    sorted_by(rows, "idx").map_err(Exc::crash)
 }
 
 fn model_type(loc: &[String], v: &Py, model: &str) -> FieldError {
@@ -145,7 +148,7 @@ fn evidence_list(loc: &[String], value: &Py) -> Result<Vec<Evidence>, Vec<FieldE
 }
 
 /// `Proposal.model_validate({...seven keys})`.
-fn proposal_of(values: &[Py; 7]) -> Result<Proposal, String> {
+pub(super) fn proposal_of(values: &[Py; 7]) -> Result<Proposal, String> {
     let loc = |name: &str| vec![name.to_owned()];
     let [
         register,
