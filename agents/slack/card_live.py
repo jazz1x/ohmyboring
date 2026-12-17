@@ -41,6 +41,7 @@ from card_effects import (  # noqa: F401
 )
 from card_press import CARD_ANSWERABLE_HOURS
 from card_types import (
+    COMMENT_WINDOW_HOURS,
     NO_CURRENT_CLAIM,
     PairsUnread,
     PastApproved,
@@ -61,7 +62,7 @@ from card_types import (
 from pydantic import ValidationError
 
 from ohmyboring import config as omb_env
-from ohmyboring.adapters.engine import DrudgeClient
+from ohmyboring.adapters.engine import OWNER, DrudgeClient
 from ohmyboring.result import Err, Ok
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "memory"))
@@ -576,8 +577,17 @@ def _note_title(note: str) -> str:
 
 
 def _work_line(fields: dict[str, str]) -> str:
+    """`project · MM-DD · title`, the parts there are — a project or a day the title already
+    names (「… (ds-pilot, 2026-12-16)」) is not said a second time."""
     date = fields.get("date", "")
-    parts = (fields.get("project", ""), date[5:10] if len(date) >= 10 else date, fields.get("title", ""))
+    title = fields.get("title", "")
+    project = fields.get("project", "")
+    day = date[5:10] if len(date) >= 10 else date
+    parts = (
+        "" if project and project in title else project,
+        "" if day and day in title else day,
+        title,
+    )
     return " · ".join(part for part in parts if part)
 
 
@@ -621,7 +631,9 @@ def _proposal_day(at: str) -> str:
 
 
 def _held_repair_subjects() -> set[str]:
-    """Subjects the owner held or dropped on the repair lane within the 이레 window."""
+    """Subjects the owner held or dropped on the repair lane within the 이레 window — and the
+    ones the owner left a comment on: a comment is the owner's word on that group, so the same
+    group does not come back the next morning (C-CARD-POLISH1 W7)."""
     out: set[str] = set()
     for entry in _live_events("repair_reviewed", REVIEW_DEFER_WINDOW_HOURS):
         attributes = entry.get("attributes") or {}
@@ -630,6 +642,14 @@ def _held_repair_subjects() -> set[str]:
             raise ValueError(f"malformed repair_reviewed row: {entry!r}")
         # a concept row's hold must not hide a claim subject of the same spelling
         out.add(f"concept:{subject}" if attributes.get("kind") == "concept" else subject)
+    for entry in _live_events("card_comment", COMMENT_WINDOW_HOURS):
+        attributes = entry.get("attributes") or {}
+        if attributes.get("judge") != OWNER or attributes.get("lane") != "repair":
+            continue
+        subject = attributes.get("subject")
+        if not isinstance(subject, str) or not subject:
+            raise ValueError(f"malformed card_comment row: {entry!r}")
+        out.add(subject)
     return out
 
 

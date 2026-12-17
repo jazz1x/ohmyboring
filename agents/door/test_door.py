@@ -1986,6 +1986,60 @@ class SplitSubjectsGroupOrderTests(unittest.TestCase):
         subjects = [g["subject"] for g in door._group_split_subjects(rows)]
         self.assertEqual(subjects, ["mid", "zeta", "éclair"])
 
+    def test_a_group_is_named_by_its_most_used_spelling(self):
+        # C-CARD-POLISH1 W7: the most-used raw spelling, not the folded name; a tie keeps the folded name.
+        rows = [("Claude_MD", "a"), ("Claude_MD", "b"), ("Claude_MD", "c"), ("claude md", "d")]
+        self.assertEqual(door._group_split_subjects(rows)[0]["subject"], "Claude_MD")
+        # a tie: the folded name only when it is one of the leaders
+        tied = [("claude-md", "a"), ("claude md", "b"), ("Claude_MD", "c")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude-md")
+        # otherwise a spelling somebody writes: no space first, then the smallest by code point
+        tied = [("Claude_MD", "a"), ("claude md", "b")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "Claude_MD")
+        tied = [("sonnet 4.5", "a"), ("sonnet.4.5", "b"), ("sonnet_4_5", "c")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "sonnet.4.5")
+        tied = [("x y", "a"), ("x  y", "b")]  # every spelling has a space: the smallest
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "x  y")
+
+    def test_the_changing_counts_leave_out_what_is_already_the_name(self):
+        rows = [
+            ("claude.md", "n1"),
+            ("claude.md", "n2"),
+            ("claude.md", "n3"),
+            ("claude-md", "n3"),
+            ("claude md", "n4"),
+            ("claude md", "n4"),
+        ]
+        group = door._group_split_subjects(rows)[0]
+        self.assertEqual((group["subject"], group["rows"], group["notes"]), ("claude.md", 6, 4))
+        self.assertEqual((group["change_rows"], group["change_notes"]), (3, 2))
+
+    def test_the_remaining_count_folds_the_groups_name(self):
+        rows = [("Claude_MD", "a"), ("claude md", "b"), ("other", "c")]
+        self.assertEqual(door._count_variants(rows, "Claude_MD"), 2)
+
+    def test_a_dot_counts_like_a_dash_an_underscore_and_a_space(self):
+        # C-CARD-POLISH1 W7 (owner 12-17): one group, named by the most-used spelling.
+        rows = [
+            ("claude.md", "a"),
+            ("claude.md", "b"),
+            ("claude.md", "c"),
+            ("claude md", "d"),
+            ("claude md", "e"),
+            ("claude-md", "f"),
+        ]
+        groups = door._group_split_subjects(rows)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["subject"], "claude.md")
+        self.assertEqual(groups[0]["variants"], ["claude md", "claude-md", "claude.md"])
+        self.assertEqual((groups[0]["rows"], groups[0]["notes"]), (6, 6))
+        self.assertEqual(door._count_variants(rows, "claude.md"), 3)
+        self.assertEqual(door._count_variants([("claude.md", "a")], "claude.md"), 1)
+        tied = [("claude.md", "a"), ("claude md", "b")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude.md")
+        self.assertEqual(door._group_split_subjects([("claude.md", "a"), ("claude.md", "b")]), [])
+        self.assertEqual(door._canon_py("claude.md"), "claude.md", "the claim slot's canon keeps its dot")
+
 
 class SplitSubjectsGetRouteTests(unittest.TestCase):
     """GET /repairs/split-subjects through the real door app — stub rows, no DB (AC2).
@@ -2143,6 +2197,9 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
             def execute(self_c, sql, params):
                 if sql is door._OWNER_NOTES_SQL:
                     self_c._fetched = [(p,) for p in params[0] if p in owner_notes]
+                elif sql is door._SPLIT_ALIAS_SQL:
+                    order.append("alias")
+                    touched["alias"] = tuple(params)
                 elif sql is door._SPLIT_DELETE_SQL:
                     order.append("delete")
                     touched["delete"] = list(params[1])
@@ -2233,8 +2290,12 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
 
         for token in (None, "wrong"):
             self._fetch_calls = 0
+            self.touched.pop("alias", None)
             status, body, _ = self._post("foodspring-front", token)
             self.assertEqual(status, 202)
+            # the alias is global: with an owner note held back, writing it would carry the new
+            # spelling to that note on its next read, past the owner-held rule
+            self.assertNotIn("alias", self.touched, f"token={token}")
             out = json.loads(body)
             self.assertEqual(self.touched["delete"], ["/b.md"], f"token={token}")
             self.assertEqual(self.touched["update"], ["/b.md"], f"token={token}")
@@ -2249,6 +2310,11 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
             self.touched["delete"], ["/a.md", "/b.md"], "control: the owner token merges owner rows"
         )
         self.assertEqual(json.loads(body)["owner_held"], [])
+        self.assertEqual(
+            self.touched["alias"],
+            ("foodspring-front", "foodspring-front"),
+            "control: the owner's merge writes it",
+        )
 
     def test_unknown_subject_and_answer_before_reread(self):
         # (a) unknown canon form — 404, nothing was touched
@@ -2263,7 +2329,9 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
         self._fetch_calls = 0
         status, body, _ = self._post("foodspring-front")
         self.assertEqual(status, 202)
-        self.assertEqual(self.order, ["delete", "update", "commit", "reread-started"])
+        # the merge's decision is written before the rows go, in the same transaction
+        self.assertEqual(self.order, ["alias", "delete", "update", "commit", "reread-started"])
+        self.assertEqual(self.touched["alias"], ("foodspring-front", "foodspring-front"))
         out = json.loads(body)
         self.assertEqual(out["deleted_rows"], 2)
         self.assertEqual(out["reread_notes"], 2)
@@ -2271,6 +2339,37 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
         self.assertEqual(out["sync"], "started")
         self.assertEqual(self.touched["delete"], ["/a.md", "/b.md"])
         self.assertEqual(out["owner_held"], [])
+
+    def test_the_merge_goes_into_the_spelling_the_group_is_named_by(self):
+        # C-CARD-POLISH1 W7 (owner 12-17): claude.md · claude-md · claude md are one group named
+        # (and merged into) the most-used spelling — what the card says is what is written.
+        self._before_rows = [
+            ("claude.md", "/a.md"),
+            ("claude.md", "/b.md"),
+            ("claude-md", "/c.md"),
+            ("claude md", "/d.md"),
+        ]
+        status, _, _ = self._post("claude.md")
+        self.assertEqual(status, 202)
+        self.assertEqual(self.touched["alias"], ("claude-md", "claude.md"))
+        self.assertEqual(self.touched["delete"], ["/a.md", "/b.md", "/c.md", "/d.md"])
+
+        self._fetch_calls = 0
+        status, _, _ = self._post("claude-md")  # a press posted under the group key still finds it
+        self.assertEqual(status, 202)
+        self.assertEqual(self.touched["alias"], ("claude-md", "claude.md"))
+
+        self._fetch_calls = 0
+        status, _, _ = self._post("claude md")  # any other spelling names nothing
+        self.assertEqual(status, 404)
+
+        # a tie where the folded name is nobody's spelling: merged into the dotted one; the
+        # folded name (an old button, a hold) still finds the group
+        self._before_rows = [("claude.md", "/a.md"), ("claude md", "/b.md")]
+        self._fetch_calls = 0
+        status, _, _ = self._post("claude-md")
+        self.assertEqual(status, 202)
+        self.assertEqual(self.touched["alias"], ("claude-md", "claude.md"))
 
     def test_the_card_row_rides_to_the_reread_and_a_malformed_one_is_a_400(self):
         row = {"channel": "C1", "card_ts": "1.0", "idx": 2}

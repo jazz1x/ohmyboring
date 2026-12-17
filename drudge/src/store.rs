@@ -577,6 +577,19 @@ impl DocLookup<'_> {
         }
     }
 
+    /// The spelling each of the group `keys` was merged into (`claim_subject_alias`); a key with
+    /// no merge behind it is absent.
+    pub(crate) async fn subject_aliases(
+        self,
+        c: &impl GenericClient,
+        keys: &[String],
+    ) -> Result<crate::ingest::SubjectAliases> {
+        match self {
+            Self::Pg => Store::subject_aliases_on(c, keys).await,
+            Self::Surreal(client) => client.subject_aliases(keys).await,
+        }
+    }
+
     /// `Store::owner_authored`.
     pub async fn owner_authored(
         self,
@@ -1533,6 +1546,14 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS sync_state (
                      key   text PRIMARY KEY,
                      value timestamptz NOT NULL
+                 );
+                 -- Name merges the owner approved (`POST /repairs/split-subjects`): the group's
+                 -- key (`ingest::group_key`) → the spelling it was merged into. Ingest writes a
+                 -- claim of that group under `representative`, so a reread does not undo the merge.
+                 CREATE TABLE IF NOT EXISTS claim_subject_alias (
+                     group_key      text PRIMARY KEY,
+                     representative text NOT NULL,
+                     merged_at      timestamptz NOT NULL DEFAULT now()
                  );
                  -- Last projected `relates_to` links per wiki note (src/dst = source_path), so the
                  -- periodic projection can tell which notes a change can reach (store/relates_projection.rs).
@@ -3600,7 +3621,7 @@ impl Store {
     async fn split_group_on(
         tx: &Transaction<'_>,
         subject: &str,
-    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    ) -> Result<Option<crate::split_subjects::Found>> {
         let rows = tx
             .query(crate::split_subjects::SUBJECTS_SQL, &[])
             .await
@@ -3646,11 +3667,16 @@ impl Store {
         // The first read only names the spellings to lock. The rows the merge acts on are read
         // again once the slots are held, on the same transaction: a row an ingest or a seal
         // committed in between is seen, and no other writer can change them until we commit.
-        let Some((spellings, _)) = Self::split_group_on(&tx, subject).await? else {
+        let Some(first) = Self::split_group_on(&tx, subject).await? else {
             return Ok(None);
         };
-        Self::lock_split_slots(&tx, &spellings).await?;
-        let Some((variants, notes)) = Self::split_group_on(&tx, subject).await? else {
+        Self::lock_split_slots(&tx, &first.variants).await?;
+        let Some(crate::split_subjects::Found {
+            representative,
+            variants,
+            notes,
+        }) = Self::split_group_on(&tx, subject).await?
+        else {
             return Ok(None);
         };
         let owner_held = match standing {
@@ -3661,6 +3687,18 @@ impl Store {
             .into_iter()
             .filter(|path| !owner_held.contains(path))
             .collect();
+        // The decision is written before the rows go: the reread the blanked sha brings back
+        // writes the group under `representative`, whatever spelling its note carries. The alias
+        // is global, so a merge that left an owner-written note as it is writes none — else that
+        // note's next read would take the new spelling past the owner-held rule.
+        if owner_held.is_empty() {
+            tx.execute(
+                crate::split_subjects::ALIAS_UPSERT_SQL,
+                &[&crate::ingest::group_key(&representative), &representative],
+            )
+            .await
+            .context("write the merge's subject alias")?;
+        }
         let deleted_rows = tx
             .execute(crate::split_subjects::DELETE_SQL, &[&variants, &touched])
             .await
@@ -4386,6 +4424,21 @@ impl Store {
     /// (`conn.transaction()`) and passes the handle to the `&Transaction` functions below.
     pub async fn conn(&self) -> Result<deadpool_postgres::Object> {
         self.db().await
+    }
+
+    /// `DocLookup::subject_aliases` on pgvector.
+    pub(crate) async fn subject_aliases_on(
+        c: &impl GenericClient,
+        keys: &[String],
+    ) -> Result<crate::ingest::SubjectAliases> {
+        let rows = c
+            .query(crate::split_subjects::ALIAS_SELECT_SQL, &[&keys])
+            .await
+            .context("read subject aliases")?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect())
     }
 
     /// Which of `paths` the owner wrote (`document.author = 'owner'`).

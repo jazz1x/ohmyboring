@@ -275,20 +275,34 @@ fn frontmatter_fields(text: &str) -> BTreeMap<String, String> {
     fields
 }
 
-/// `_work_line(fields)`: `project · MM-DD · title`, the parts there are.
+/// `_work_line(fields)`: `project · MM-DD · title`, the parts there are — a project or a day the
+/// title already names is not said a second time.
 fn work_line(fields: &BTreeMap<String, String>) -> String {
     let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
     let date = get("date");
-    let day = if date.chars().count() >= 10 {
+    let title = get("title");
+    let project = get("project");
+    let day: String = if date.chars().count() >= 10 {
         date.chars().skip(5).take(5).collect()
     } else {
         date
     };
-    [get("project"), day, get("title")]
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    let unless_in_title = |part: String| {
+        if !part.is_empty() && title.contains(&part) {
+            String::new()
+        } else {
+            part
+        }
+    };
+    [
+        unless_in_title(project),
+        unless_in_title(day),
+        title.clone(),
+    ]
+    .into_iter()
+    .filter(|p| !p.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// `f.read(4096)` in text mode with `errors="replace"`: the first 4096 characters, newlines
@@ -474,6 +488,23 @@ mod tests {
         assert_eq!(work_line(&fields), "alpha · 10-05");
         fields.insert("title".to_owned(), "배포".to_owned());
         assert_eq!(work_line(&fields), "alpha · 10-05 · 배포");
+    }
+
+    #[test]
+    fn a_project_and_a_day_the_title_already_names_are_not_said_twice() {
+        let mut fields = BTreeMap::new();
+        fields.insert("project".to_owned(), "ds-pilot".to_owned());
+        fields.insert("date".to_owned(), "2026-12-16T09:00:00".to_owned());
+        fields.insert(
+            "title".to_owned(),
+            "[FEDEV-1301] 시계 표시 정리 (ds-pilot, 2026-12-16)".to_owned(),
+        );
+        assert_eq!(
+            work_line(&fields),
+            "[FEDEV-1301] 시계 표시 정리 (ds-pilot, 2026-12-16)"
+        );
+        fields.insert("title".to_owned(), "정리 (ds-pilot)".to_owned());
+        assert_eq!(work_line(&fields), "12-16 · 정리 (ds-pilot)");
     }
 
     #[test]

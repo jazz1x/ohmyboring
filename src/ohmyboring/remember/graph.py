@@ -69,6 +69,12 @@ def canon(text: str) -> str:
     return "".join(out)
 
 
+def group_key(text: str) -> str:
+    """이름 맞추기 묶음의 키 — 점도 `-`·`_`·공백처럼 센 canon (ingest.rs group_key).
+    묶음 짓기에만 쓴다. claim 슬롯(잠금 순서·봉인)은 그냥 canon 이다."""
+    return canon(text.replace(".", "-"))
+
+
 #: Rust 의 char::is_whitespace(White_Space 코드포인트)를 풀어 쓴 클래스 — `\s` 는 서버 로캘을 따른다.
 _CANON_SEP = r"[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000_-]+"
 

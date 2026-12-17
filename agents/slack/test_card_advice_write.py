@@ -152,6 +152,25 @@ class ReviseTests(unittest.TestCase):
         self.assertEqual(prompt.count("목표:"), 1)
         self.assertEqual(prompt.count("선:"), 1)
 
+    def test_the_rewrite_prompt_explains_a_name_and_ends_proposals_one_way(self):
+        """Card polish W1: the line says explain a name (not erase it into a vague noun), and
+        both rewrite and first-write prompts carry the one proposal ending 「~하십시오」."""
+        invoke = Invoker(
+            _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        )
+        aw.revise(_proposal(), invoke, "ko")
+        prompt = invoke.prompts[0]
+        self.assertIn("풀어서 한 문장 안에 쓴다", prompt)
+        self.assertIn("「~하십시오」 한 가지로 맺고", prompt)
+        self.assertIn("「~하겠습니다」", prompt)
+
+    def test_the_first_write_prompt_has_the_ending_and_the_already_done_rule(self):
+        import card_advice as ca
+
+        prompt = ca.build_advice_prompt("주어", "risks", [], "ko")
+        self.assertIn("「~하십시오」 한 가지로 맺고", prompt)
+        self.assertIn("이미 끝난 일을 적은 것이거나", prompt)
+
 
 def _entry(proposal: cc.Proposal, **over) -> dict:
     fields = aw.event_fields(proposal, day=DAY, run="2026-10-19T07:40:00+00:00", rank=0, revise="rewritten")

@@ -177,6 +177,10 @@ pub struct Repair {
     pub variants: Vec<String>,
     pub rows: i64,
     pub notes: i64,
+    /// What the merge changes (rows, notes not already spelled as `subject`); `None` from an
+    /// older engine, and the card then says no count.
+    pub change_rows: Option<i64>,
+    pub change_notes: Option<i64>,
     pub judgment: Option<RepairJudgment>,
     pub kind: RepairKind,
 }
@@ -202,6 +206,8 @@ impl Repair {
             ("variants", strings(&self.variants)),
             ("rows", J::Int(self.rows)),
             ("notes", J::Int(self.notes)),
+            ("change_rows", self.change_rows.map_or(J::Null, J::Int)),
+            ("change_notes", self.change_notes.map_or(J::Null, J::Int)),
             ("judgment", judgment),
             ("kind", J::str(self.kind.name())),
         ])

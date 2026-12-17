@@ -37,6 +37,12 @@ class SlugCanonTests(unittest.TestCase):
         self.assertEqual(graph.canon("배포 절차"), "배포-절차")
         self.assertEqual(graph.canon("-edge-"), "edge")
 
+    def test_group_key_counts_a_dot_like_the_other_separators_and_canon_does_not(self):
+        # 이름 맞추기 묶음 키 — ingest.rs group_key. claim 슬롯의 canon 은 점을 그대로 둔다.
+        for spelling in ("claude.md", "claude-md", "claude md", "Claude_MD"):
+            self.assertEqual(graph.group_key(spelling), "claude-md", spelling)
+        self.assertEqual(graph.canon("claude.md"), "claude.md")
+
     def test_han_filters_chinese_not_korean(self):
         # 모형이 중국어로 새어 나간 것만 걸러낸다 — 한글은 한자가 아니다(ingest.rs:317-321).
         self.assertTrue(graph.has_han("概念"))

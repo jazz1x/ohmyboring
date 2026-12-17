@@ -13,6 +13,7 @@ use super::py::{Exc, Py};
 use super::pyd::{self, FieldError};
 use super::review::REVIEW_DEFER_WINDOW_HOURS;
 use super::types::{Repair, RepairJudgment, RepairKind};
+use crate::ingest::group_key;
 use crate::verdict_window::py_repr;
 use std::collections::{BTreeMap, HashSet};
 
@@ -20,6 +21,8 @@ use std::collections::{BTreeMap, HashSet};
 pub const REPAIRS_LIMIT: usize = 3;
 /// How many groups it asks the door for: the door's own ceiling, judged and filtered afterwards.
 const REPAIRS_SCAN_LIMIT: i64 = 50;
+/// `card_types.COMMENT_WINDOW_HOURS`: how far back the owner's comment still rests its group.
+const COMMENT_WINDOW_HOURS: i64 = 168;
 /// How far back a judgment is still read — thirty days.
 const JUDGED_WINDOW_HOURS: i64 = 24 * 30;
 /// `card_types.REPAIR_JUDGE_VERDICTS`.
@@ -63,6 +66,35 @@ async fn held(door: &Door) -> Result<HashSet<String>, Stop> {
         } else {
             subject.clone()
         });
+    }
+    // the owner's comment on a repair row rests its group too (C-CARD-POLISH1 W7)
+    for entry in door
+        .events("card_comment", COMMENT_WINDOW_HOURS)
+        .await?
+        .iterate()
+        .map_err(Exc::crash)?
+    {
+        let attrs = attributes(&entry).map_err(Exc::crash)?;
+        let text_of = |name: &str| -> Result<Option<String>, Stop> {
+            Ok(attrs
+                .get(name)
+                .map_err(Exc::crash)?
+                .and_then(Py::as_str)
+                .map(str::to_owned))
+        };
+        if text_of("judge")?.as_deref() != Some("owner")
+            || text_of("lane")?.as_deref() != Some("repair")
+        {
+            continue;
+        }
+        let subject = attrs.get("subject").map_err(Exc::crash)?;
+        let Some(Py::Str(subject)) = subject.filter(|s| s.truthy()) else {
+            return Err(Stop::Refused(format!(
+                "malformed card_comment row: {}",
+                entry.repr()
+            )));
+        };
+        out.insert(subject.clone());
     }
     Ok(out)
 }
@@ -227,6 +259,22 @@ fn repair_of(
     let notes = field(group, "notes", &kwargs, &mut errors, |loc, v| {
         pyd::int_lax(loc, v).map_err(|e| vec![e])
     })?;
+    // `int | None = None`: absent or null is None. A malformed value's error text is this
+    // port's own (pydantic's union reports two lines); no parity case feeds one.
+    let mut optional_int = |name: &str| -> Result<Option<i64>, Stop> {
+        match group.get(name).map_err(Exc::crash)? {
+            None | Some(Py::None) => Ok(None),
+            Some(v) => match pyd::int_lax(&[name.to_owned()], v) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) => {
+                    errors.push(e);
+                    Ok(None)
+                }
+            },
+        }
+    };
+    let change_rows = optional_int("change_rows")?;
+    let change_notes = optional_int("change_notes")?;
     let given = match (kind, group.get("kind").map_err(Exc::crash)?) {
         (RepairKind::Subject, Some(v)) => {
             match pyd::literal(&["kind".to_owned()], v, &["subject", "concept"]) {
@@ -256,6 +304,8 @@ fn repair_of(
         variants,
         rows,
         notes,
+        change_rows,
+        change_notes,
         judgment: judgment.cloned(),
         kind,
     })
@@ -321,6 +371,7 @@ fn count(payload: &Py, key: &str) -> Result<i64, Stop> {
 /// merged rows.
 pub async fn read(door: &Door) -> Result<Lane, Stop> {
     let held = held(door).await?;
+    let held_folded: HashSet<String> = held.iter().map(|s| group_key(s)).collect();
     let split = door
         .json(&format!(
             "/repairs/split-subjects?limit={REPAIRS_SCAN_LIMIT}"
@@ -356,7 +407,11 @@ pub async fn read(door: &Door) -> Result<Lane, Stop> {
         }
         let subject = group.item("subject").map_err(Exc::crash)?;
         subject.hashable().map_err(Exc::crash)?;
-        if subject.as_str().is_some_and(|s| held.contains(s)) {
+        // the group's name is its most-used spelling, which moves: a hold or comment matches by fold
+        if subject
+            .as_str()
+            .is_some_and(|s| held.contains(s) || held_folded.contains(&group_key(s)))
+        {
             continue;
         }
         let variants = group.item("variants").map_err(Exc::crash)?;

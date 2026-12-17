@@ -32,10 +32,12 @@ pub enum Outcome {
     Failed { error: Value },
 }
 
-/// Distinct spellings that still normalize to `target`.
+/// Distinct spellings still in `target`'s group (the group's name may be its most-used raw
+/// spelling, so the target is keyed too; a dot counts like `-`).
 pub fn count_variants(rows: &[(String, String)], target: &str) -> usize {
+    let target = crate::ingest::group_key(target);
     rows.iter()
-        .filter(|(spelling, _)| crate::ingest::canon(spelling) == target)
+        .filter(|(spelling, _)| crate::ingest::group_key(spelling) == target)
         .map(|(spelling, _)| spelling.as_str())
         .collect::<BTreeSet<_>>()
         .len()
@@ -122,6 +124,28 @@ mod tests {
             .iter()
             .map(|s| ((*s).to_owned(), "/a.md".to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn the_recount_folds_a_group_named_by_its_most_used_spelling() {
+        let rows = vec![
+            ("Claude_MD".to_owned(), "/a.md".to_owned()),
+            ("claude md".to_owned(), "/b.md".to_owned()),
+            ("other".to_owned(), "/c.md".to_owned()),
+        ];
+        assert_eq!(count_variants(&rows, "Claude_MD"), 2);
+        assert_eq!(count_variants(&rows, "claude-md"), 2);
+    }
+
+    #[test]
+    fn the_recount_counts_a_dotted_spelling_in_the_group() {
+        let rows = vec![
+            ("claude.md".to_owned(), "/a.md".to_owned()),
+            ("claude-md".to_owned(), "/b.md".to_owned()),
+            ("claude md".to_owned(), "/c.md".to_owned()),
+        ];
+        assert_eq!(count_variants(&rows, "claude.md"), 3);
+        assert_eq!(count_variants(&rows[..1], "claude.md"), 1);
     }
 
     #[test]

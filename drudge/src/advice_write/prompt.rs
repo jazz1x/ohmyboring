@@ -16,7 +16,13 @@ use crate::verdict_window::py_repr;
 /// The advice step's own answer language lines, `ADVICE_LANG_INSTRUCTION`.
 pub fn lang_instruction(lang: &str) -> &'static str {
     match lang {
-        "ko" => "bottleneck 과 advice 는 반드시 한국어 문장으로 써라.",
+        "ko" => {
+            "bottleneck 과 advice 는 반드시 한국어 문장으로 써라. \
+             advice 는 소유자에게 권하는 말이므로 끝을 「~하십시오」 한 가지로 맺고, \
+             봇이 약속하는 「~하겠습니다」나 「~해 주세요」「~할 것」으로 끝내지 마라. \
+             bottleneck 은 지금의 상태를 적은 문장이므로 「~입니다」「~없습니다」처럼 문장으로 맺고 \
+             「~됨」「~함」으로 끝내지 마라."
+        }
         "ja" => "bottleneck と advice は必ず日本語の文で書け。",
         _ => "Write bottleneck and advice as English sentences.",
     }
@@ -226,6 +232,8 @@ pub fn build_prompt(
          - note 는 \"노트 경로: \" 뒤에 오는 문자열 그대로다. 대괄호나 다른 기호를 붙이지 마라. \
          예: 노트 경로: /vault/wiki/wiki-0900.md 이면 \"note\": \"/vault/wiki/wiki-0900.md\" 다.\n\
          - 근거가 하나도 검증되지 않을 것 같으면 처음부터 not_worth 를 골라라.\n\
+         - 인용한 기록이 이미 끝난 일을 적은 것이거나, 지금은 풀렸을 수 있는 옛 지시(예: 잠깐 멈추라는 말)이면 \
+         오늘 할 일로 올리지 말고 not_worth 를 골라라.\n\
          - {}\n",
         py_repr(subject),
         decisions_section(decision_lines),

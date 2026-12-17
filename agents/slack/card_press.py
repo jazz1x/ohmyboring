@@ -147,7 +147,7 @@ def parse_press(payload: dict, owner_id: str | None, row: dict | None = None) ->
     if choice not in _LANE_CHOICES[lane]:
         return Rejected(reason=f"{lane} lane has no {choice}")
     if value.get("sample") is not None and (lane != "review" or choice not in _SAMPLE_CHOICES):
-        # 확인 표본 줄의 버튼은 맞아요/아니에요뿐 — 맡길게요·보류는 오너 표본이 아니다
+        # 확인 표본 줄의 버튼은 채택/거절뿐 — 맡길게요·보류는 오너 표본이 아니다
         return Rejected(reason=f"sample row has no {choice}")
     if lane in _NOTE_LANES:
         note = value.get("note")

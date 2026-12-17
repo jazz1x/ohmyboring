@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 use super::claim_reads::epoch_micros;
 use super::reads::en_us_order;
 use super::{KEY_SEP, RpcReply, SurrealClient, claim_key, floats, rejection, text, texts};
-use crate::ingest::canon;
-use crate::split_subjects::{Merged, find_group};
+use crate::ingest::{canon, group_key};
+use crate::split_subjects::{Found, Merged, find_group};
 
 /// Whole-transaction resends before a conflict goes up as an error. A conflict means another
 /// transaction committed a write to the same guard between this one's snapshot and its COMMIT, so
@@ -412,12 +412,15 @@ pub(super) fn delete_claims_sql(path: &str) -> String {
 }
 
 fn split_sql(
+    representative: &str,
     variants: &[String],
     notes: &[String],
     expected: &[String],
     planned: &[(String, String)],
     standing: SplitStanding,
 ) -> String {
+    let key = text(&group_key(representative));
+    let representative = text(representative);
     let guards = guards_let(planned.iter().map(|(s, p)| (s.as_str(), p.as_str())));
     let planned = pairs_literal(planned);
     let owner = match standing {
@@ -438,6 +441,7 @@ fn split_sql(
          {SLOTS_UNCHANGED}
          {BUMP_GUARDS}
          {owner}
+         IF array::len($owner) = 0 {{ UPSERT type::record('subject_alias', {key}) SET group_key = {key}, representative = {representative}; }};
          LET $touched = array::complement({notes}, $owner);
          LET $gone = SELECT VALUE cid FROM claim_row WHERE subject INSIDE {v} AND source_path INSIDE $touched AND superseded_us = NONE;
          FOR $c IN $gone {{ UPSERT type::record('claim_gone', $c) SET cid = $c, via = 'surreal'; }};
@@ -474,6 +478,12 @@ struct KindRow {
 }
 
 #[derive(Deserialize)]
+struct AliasRow {
+    group_key: String,
+    representative: String,
+}
+
+#[derive(Deserialize)]
 struct PairRow {
     subject: String,
     predicate: String,
@@ -493,7 +503,8 @@ impl SurrealClient {
                      DEFINE FIELD IF NOT EXISTS embedding ON claim_row TYPE option<array<float>>;
                      DEFINE FIELD IF NOT EXISTS via ON document TYPE option<string>;
                      DEFINE FIELD IF NOT EXISTS ingested_us ON document TYPE option<int>;
-                     DEFINE TABLE IF NOT EXISTS claim_gone SCHEMALESS;",
+                     DEFINE TABLE IF NOT EXISTS claim_gone SCHEMALESS;
+                     DEFINE TABLE IF NOT EXISTS subject_alias SCHEMALESS;",
                 )
                 .await
                 .map(drop)
@@ -701,7 +712,11 @@ impl SurrealClient {
             .collect();
         match find_group(&pairs, subject) {
             None => Ok(Attempt::Done(None)),
-            Some((variants, notes)) => {
+            Some(Found {
+                representative,
+                variants,
+                notes,
+            }) => {
                 let expected: Vec<String> = live
                     .iter()
                     .filter(|r| variants.contains(&r.subject))
@@ -717,7 +732,14 @@ impl SurrealClient {
                     .into_iter()
                     .map(|r| (r.subject, r.predicate))
                     .collect();
-                let sql = split_sql(&variants, &notes, &expected, &planned, standing);
+                let sql = split_sql(
+                    &representative,
+                    &variants,
+                    &notes,
+                    &expected,
+                    &planned,
+                    standing,
+                );
                 Ok(match self.tx_once(&sql).await? {
                     Attempt::Done(answers) => {
                         let answer: SplitAnswer = serde_json::from_value(
@@ -739,6 +761,25 @@ impl SurrealClient {
                 })
             }
         }
+    }
+
+    /// `DocLookup::subject_aliases`: the spelling each of the group `keys` was merged into
+    /// (`subject_alias`, written by `split_sql`); a key with no merge behind it is absent.
+    ///
+    /// # Errors
+    /// The read failed.
+    pub async fn subject_aliases(&self, keys: &[String]) -> Result<crate::ingest::SubjectAliases> {
+        self.ensure_via_field().await?;
+        let query = format!(
+            "SELECT group_key, representative FROM subject_alias WHERE group_key INSIDE {};",
+            texts(keys)
+        );
+        let rows: Vec<AliasRow> =
+            super::first_statement(&query, self.rows::<AliasRow>(&query).await?)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.group_key, r.representative))
+            .collect())
     }
 
     /// `Store::claim_is_unchanged_on`: does the note's own latest row of this slot already say

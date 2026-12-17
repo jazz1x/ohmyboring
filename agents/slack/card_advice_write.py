@@ -105,7 +105,10 @@ def build_revise_prompt(bottleneck: str, advice: str, lang: str, flagged: list[s
     lines = [
         REVISE_HEAD,
         "목표: 처음 읽는 사람이 한 번에 이해한다.",
-        "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 쓰지 않는다.",
+        "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 그대로 쓰지 않는다. "
+        "지우고 얼버무리지 말고, 그것이 무엇인지 풀어서 한 문장 안에 쓴다 "
+        "(「부품」「구성 요소」 같은 뭉뚱그린 말로 바꾸지 않는다).",
+        "대괄호([ ])는 남기지 않는다.",
     ]
     if flagged:
         lines.append(f"앞서 고친 글에 이게 남았다: {', '.join(flagged)}")

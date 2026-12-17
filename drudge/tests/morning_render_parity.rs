@@ -483,6 +483,8 @@ fn scenes() -> Vec<Case> {
     cases.extend(score_scenes());
     cases.extend(posted_scenes());
     cases.extend(link_scenes());
+    cases.extend(quote_scenes());
+    cases.extend(polish_scenes());
     cases.extend(fit_scenes());
     cases.extend(door_scenes());
     cases
@@ -495,7 +497,7 @@ fn environment_scenes() -> Vec<Case> {
             vec![
                 Expect::Has("오늘 할 일"),
                 Expect::Has("배포 점검"),
-                Expect::Has("어제 합친 행 7"),
+                Expect::Has("어제 7건을 합쳤어요"),
                 Expect::LeftOut(0),
             ],
             |_| {},
@@ -595,7 +597,7 @@ fn empty_scenes() -> Vec<Case> {
         ),
         with(
             "only-merged-yesterday-shows-the-lanes",
-            vec![Expect::Has("어제 합친 행 5")],
+            vec![Expect::Has("어제 5건을 합쳤어요")],
             |c| {
                 empty(c);
                 put(
@@ -607,7 +609,7 @@ fn empty_scenes() -> Vec<Case> {
         ),
         with(
             "merged-zero-rows-is-not-absent",
-            vec![Expect::Has("어제 합친 행 0")],
+            vec![Expect::Has("어제 0건을 합쳤어요")],
             |c| {
                 empty(c);
                 put(
@@ -619,7 +621,7 @@ fn empty_scenes() -> Vec<Case> {
         ),
         with(
             "merged-entry-without-attributes-counts-zero",
-            vec![Expect::Has("어제 합친 행 0")],
+            vec![Expect::Has("어제 0건을 합쳤어요")],
             |c| {
                 empty(c);
                 put(
@@ -641,7 +643,7 @@ fn empty_scenes() -> Vec<Case> {
         ),
         with(
             "merged-deleted-rows-as-float",
-            vec![Expect::Has("어제 합친 행 7")],
+            vec![Expect::Has("어제 7건을 합쳤어요")],
             |c| {
                 put(
                     c,
@@ -663,7 +665,7 @@ fn empty_scenes() -> Vec<Case> {
         }),
         with(
             "repairs-total-only",
-            vec![Expect::Has("남은 묶음 9")],
+            vec![Expect::Has("철자가 갈린 이름 9개가 남았어요")],
             |c| {
                 empty(c);
                 c.split = json!({"groups": [], "total_groups": 9});
@@ -743,6 +745,157 @@ fn repair_scenes() -> Vec<Case> {
                 );
             },
         ),
+        // C-CARD-POLISH1 W7: the owner's comment on a repair row rests the group too.
+        with(
+            "polish-an-owner-comment-rests-the-group",
+            vec![Expect::Lacks("배포점검")],
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"judge": "owner", "lane": "repair", "subject": "배포 점검",
+                            "text": "합치지 마세요"}),
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-comment-from-another-hand-or-lane-does-not-rest-the-group",
+            vec![Expect::Has("배포점검")],
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![
+                        ev(
+                            TODAY_AT,
+                            &json!({"judge": "agent:x", "lane": "repair", "subject": "배포 점검",
+                                "text": "x"}),
+                        ),
+                        ev(
+                            TODAY_AT,
+                            &json!({"judge": "owner", "lane": "review", "subject": "배포 점검",
+                                "text": "x"}),
+                        ),
+                    ],
+                );
+            },
+        ),
+        dies(
+            "polish-a-repair-comment-without-a-subject",
+            Crash::Same,
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"judge": "owner", "lane": "repair", "text": "x"}),
+                    )],
+                );
+            },
+        ),
+        // the group is named by its most-used spelling; a hold written under the folded name
+        // still rests it, and without a hold the row is named by that spelling.
+        with(
+            "polish-a-group-named-by-its-spelling-shows-that-spelling",
+            vec![Expect::Has("`Deploy_Check`")],
+            |c| {
+                c.split = json!({"groups": [group("Deploy_Check", &["Deploy_Check", "deploy check"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Deploy_Check",
+                        &["Deploy_Check", "deploy check"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-hold-under-the-folded-name-rests-the-group",
+            vec![Expect::Lacks("Deploy_Check")],
+            |c| {
+                c.split = json!({"groups": [group("Deploy_Check", &["Deploy_Check", "deploy check"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Deploy_Check",
+                        &["Deploy_Check", "deploy check"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "deploy-check"}))],
+                );
+            },
+        ),
+        // C-CARD-POLISH1 W7 (owner 12-17): a dot counts like `-`, `_` and a space, so the three
+        // spellings are one group named by the most-used one, and the merge writes that spelling.
+        with(
+            "polish-a-dotted-group-says-the-spelling-it-merges-into",
+            vec![Expect::Has("`claude.md`"), Expect::Has("`claude md`")],
+            |c| {
+                c.split = json!({"groups": [group("claude.md", &["claude md", "claude-md", "claude.md"], 9, 3)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-hold-under-the-dashed-name-rests-the-dotted-group",
+            vec![Expect::Lacks("claude.md")],
+            |c| {
+                c.split = json!({"groups": [group("claude.md", &["claude md", "claude-md", "claude.md"], 9, 3)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "claude-md"}))],
+                );
+            },
+        ),
+        with(
+            "polish-the-spelling-that-changes-is-never-the-one-merged-into",
+            vec![Expect::Has("`claude md`")],
+            |c| {
+                c.split = json!({"groups": [group("Claude_MD", &["Claude_MD", "claude md"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Claude_MD",
+                        &["Claude_MD", "claude md"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
         with(
             "held-concept-is-skipped",
             vec![Expect::Lacks("deploying")],
@@ -787,7 +940,7 @@ fn repair_scenes() -> Vec<Case> {
         ),
         with(
             "merged-yesterday-present",
-            vec![Expect::Has("어제 합친 행 7")],
+            vec![Expect::Has("어제 7건을 합쳤어요")],
             |_| {},
         ),
         with(
@@ -874,7 +1027,7 @@ fn repair_scenes() -> Vec<Case> {
             vec![Expect::Has("1,234,567")],
             |c| {
                 c.split = json!({"groups": [
-                    {"subject": "배포 점검", "variants": ["배포 점검", "배포점검"], "rows": "1234567", "notes": 5.0, "extra": [1]}],
+                    {"subject": "배포 점검", "variants": ["배포 점검", "배포점검"], "rows": "7654321", "notes": 9.0, "change_rows": "1234567", "change_notes": 5.0, "extra": [1]}],
                     "total_groups": 1});
             },
         ),
@@ -1103,7 +1256,10 @@ fn review_scenes() -> Vec<Case> {
         ),
         with(
             "review-grouped-sessions-share-one-row",
-            vec![Expect::Has("wiki-00000000101")],
+            vec![
+                Expect::Has("노트: *첫째 노트*"),
+                Expect::Lacks("wiki-00000000101"),
+            ],
             |_| {},
         ),
         with(
@@ -1222,7 +1378,11 @@ fn review_scenes() -> Vec<Case> {
         }),
         with(
             "review-note-with-a-short-wiki-number-is-padded",
-            vec![Expect::Has("wiki-00000000101")],
+            // the padded number finds the note's title; the number itself is not on the card
+            vec![
+                Expect::Has("노트: *첫째 노트*"),
+                Expect::Lacks("wiki-00000000101"),
+            ],
             |c| {
                 put(
                     c,
@@ -1771,7 +1931,7 @@ fn score_scenes() -> Vec<Case> {
         }),
         with(
             "score-a-press-naming-one-session-in-a-list-counts",
-            vec![Expect::Has("표본 부족 3/20")],
+            vec![Expect::Has("아직 건수가 모자라요 (3/20)")],
             |c| {
                 put(
                     c,
@@ -2090,8 +2250,10 @@ fn posted_scenes() -> Vec<Case> {
         with(
             "posted-rows-come-back-in-idx-order",
             vec![
-                Expect::Has("`wiki-0100` · 1/2"),
-                Expect::Has("`wiki-0200` · 2/2"),
+                Expect::Has("*위험* · alpha · 1/2"),
+                Expect::Has("*위험* · 2/2"),
+                Expect::Lacks("`wiki-0100`"),
+                Expect::Lacks("`wiki-0200`"),
             ],
             |c| {
                 put(
@@ -2161,8 +2323,8 @@ fn posted_scenes() -> Vec<Case> {
         with(
             "posted-kst-midnight-edges",
             vec![
-                Expect::Has("`wiki-0300` · 1/1"),
-                Expect::Lacks("`wiki-0100` ·"),
+                Expect::Has("note\\\":\\\"wiki-0300\\\""),
+                Expect::Lacks("note\\\":\\\"wiki-0100\\\""),
             ],
             |c| {
                 put(
@@ -2401,6 +2563,306 @@ fn posted_scenes() -> Vec<Case> {
     ]
 }
 
+/// One posted proposal whose cited quote is `quote`.
+fn quoted(quote: &str) -> Value {
+    let mut row = posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT);
+    row["attributes"]["evidence"][0]["quote"] = json!(quote);
+    row
+}
+
+/// C-CARD-POLISH1 W2: a long quote is cut on a sentence or a word, never mid-word.
+fn quote_scenes() -> Vec<Case> {
+    vec![
+        with(
+            "polish-quote-cut-on-a-sentence",
+            vec![
+                Expect::Has("되풀이되었다."),
+                Expect::Lacks("그래서 다음 배포부터는"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted(
+                        "배포 전에 점검표를 훑지 않아 사고가 두 번 났고 같은 실수가 석 달 동안 세 번이나 되풀이되었다. \
+                         그래서 다음 배포부터는 점검표를 소리 내어 읽고 나서 시작하기로 팀이 합의했다.",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-quote-cut-on-a-word",
+            vec![Expect::Has("절대 경로로…"), Expect::Lacks("고정한다")],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted(
+                        "CARGO_TARGET_DIR 가 상대 경로면 워크트리마다 다른 폴더를 가리켜서 빌드가 매번 처음부터 다시 돌고 \
+                         디스크도 같이 불어난다 그래서 절대 경로로 고정한다",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-quote-stored-cut-off",
+            vec![Expect::Has("끝에 합친…")],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted("여러 PR 을 연달아 머지하면, 끝에 합친")],
+                );
+            },
+        ),
+    ]
+}
+
+/// One claim-subject repair row whose first spelling and name end in the given sounds; the card
+/// must pick 이라고/라고 and 으로/로 from them.
+fn particle_scene(
+    name: &str,
+    subject: &'static str,
+    first: &'static str,
+    changing: Option<(i64, i64)>,
+    has: Vec<&'static str>,
+) -> Case {
+    with(name, has.into_iter().map(Expect::Has).collect(), move |c| {
+        let mut g = group(subject, &[first, subject], 9, 2);
+        if let Some((rows, notes)) = changing {
+            g["change_rows"] = json!(rows);
+            g["change_notes"] = json!(notes);
+        }
+        c.split = json!({"groups": [g], "total_groups": 1});
+        put(
+            c,
+            "repair_judged",
+            vec![judged(subject, &[first, subject], "same_name")],
+        );
+    })
+}
+
+/// C-CARD-POLISH1 W3 · W4 · W5: no note number on the card, a 「근거」 link instead; the work line
+/// names a project and a day once; the guide lines are plain words.
+fn polish_scenes() -> Vec<Case> {
+    let obsidian = r#"{"note_lang": "ko", "card": {"note_links": {"obsidian": {"vault": "내 볼트", "folder": "wiki"}}}}"#;
+    vec![
+        // same meaning, same word: the accept / reject pair reads 채택 / 거절 on every lane
+        with(
+            "polish-the-same-meaning-wears-the-same-button-word",
+            vec![
+                Expect::Has("\"text\":\"채택\""),
+                Expect::Has("\"text\":\"거절\""),
+                Expect::Lacks("\"text\":\"실행\""),
+                Expect::Lacks("\"text\":\"맞아요\""),
+                Expect::Lacks("\"text\":\"아니에요\""),
+            ],
+            |_| {},
+        ),
+        // 「`변종` → `대표`」: no particle after a name, so no name is read by a rule that gets
+        // English wrong (「oh-my-boring 로」); the counts are what changes.
+        particle_scene(
+            "polish-an-english-name-takes-no-particle",
+            "oh-my-boring",
+            "Oh My Boring",
+            Some((4, 2)),
+            vec![
+                "`Oh My Boring` → `oh-my-boring`",
+                "기록 4건(노트 2개)의 철자를 바꿉니다",
+            ],
+        ),
+        particle_scene(
+            "polish-a-korean-name-takes-no-particle",
+            "배포점",
+            "배포 점검",
+            Some((1_200, 7)),
+            vec![
+                "`배포 점검` → `배포점`",
+                "기록 1,200건(노트 7개)의 철자를 바꿉니다",
+            ],
+        ),
+        // an older engine sends no counts: the total would count rows that stay, so none is said
+        particle_scene(
+            "polish-an-older-engine-without-the-counts-says-no-count",
+            "deploy",
+            "Main-N",
+            None,
+            vec!["`Main-N` → `deploy`", "철자를 바꿉니다"],
+        ),
+        with(
+            "polish-a-group-with-many-spellings-lists-all-that-change",
+            vec![
+                Expect::Has("`claude md`, `claude-md` → `claude.md`"),
+                Expect::Has("기록 2건(노트 2개)의 철자를 바꿉니다"),
+                Expect::Lacks("158건"),
+            ],
+            |c| {
+                let mut g = group(
+                    "claude.md",
+                    &["claude md", "claude-md", "claude.md"],
+                    158,
+                    40,
+                );
+                g["change_rows"] = json!(2);
+                g["change_notes"] = json!(2);
+                c.split = json!({"groups": [g], "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
+        // the 7-day rest and the old button still find a group whose name is not the folded name
+        with(
+            "polish-a-hold-under-the-folded-name-rests-a-group-named-by-a-tie-leader",
+            vec![Expect::Lacks("Claude_MD")],
+            |c| {
+                let mut g = group("Claude_MD", &["Claude_MD", "claude md"], 2, 2);
+                g["change_rows"] = json!(1);
+                g["change_notes"] = json!(1);
+                c.split = json!({"groups": [g], "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Claude_MD",
+                        &["Claude_MD", "claude md"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "claude-md"}))],
+                );
+            },
+        ),
+        with(
+            "polish-evidence-is-a-link-when-a-note-link-is-configured",
+            vec![
+                Expect::Has("|근거> · 1/1"),
+                Expect::Has("\"type\":\"link\""),
+                Expect::Lacks("`wiki-0100`"),
+                Expect::Lacks("wiki-0100 L1"),
+            ],
+            |c| {
+                config(c, obsidian);
+                put(
+                    c,
+                    "card_proposal",
+                    vec![posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT)],
+                );
+            },
+        ),
+        with(
+            "polish-evidence-without-a-link-spells-no-number",
+            vec![
+                Expect::Has("근거 · 1번째 줄"),
+                Expect::Lacks("wiki-0100 L1"),
+                Expect::Lacks("`wiki-0100`"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT)],
+                );
+            },
+        ),
+        with(
+            "polish-a-replaced-note-says-so-without-its-number",
+            vec![
+                Expect::Has("더 새 노트로 대체됨"),
+                Expect::Lacks("wiki-0602"),
+            ],
+            |c| {
+                let mut row = posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT);
+                row["attributes"]["evidence"][0]["superseded_by"] = json!(["wiki-0602"]);
+                put(c, "card_proposal", vec![row]);
+            },
+        ),
+        with(
+            "polish-a-per-note-lead-in-is-taken-out-of-the-reason",
+            vec![
+                Expect::Has("근거: 「인계 노트대로 이어갑니다.」"),
+                Expect::Lacks("wiki-00000048617"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "verdict_proposed",
+                    vec![proposed(
+                        "pw-1",
+                        R1,
+                        "used",
+                        "Per wiki-00000048617 인계 노트대로 이어갑니다.",
+                        TODAY_AT,
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-reason-that-is-only-a-number-shows-no-quote",
+            vec![
+                Expect::Lacks("wiki-00000049012"),
+                Expect::Lacks("근거: 「근거 노트는"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "verdict_proposed",
+                    vec![proposed(
+                        "pw-2",
+                        R1,
+                        "used",
+                        "근거 노트는 wiki-00000049012 입니다.",
+                        TODAY_AT,
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-judgment-reason-that-is-only-a-number-keeps-the-verdict",
+            vec![
+                Expect::Has("*같은 이름*\\n이렇게 적혀 있어요"),
+                Expect::Lacks("wiki-00000049012"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "repair_judged",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"prompt_version": 2, "subject": "배포 점검",
+                            "variants": ["배포 점검", "배포점검"], "verdict": "same_name",
+                            "reason": "근거 노트는 wiki-00000049012 입니다."}),
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-work-line-names-the-project-and-day-once",
+            vec![
+                Expect::Has("작업: 배포 점검 정리 (alpha, 2026-10-05)"),
+                Expect::Lacks("alpha · 10-05 · 배포 점검 정리"),
+            ],
+            |c| {
+                for (path, text) in &mut c.notes {
+                    if path == "wiki/wiki-00000000900.md" {
+                        *text =
+                            session_note("s-1", "2026-10-05", "배포 점검 정리 (alpha, 2026-10-05)");
+                    }
+                }
+            },
+        ),
+    ]
+}
+
 fn link_scenes() -> Vec<Case> {
     vec![
         with(
@@ -2532,14 +2994,14 @@ fn door_scenes() -> Vec<Case> {
         }),
         with(
             "approved-note-gone-from-the-registers-counts-done",
-            vec![Expect::Has("지난 승인 1 · 했다 1 · 아직 0")],
+            vec![Expect::Has("지난번에 승인한 1건 · 끝남 1 · 아직 0")],
             |c| {
                 c.approved = vec![json!({"session": "s-9", "note": NOTE_B, "at": YESTERDAY_AT})];
             },
         ),
         with(
             "approved-note-still-in-the-registers-is-pending",
-            vec![Expect::Has("지난 승인 1 · 했다 0 · 아직 1")],
+            vec![Expect::Has("지난번에 승인한 1건 · 끝남 0 · 아직 1")],
             |_| {},
         ),
         with(
@@ -2552,7 +3014,7 @@ fn door_scenes() -> Vec<Case> {
         ),
         with(
             "no-approvals-no-confirmation-line",
-            vec![Expect::Lacks("지난 승인")],
+            vec![Expect::Lacks("지난번에 승인한")],
             |c| {
                 c.approved.clear();
             },
@@ -3316,15 +3778,15 @@ fn full_world(c: &mut Case, pad: usize) {
     put(c, "card_proposal", tiny_advice(2, TODAY_AT, pad));
 }
 
-/// A scene on [`text_world`]. Its sizes, with `pad` ASCII characters on one field `text_max` does
-/// not cut: 4227 chars at `text_max` 200, 4149 at 120, 4098 at 70 (the review's note title is the
-/// one thing the steps cut); each pad below lands a step exactly on 9000 or 9001.
+/// A scene on [`text_world`]. Its size, with `pad` ASCII characters on one field `text_max` does
+/// not cut: 4136 chars at `text_max` 200 (the text is no longer shortened to fit, so that is the
+/// only size); the pads below land the first attempt on exactly 9000 or 9001.
 fn text_scene(name: &str, pad: usize, expect: Vec<Expect>) -> Case {
     with(name, expect, |c| text_world(c, pad))
 }
 
-/// A scene on [`full_world`]: 8767 chars as drawn, 8267 with the second sample out, then each row
-/// the fit gives up (reviews 7565 / 6626 / 5687, repairs 4964 / 4004, advice 3325 / 2409); a pad
+/// A scene on [`full_world`]: 8775 chars as drawn, 8267 with the second sample out, then each row
+/// the fit gives up (reviews 7557 / 6618 / 5679, repairs 4928 / 3948, advice 3288 / 2399); a pad
 /// of `9000 - size` makes that step fit on the character.
 fn full_scene(name: &str, pad: usize, expect: Vec<Expect>) -> Case {
     with(name, expect, |c| full_world(c, pad))
@@ -3406,76 +3868,48 @@ fn fit_scenes() -> Vec<Case> {
     vec![
         text_scene(
             "fit-first-attempt-exactly-9000",
-            4773,
+            4867,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("text_max", 200),
                 Expect::LeftOut(0),
             ],
         ),
+        // C-CARD-POLISH1 W4: one char over no longer shrinks the prose to 120 and then 70 — the
+        // text stays at 200 and the review row goes to 더보기.
         text_scene(
-            "fit-first-attempt-9001-shrinks-to-120",
-            4774,
+            "fit-9001-keeps-the-text-at-200-and-gives-up-the-review-row",
+            4868,
             vec![
-                Expect::Fit("chars", 8923),
-                Expect::Fit("text_max", 120),
-                Expect::LeftOut(0),
-            ],
-        ),
-        text_scene(
-            "fit-at-120-exactly-9000",
-            4851,
-            vec![Expect::Fit("chars", 9000), Expect::Fit("text_max", 120)],
-        ),
-        text_scene(
-            "fit-at-120-9001-shrinks-to-70",
-            4852,
-            vec![
-                Expect::Fit("chars", 8950),
-                Expect::Fit("text_max", 70),
-                Expect::LeftOut(0),
-            ],
-        ),
-        text_scene(
-            "fit-at-70-exactly-9000",
-            4902,
-            vec![
-                Expect::Fit("chars", 9000),
-                Expect::Fit("text_max", 70),
-                Expect::LeftOut(0),
-            ],
-        ),
-        text_scene(
-            "fit-at-70-9001-gives-up-the-review-row",
-            4903,
-            vec![
-                Expect::Fit("chars", 8245),
-                Expect::Fit("text_max", 70),
+                Expect::Fit("chars", 8132),
+                Expect::Fit("text_max", 200),
                 Expect::LeftOut(1),
+                Expect::Has("1건 더 있어요"),
+                Expect::Lacks("카드 상한"),
             ],
         ),
         full_scene(
             "fit-whole-card-with-every-lane",
             0,
             vec![
-                Expect::Fit("chars", 8767),
+                Expect::Fit("chars", 8712),
                 Expect::Fit("samples_shown", 2),
                 Expect::LeftOut(0),
             ],
         ),
         full_scene(
             "fit-second-sample-goes-first",
-            234,
+            289,
             vec![
-                Expect::Fit("chars", 8501),
-                Expect::Fit("text_max", 70),
+                Expect::Fit("chars", 8496),
+                Expect::Fit("text_max", 200),
                 Expect::Fit("samples_asked", 2),
                 Expect::Fit("samples_shown", 1),
             ],
         ),
         full_scene(
             "fit-one-review-row-goes-next-exactly-9000",
-            1435,
+            1500,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 1),
@@ -3484,15 +3918,15 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-char-more-and-a-second-review-row-goes",
-            1436,
+            1501,
             vec![
-                Expect::Fit("chars", 8062),
+                Expect::Fit("chars", 8065),
                 Expect::Fit("left_out_reviews", 2),
             ],
         ),
         full_scene(
             "fit-two-review-rows-exactly-9000",
-            2374,
+            2436,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 2),
@@ -3500,7 +3934,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-review-row-exactly-9000",
-            3313,
+            3372,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 3),
@@ -3509,7 +3943,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-repair-row-exactly-9000",
-            4036,
+            4099,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 1),
@@ -3518,7 +3952,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-repair-row-exactly-9000",
-            4996,
+            5055,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 2),
@@ -3527,7 +3961,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-advice-row-exactly-9000",
-            5675,
+            5715,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_advice", 1),
@@ -3535,9 +3969,9 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-advice-row-goes-last",
-            5676,
+            5716,
             vec![
-                Expect::Fit("chars", 2409),
+                Expect::Fit("chars", 2396),
                 Expect::Fit("left_out_advice", 2),
             ],
         ),
@@ -3546,7 +3980,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(50),
                 Expect::LeftOut(0),
-                Expect::Fit("chars", 8712),
+                Expect::Fit("chars", 8510),
             ],
             |c| {
                 empty(c);
@@ -3561,7 +3995,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(47),
                 Expect::LeftOut(1),
-                Expect::Fit("chars", 8121),
+                Expect::Fit("chars", 7942),
             ],
             |c| {
                 empty(c);
@@ -3582,7 +4016,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 0));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 128));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);
@@ -3595,7 +4029,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 1));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 129));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);
@@ -3630,8 +4064,8 @@ fn fit_scenes() -> Vec<Case> {
             },
         ),
         with(
-            "button-value-exactly-2000-passes-and-the-card-sheds-the-row",
-            vec![Expect::Fit("left_out_advice", 1)],
+            "button-value-exactly-2000-passes",
+            vec![Expect::Fit("left_out_advice", 0)],
             |c| {
                 empty(c);
                 let mut row = posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT);
@@ -3649,8 +4083,8 @@ fn fit_scenes() -> Vec<Case> {
                 put(c, "card_proposal", vec![row]);
             },
         ),
-        korean_value_scene("button-value-korean-1999-passes", 1972, 1),
-        korean_value_scene("button-value-korean-2000-passes", 1973, 1),
+        korean_value_scene("button-value-korean-1999-passes", 1972, 0),
+        korean_value_scene("button-value-korean-2000-passes", 1973, 0),
         dies(
             "button-value-korean-2001-is-refused",
             Crash::With("button value over 2000 chars"),
@@ -3674,14 +4108,14 @@ fn fit_scenes() -> Vec<Case> {
         clock_scene(
             "clock-one-second-before-kst-midnight-is-still-yesterday",
             "2026-10-05T14:59:59+00:00",
-            "`wiki-0100` · 1/1",
-            "`wiki-0200` ·",
+            "note\\\":\\\"wiki-0100\\\"",
+            "note\\\":\\\"wiki-0200\\\"",
         ),
         clock_scene(
             "clock-at-kst-midnight-is-the-new-day",
             "2026-10-05T15:00:00+00:00",
-            "`wiki-0200` · 1/1",
-            "`wiki-0100` ·",
+            "note\\\":\\\"wiki-0200\\\"",
+            "note\\\":\\\"wiki-0100\\\"",
         ),
     ]
 }

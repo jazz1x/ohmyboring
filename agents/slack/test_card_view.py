@@ -17,12 +17,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 import card_types as cc  # noqa: E402
 import card_view as cv  # noqa: E402
 
+from ohmyboring.config import ObsidianLink  # noqa: E402
 from ohmyboring.i18n import card as card_i18n  # noqa: E402
 
 # The happy path's candidate order is: f64_risk (priority) → wiki-0536 → wiki-0576 →
 # essential_mode → draft_wiring (recurrence sources are sorted, so 0536 precedes 0576).
 # Three successes stop the loop after the first three.
 EXPECTED_NOTES = ["/vault/wiki/wiki-0900.md", "/vault/wiki/wiki-0536.md", "/vault/wiki/wiki-0576.md"]
+
+#: A small `text_max` for the tests that show a line is cut (or not) at the limit it is given —
+#: the card itself no longer squeezes to it (C-CARD-POLISH1 W4).
+SMALL_TEXT_MAX = 70
 
 
 def _blocks_text(blocks) -> str:
@@ -71,7 +76,8 @@ class BuildBlocksTests(unittest.TestCase):
         blocks = cv.build_blocks(self.proposals, lang="ko")
         text = _blocks_text(blocks)
         self.assertIn("병목 설명 0", text)
-        self.assertIn("wiki-0900 L1", text)
+        self.assertIn("근거 · 1번째 줄", text)
+        self.assertNotIn("wiki-0900 L1", text)
         self.assertIn("근거 인용문", text)
 
     def test_judged_row_shows_its_mark_instead_of_buttons(self):
@@ -92,7 +98,7 @@ class BuildBlocksTests(unittest.TestCase):
         )
         blocks = cv.build_blocks(self.proposals, confirmation=confirmation, lang="ko")
         self.assertEqual(blocks[1]["type"], "context")
-        self.assertEqual(blocks[1]["elements"][0]["text"], "지난 승인 3 · 했다 2 · 아직 1")
+        self.assertEqual(blocks[1]["elements"][0]["text"], "지난번에 승인한 3건 · 끝남 2 · 아직 1")
 
     def test_confirmation_line_counts_unknown_when_the_door_failed(self):
         confirmation = cc.Confirmation(
@@ -102,12 +108,14 @@ class BuildBlocksTests(unittest.TestCase):
             unknown=[("/vault/wiki/wiki-9999.md", "claim-source answered 500")],
         )
         blocks = cv.build_blocks(self.proposals, confirmation=confirmation, lang="ko")
-        self.assertEqual(blocks[1]["elements"][0]["text"], "지난 승인 2 · 했다 0 · 아직 1 · 확인불가 1")
+        self.assertEqual(
+            blocks[1]["elements"][0]["text"], "지난번에 승인한 2건 · 끝남 0 · 아직 1 · 확인 못 함 1"
+        )
 
     def test_no_confirmation_no_line(self):
         for none in (None, cc.Confirmation(total=0, done=[], pending=[])):
             blocks = cv.build_blocks(self.proposals, confirmation=none, lang="ko")
-            self.assertNotIn("지난 승인", _blocks_text(blocks))
+            self.assertNotIn("지난번에 승인한", _blocks_text(blocks))
 
     def test_empty_proposals_still_renders_a_zero_header(self):
         blocks = cv.build_blocks([], lang="ko")
@@ -151,15 +159,15 @@ class ProjectGroupingBlocksTests(unittest.TestCase):
         tags = [
             b["elements"][0]["text"]
             for b in blocks
-            if b["type"] == "context" and "`wiki-000" in b["elements"][0]["text"]
+            if b["type"] == "context" and b["elements"][0]["text"].startswith("🧊")
         ]
         self.assertEqual(
             tags,
             [
-                "🧊 *정체* · proj-a · `wiki-0001` · 1/4",
-                "🧊 *정체* · proj-a · `wiki-0004` · 4/4",
-                "🧊 *정체* · `wiki-0002` · 2/4",
-                "🧊 *정체* · proj-b · `wiki-0003` · 3/4",
+                "🧊 *정체* · proj-a · 1/4",
+                "🧊 *정체* · proj-a · 4/4",
+                "🧊 *정체* · 2/4",
+                "🧊 *정체* · proj-b · 3/4",
             ],
         )
         action_rows = [b for b in blocks if b["type"] == "actions"]
@@ -199,14 +207,14 @@ class ProjectGroupingBlocksTests(unittest.TestCase):
         tags = [
             b["elements"][0]["text"]
             for b in blocks
-            if b["type"] == "context" and "`wiki-000" in b["elements"][0]["text"]
+            if b["type"] == "context" and b["elements"][0]["text"].startswith("🧊")
         ]
         self.assertEqual(
             tags,
             [
-                "🧊 *정체* · proj-a · `wiki-0001` · 1/3",
-                "🧊 *정체* · `wiki-0002` · 2/3",
-                "🧊 *정체* · proj-b · `wiki-0003` · 3/3",
+                "🧊 *정체* · proj-a · 1/3",
+                "🧊 *정체* · 2/3",
+                "🧊 *정체* · proj-b · 3/3",
             ],
         )
 
@@ -214,8 +222,8 @@ class ProjectGroupingBlocksTests(unittest.TestCase):
         proposals = [self._proposal("s1", "", "/vault/wiki/wiki-0001.md")]
         blocks = cv.build_blocks(proposals, lang="en")
         self.assertEqual(blocks[0]["text"]["text"], "☀️ Today's picks 1")
-        tag = next(b for b in blocks if b["type"] == "context" and "wiki-0001" in _blocks_text([b]))
-        self.assertEqual(tag["elements"][0]["text"], "🧊 *Stalled* · `wiki-0001` · 1/1")
+        tag = next(b for b in blocks if b["type"] == "context" and "Stalled" in _blocks_text([b]))
+        self.assertEqual(tag["elements"][0]["text"], "🧊 *Stalled* · 1/1")
         action_row = next(b for b in blocks if b["type"] == "actions")
         labels = [el["text"]["text"] for el in action_row["elements"]]
         self.assertEqual(labels, ["Adopt", "Hold", "Reject"])
@@ -257,6 +265,138 @@ class CardI18nTests(unittest.TestCase):
         self.assertIsNotNone(_HANGUL.search("今日の提案 오늘"))
 
 
+class RepairRowWordsTests(unittest.TestCase):
+    """The repair row says 「`변종` → `대표`」 with no particle after a name: English names are read
+    by letter name and a particle rule gets them wrong (「oh-my-boring 로」)."""
+
+    @staticmethod
+    def _body(repair: cc.Repair) -> str:
+        return cv._repair_section_block(repair, card_i18n.STRINGS["ko"])["text"]["text"]
+
+    def test_the_spelling_row_counts_only_what_changes(self):
+        repair = cc.Repair(
+            subject="claude.md",
+            variants=["claude md", "claude-md", "claude.md"],
+            rows=158,
+            notes=40,
+            change_rows=2,
+            change_notes=2,
+        )
+        self.assertEqual(
+            self._body(repair), "`claude md`, `claude-md` → `claude.md`\n기록 2건(노트 2개)의 철자를 바꿉니다"
+        )
+
+    def test_an_older_engine_without_the_counts_says_no_count(self):
+        repair = cc.Repair(subject="oh-my-boring", variants=["Oh My Boring", "oh-my-boring"], rows=9, notes=3)
+        self.assertEqual(self._body(repair), "`Oh My Boring` → `oh-my-boring`\n철자를 바꿉니다")
+
+    def test_the_concept_row_has_no_particle_either(self):
+        repair = cc.Repair(subject="c", variants=["c", "a", "b"], rows=0, notes=7, kind="concept")
+        self.assertEqual(self._body(repair), "`a`, `b` → `c`\n끝만 다른 개념 이름을 합칩니다 (노트 7개)")
+
+    def test_no_row_text_carries_a_particle_after_a_name(self):
+        for lang, strings in card_i18n.STRINGS.items():
+            for key in ("repair_body", "repair_body_nocount", "repair_body_concept"):
+                self.assertNotIn("{subject_", strings[key], (lang, key))
+                self.assertNotIn("{variant_", strings[key], (lang, key))
+
+
+class QuoteShownTests(unittest.TestCase):
+    """C-CARD-POLISH1 W2: a long quote is cut on a sentence or a word, never mid-word."""
+
+    def test_a_short_whole_sentence_shows_as_is(self):
+        self.assertEqual(
+            cv.quote_shown("배포 전에 점검표를 훑지 않아 사고가 두 번 났다."),
+            "배포 전에 점검표를 훑지 않아 사고가 두 번 났다.",
+        )
+
+    def test_a_long_quote_is_cut_on_the_last_sentence_end_in_the_limit(self):
+        first = "첫 문장은 여기서 끝납니다 그리고 이 문장은 조금 더 길게 이어집니다."
+        quote = first + " 둘째 문장은 한계를 넘어서 잘려야 합니다 그래서 보이지 않습니다 정말로요."
+        self.assertEqual(cv.quote_shown(quote, 40), first)
+
+    def test_without_a_sentence_end_the_cut_falls_on_a_word(self):
+        quote = (
+            "CARGO_TARGET_DIR 가 상대 경로면 워크트리마다 다른 폴더를 가리켜서 빌드가 매번 처음부터 다시 돈다"
+        )
+        shown = cv.quote_shown(quote, 40)
+        self.assertTrue(shown.endswith("…"))
+        self.assertLessEqual(len(shown), 40)
+        self.assertIn(shown[:-1], quote)
+        self.assertEqual(quote[len(shown) - 1], " ", f"cut inside a word: {shown!r}")
+
+    def test_a_quote_stored_cut_off_gets_an_ellipsis(self):
+        self.assertEqual(
+            cv.quote_shown("여러 PR 을 연달아 머지하면, 끝에 합친"), "여러 PR 을 연달아 머지하면, 끝에 합친…"
+        )
+
+    def test_a_block_carries_the_cut_quote(self):
+        proposal = cc.Proposal(
+            subject="주어",
+            note="/vault/wiki/wiki-0900.md",
+            register="stalled",
+            bottleneck="병목 문장 열자 이상입니다",
+            advice="조언 문장 열자 이상입니다",
+            evidence=[cc.Evidence(note="/vault/wiki/wiki-0900.md", quote="가 " * 80, line=1)],
+        )
+        texts = next(b for b in cv.build_blocks([proposal], lang="ko") if b["type"] == "rich_text")
+        shown = texts["elements"][0]["elements"][0]["text"]
+        self.assertTrue(shown.endswith("…"))
+        self.assertLessEqual(len(shown), cv.EVIDENCE_QUOTE_CHARS)
+
+
+class PlainReasonTests(unittest.TestCase):
+    """C-CARD-POLISH1 W3: a stored reason never puts a note number on the card."""
+
+    def test_a_per_note_lead_in_is_taken_out(self):
+        self.assertEqual(
+            cv.plain_reason("Per wiki-00000048617 인계 노트대로 이어갑니다."), "인계 노트대로 이어갑니다."
+        )
+        self.assertEqual(
+            cv.plain_reason("per wiki-00000003118: 새 세션에서 노트를 읽는다."), "새 세션에서 노트를 읽는다."
+        )
+
+    def test_a_reason_that_still_spells_a_number_is_dropped(self):
+        self.assertEqual(cv.plain_reason("근거 노트는 wiki-00000049012 입니다."), "")
+
+    def test_a_clean_reason_comes_back_untouched(self):
+        self.assertEqual(
+            cv.plain_reason("이 노트는 낡은 값을 적고 있다.  "), "이 노트는 낡은 값을 적고 있다.  "
+        )
+
+    def test_a_review_row_shows_the_cleaned_reason_and_no_number(self):
+        strings = card_i18n.STRINGS["ko"]
+
+        def text(reason: str) -> str:
+            review = cc.ProposedVerdict(
+                session_id="s-1",
+                note="/vault/wiki/wiki-2216.md",
+                kind="used",
+                at="t",
+                reason=reason,
+                note_title="폴더 관례",
+            )
+            return cv._review_tag_block(review, strings)["text"]["text"]
+
+        self.assertIn(
+            "근거: 「인계 노트대로 이어갑니다.」", text("Per wiki-00000048617 인계 노트대로 이어갑니다.")
+        )
+        self.assertNotIn("근거:", text("근거 노트는 wiki-00000049012 입니다."))
+        self.assertNotIn("wiki-", text("Per wiki-00000048617 인계 노트대로 이어갑니다."))
+
+    def test_a_judgment_line_without_a_usable_reason_keeps_the_verdict(self):
+        strings = card_i18n.STRINGS["ko"]
+        judgment = cc.RepairJudgment(
+            subject="claude-md",
+            variants=["claude md", "claude.md"],
+            verdict="same_name",
+            reason="근거 노트는 wiki-00000049012 입니다.",
+        )
+        text = cv._repair_judgment_block(judgment, strings, 200)["elements"][0]["text"]
+        self.assertTrue(text.startswith("🤖 에이전트 판정: *같은 이름*\n"))
+        self.assertNotIn("wiki-", text)
+
+
 class CardV2ShapeTests(unittest.TestCase):
     """One test per AC3-AC8 — the v2 layout's shape, not a restatement of BuildBlocksTests."""
 
@@ -294,19 +434,35 @@ class CardV2ShapeTests(unittest.TestCase):
         self.assertIn("첫째 근거", joined)
         self.assertIn("둘째 근거", joined)
         self.assertIn("\n\n", joined)
-        code_pieces = [t["text"] for t in texts if t.get("style") == {"code": True}]
-        self.assertEqual(code_pieces, ["\nwiki-0900 L3", "\nwiki-0536 L7"])
+        labels = [t["text"] for t in texts if t["text"].startswith("\n근거")]
+        self.assertEqual(labels, ["\n근거 · 3번째 줄", "\n근거 · 7번째 줄"])
+        self.assertNotIn("wiki-", joined)
 
-    def test_superseded_evidence_label_names_the_newer_note_in_the_card_language(self):
+    def test_evidence_label_is_a_link_when_a_note_link_is_configured(self):
+        link = ObsidianLink(vault="내 볼트", folder="wiki")
+        blocks = cv.build_blocks([self._proposal()], lang="ko", note_links=(link,))
+        tag = next(b for b in blocks if b["type"] == "context" and "정체" in _blocks_text([b]))
+        self.assertEqual(
+            tag["elements"][0]["text"],
+            "🧊 *정체* · <obsidian://open?vault=%EB%82%B4%20%EB%B3%BC%ED%8A%B8&file=wiki%2Fwiki-0900|근거> · 1/1",
+        )
+        texts = next(b for b in blocks if b["type"] == "rich_text")["elements"][0]["elements"]
+        link_el = next(t for t in texts if t["type"] == "link")
+        self.assertEqual(link_el["text"], "근거")
+        self.assertTrue(link_el["url"].endswith("file=wiki%2Fwiki-0900"))
+        self.assertNotIn("wiki-0900 ", _blocks_text(blocks).replace("file=wiki%2Fwiki-0900", ""))
+
+    def test_superseded_evidence_label_says_so_without_spelling_a_number(self):
         note = "/vault/wiki/wiki-0576.md"
         evidence = [
             cc.Evidence(note=note, quote="근거 인용문 열두자 이상", line=2, superseded_by=["wiki-0602"])
         ]
-        for lang, label in (("ko", "대체됨"), ("en", "superseded")):
+        for lang, label in (("ko", "더 새 노트로 대체됨"), ("en", "superseded by a newer note")):
             blocks = cv.build_blocks([self._proposal(note=note, evidence=evidence)], lang=lang)
             texts = next(b for b in blocks if b["type"] == "rich_text")["elements"][0]["elements"]
-            code_pieces = [t["text"] for t in texts if t.get("style") == {"code": True}]
-            self.assertEqual(code_pieces, [f"\nwiki-0576 L2 · {label} → wiki-0602"])
+            joined = "".join(t["text"] for t in texts)
+            self.assertIn(label, joined)
+            self.assertNotIn("wiki-", joined)
 
     def test_button_words_styles_and_verdict_marks_come_from_i18n(self):
         # AC5: a mutant dropping style="danger" from the reject button must kill this.
@@ -331,7 +487,7 @@ class CardV2ShapeTests(unittest.TestCase):
         expected = {"ko": "재발", "en": "Recurring", "ja": "再発"}
         for lang, label in expected.items():
             blocks = cv.build_blocks([proposal], lang=lang)
-            tag = next(b for b in blocks if b["type"] == "context" and "wiki-0576" in _blocks_text([b]))
+            tag = next(b for b in blocks if b["type"] == "context" and label in _blocks_text([b]))
             text = tag["elements"][0]["text"]
             self.assertIn("🔁", text)
             self.assertIn(label, text)
@@ -379,6 +535,8 @@ class CardV2ShapeTests(unittest.TestCase):
             variants=["foodspring front", "foodspring-front"],
             rows=3218,
             notes=212,
+            change_rows=1100,
+            change_notes=70,
         )
         proposal = self._proposal()
         blocks = cv.build_blocks([proposal], repairs=[repair], repairs_total_groups=1, lang="ko")
@@ -394,10 +552,10 @@ class CardV2ShapeTests(unittest.TestCase):
         # is the plain before→after sentence (no separate bold title)
         repair_tag = next(b for b in blocks if b["type"] == "context" and "🧩" in _blocks_text([b]))
         self.assertEqual(repair_tag["elements"][0]["text"], "🧩 *이름 맞추기* · `foodspring-front` · 1/1")
-        repair_section = next(b for b in blocks if b["type"] == "section" and "3,218" in _blocks_text([b]))
+        repair_section = next(b for b in blocks if b["type"] == "section" and "1,100" in _blocks_text([b]))
         self.assertEqual(
             repair_section["text"]["text"],
-            "`foodspring front` 로 적힌 3,218행(노트 212)을\nfoodspring-front 로 바꿉니다",
+            "`foodspring front` → `foodspring-front`\n기록 1,100건(노트 70개)의 철자를 바꿉니다",
         )
         repair_action_row = next(b for b in blocks if b["type"] == "actions")
         self.assertEqual(
@@ -405,7 +563,7 @@ class CardV2ShapeTests(unittest.TestCase):
             {"card:0:do", "card:0:defer", "card:0:drop", "card:0:comment", "card:0:unclear"},
         )
         labels = {el["action_id"]: el["text"]["text"] for el in repair_action_row["elements"]}
-        self.assertEqual(labels["card:0:do"], "실행")
+        self.assertEqual(labels["card:0:do"], "채택")
         # the advice row's own button idx is offset by n_repairs=1, not 0
         advice_action_row = [b for b in blocks if b["type"] == "actions"][1]
         self.assertEqual(
@@ -524,7 +682,7 @@ class CardV2ShapeTests(unittest.TestCase):
             )
         self.assertEqual(
             [el["text"]["text"] for el in action_rows[1]["elements"]],
-            ["맞아요", "아니에요", "맡길게요", "보류", "💬 코멘트", "모르겠음"],
+            ["채택", "거절", "맡길게요", "보류", "💬 코멘트", "모르겠음"],
         )
         tag = next(b for b in blocks if b["type"] == "section" and "wiki-0700" in _blocks_text([b]))
         self.assertEqual(
@@ -557,10 +715,10 @@ class CardV2ShapeTests(unittest.TestCase):
             for b in judged
             if b["type"] == "context" and any(k in _blocks_text([b]) for k in ("✓", "↺", "⏸"))
         ]
-        self.assertEqual(marks[0]["elements"][0]["text"], "✓ 맞음")
+        self.assertEqual(marks[0]["elements"][0]["text"], "✓ 채택")
         self.assertEqual(marks[1]["elements"][0]["text"], "↺ 뒤집음 — 소유자 판정으로 틀린 노트")
         self.assertEqual(marks[2]["elements"][0]["text"], "✓ 맡김 — 에이전트 판정 그대로")
-        self.assertEqual(marks[3]["elements"][0]["text"], "⏸ 보류 — 이레 뒤에 다시 올려요")
+        self.assertEqual(marks[3]["elements"][0]["text"], "⏸ 보류 — 7일 뒤에 다시 올려요")
 
         plain = cv.build_blocks([proposal], reviews=[], lang="ko")
         self.assertNotIn("에이전트가 가른 것", _blocks_text(plain))
@@ -722,7 +880,7 @@ class CardV2ShapeTests(unittest.TestCase):
         self.assertEqual(len(advice_rows), 7)
         self.assertEqual(len(review_rows), 3)
         overflows = [b["text"]["text"] for b in _overflows(blocks)]
-        self.assertEqual(overflows, ["+5건 더 있음 (카드 상한)"])
+        self.assertEqual(overflows, ["5건 더 있어요"])
         # shown advice rows + the overflow count == the lane's of-total: nothing double-
         # counted, nothing lost
         self.assertEqual(len(advice_rows) + 5, len(proposals))
@@ -749,7 +907,7 @@ class CardV2ShapeTests(unittest.TestCase):
         overflows_full = [b["text"]["text"] for b in _overflows(blocks_full)]
         self.assertEqual(
             overflows_full,
-            ["+1건 더 있음 (카드 상한)", "+2건 더 있음 (카드 상한)"],
+            ["1건 더 있어요", "2건 더 있어요"],
         )
 
     def test_headline_shows_remaining_groups_and_optional_merged_yesterday(self):
@@ -759,13 +917,13 @@ class CardV2ShapeTests(unittest.TestCase):
             [proposal], repairs_total_groups=42, merged_yesterday_rows=120, lang="ko"
         )
         headline = with_merge[1]["elements"][0]["text"]
-        self.assertEqual(headline, "남은 묶음 42 · 어제 합친 행 120")
+        self.assertEqual(headline, "철자가 갈린 이름 42개가 남았어요 · 어제 120건을 합쳤어요")
 
         without_merge = cv.build_blocks(
             [proposal], repairs_total_groups=42, merged_yesterday_rows=None, lang="ko"
         )
         headline_no_merge = without_merge[1]["elements"][0]["text"]
-        self.assertEqual(headline_no_merge, "남은 묶음 42")
+        self.assertEqual(headline_no_merge, "철자가 갈린 이름 42개가 남았어요")
         self.assertNotIn("어제", headline_no_merge)
 
 
@@ -800,19 +958,22 @@ class CardBudgetTests(unittest.TestCase):
     def _actions(self, blocks) -> int:
         return sum(1 for b in blocks if b["type"] == "actions")
 
-    def test_an_oversized_card_shortens_its_prose_and_keeps_every_row(self):
+    def test_an_oversized_card_keeps_its_prose_whole_and_gives_up_rows_instead(self):
+        # C-CARD-POLISH1 W4: the prose is never squeezed to fit — fewer rows, each read to its end.
         reviews = self._reviews(7)
         full = cv.build_blocks([], reviews=reviews, lang="ko")
         self.assertGreater(cv.card_chars(full), cv.CARD_CHARS_BUDGET)
         fitted = cv.fit_card([], reviews=reviews, lang="ko")
         self.assertLessEqual(cv.card_chars(fitted.blocks), cv.CARD_CHARS_BUDGET)
-        self.assertEqual(self._actions(fitted.blocks), 7)
-        self.assertEqual(fitted.report.left_out, cv.RowCaps(repairs=0, advice=0, reviews=0))
+        shown = self._actions(fitted.blocks)
+        self.assertLess(shown, 7)
+        self.assertEqual(fitted.report.left_out.reviews, 7 - shown)
+        self.assertEqual(fitted.report.text_max, cv.REVIEW_TEXT_MAX)
 
-    def test_rows_past_the_floor_are_counted_in_the_overflow_line_never_cut_below_it(self):
+    def test_rows_past_the_budget_are_counted_in_the_overflow_line_and_the_prose_stays_whole(self):
         reviews = self._reviews(12)
         self.assertGreater(
-            cv.card_chars(cv.build_blocks([], reviews=reviews, lang="ko", text_max=cv.TEXT_FLOOR)),
+            cv.card_chars(cv.build_blocks([], reviews=reviews, lang="ko")),
             cv.CARD_CHARS_BUDGET,
         )
         fitted = cv.fit_card([], reviews=reviews, lang="ko")
@@ -823,7 +984,7 @@ class CardBudgetTests(unittest.TestCase):
         self.assertIn(
             card_i18n.STRINGS["ko"]["overflow_line"].format(n=12 - shown), _blocks_text(fitted.blocks)
         )
-        self.assertEqual(fitted.report.text_max, cv.TEXT_FLOOR)
+        self.assertEqual(fitted.report.text_max, cv.REVIEW_TEXT_MAX)
         notes = [
             line
             for b in fitted.blocks
@@ -831,9 +992,9 @@ class CardBudgetTests(unittest.TestCase):
             for line in b["text"]["text"].split("\n")
             if line.startswith("노트: ")
         ]
-        self.assertTrue(all(len(line) > cv.TEXT_FLOOR for line in notes))
+        self.assertTrue(all(len(line) > 150 for line in notes))
 
-    def test_every_shortened_line_stays_at_least_70_chars_and_ends_on_a_word(self):
+    def test_every_shortened_line_is_cut_at_200_not_70_and_ends_on_a_word(self):
         words = [f"단어{i:03d}" for i in range(60)]
         long = " ".join(words)
         reviews = [
@@ -858,14 +1019,14 @@ class CardBudgetTests(unittest.TestCase):
         ]
         self.assertTrue(lines)
         for line in lines:
-            self.assertGreaterEqual(len(line), 70, line)
+            self.assertGreaterEqual(len(line), 150, line)
             self.assertIn(re.search(r"(\S+)…", line).group(1).lstrip("「*`_"), words, line)
 
     def test_lanes_give_up_the_second_sample_then_rows_reviews_first_then_repairs_then_advice(self):
         self.assertEqual(
             list(cv._fit_attempts(cv.RowCaps(repairs=2, advice=2, reviews=2), 2))[len(cv.TEXT_MAX_STEPS) :],
             [
-                (cv.TEXT_FLOOR, caps, 1)
+                (cv.REVIEW_TEXT_MAX, caps, 1)
                 for caps in (
                     cv.RowCaps(),
                     cv.RowCaps(reviews=1),
@@ -921,7 +1082,7 @@ class CardBudgetTests(unittest.TestCase):
             for i in range(3)
         ]
         reviews = self._reviews(12)
-        floor = cv.build_blocks(proposals, reviews=reviews, lang="ko", text_max=cv.TEXT_FLOOR)
+        floor = cv.build_blocks(proposals, reviews=reviews, lang="ko", text_max=cv.REVIEW_TEXT_MAX)
         self.assertGreater(cv.card_chars(floor), cv.CARD_CHARS_BUDGET)
         fitted = cv.fit_card(proposals, reviews=reviews, lang="ko")
         self.assertLessEqual(cv.card_chars(fitted.blocks), cv.CARD_CHARS_BUDGET)
@@ -954,7 +1115,7 @@ class CardBudgetTests(unittest.TestCase):
 
     def test_a_tight_card_gives_up_the_second_sample_before_any_review_row(self):
         reviews, samples = self._tight(5)
-        floor = dict(reviews=reviews, lang="ko", text_max=cv.TEXT_FLOOR)
+        floor = dict(reviews=reviews, lang="ko", text_max=cv.REVIEW_TEXT_MAX)
         both = cv.card_chars(cv.build_blocks([], samples=samples, **floor))
         one = cv.card_chars(cv.build_blocks([], samples=samples[:1], samples_hidden=samples[1:], **floor))
         self.assertLess(one, both)
@@ -1030,7 +1191,7 @@ class RepairJudgmentBlockTests(unittest.TestCase):
         cases = {
             "ko": (
                 "🤖 에이전트 판정: *같은 이름*",
-                "철자: `FoodspringFront`, `foodspring front`, `foodspring-front`",
+                "이렇게 적혀 있어요: `FoodspringFront`, `foodspring front`, `foodspring-front`",
             ),
             "en": (
                 "🤖 Agent judged: *Same name*",
@@ -1051,15 +1212,15 @@ class RepairJudgmentBlockTests(unittest.TestCase):
 
     def test_unsure_carries_its_own_label(self):
         text = self._judgment_text(self._repair(verdict="unsure", reason="어느 쪽인지 못 가르겠습니다"), "ko")
-        self.assertIn("*못 가름*", text)
+        self.assertIn("*판단 못 함*", text)
         self.assertIn("어느 쪽인지 못 가르겠습니다", text)
 
     def test_a_long_reason_shows_whole_at_the_floor_but_still_escapes(self):
         reason = "이름 철자가 갈라졌지만 같은 대상을 가리킵니다 & <근거> " * 4
-        self.assertGreater(len(reason), cv.TEXT_FLOOR)
+        self.assertGreater(len(reason), SMALL_TEXT_MAX)
         repair = self._repair(reason=reason)
         blocks = cv.build_blocks(
-            [], repairs=[repair], repairs_total_groups=1, lang="ko", text_max=cv.TEXT_FLOOR
+            [], repairs=[repair], repairs_total_groups=1, lang="ko", text_max=SMALL_TEXT_MAX
         )
         text = next(b for b in blocks if b["type"] == "context" and "🤖" in _blocks_text([b]))["elements"][0][
             "text"
@@ -1263,7 +1424,7 @@ class MarkPressedParityTests(unittest.TestCase):
             text = cv._review_tag_block(review, strings)["text"]["text"]
             self.assertIn(strings["review_judged_used"], text)
             self.assertIn("폴더 관례 &lt;조사&gt;", text)
-            self.assertIn("`wiki-2216`", text)
+            self.assertNotIn("wiki-2216", text)
             self.assertIn("구조 개편 &amp; 정리", text)
             self.assertNotIn("/vault/", text)
 
@@ -1326,20 +1487,21 @@ def _context_texts(blocks) -> list[str]:
 class ScorelineTests(unittest.TestCase):
     def _line(self, score) -> str:
         blocks = cv.build_blocks([], lang="ko", score=score)
-        return next(t for t in _context_texts(blocks) if t.startswith("채점"))
+        return next(t for t in _context_texts(blocks) if t.startswith("에이전트 판정 점검"))
 
     def test_under_the_floor_it_shows_the_sample_count_and_no_numerator_or_rate(self):
         line = self._line(cc.Scored(agreed=2, compared=3))
-        self.assertEqual(line, "채점 · 세션 끝 판정: 표본 부족 3/20")
+        self.assertEqual(line, "에이전트 판정 점검 · 아직 건수가 모자라요 (3/20)")
         self.assertNotIn("%", line)
 
     def test_at_the_floor_it_shows_agreement_and_the_bar(self):
         self.assertEqual(
-            self._line(cc.Scored(agreed=17, compared=20)), "채점 · 세션 끝 판정: 일치 17/20 (85%) · 문턱 80%"
+            self._line(cc.Scored(agreed=17, compared=20)),
+            "에이전트 판정 점검 · 소유자와 같게 본 것 17/20건 (85%) · 기준 80%",
         )
 
     def test_an_unreadable_log_says_so(self):
-        self.assertEqual(self._line(cc.ScoreUnreadable(reason="boom")), "채점 · 읽기 실패")
+        self.assertEqual(self._line(cc.ScoreUnreadable(reason="boom")), "에이전트 판정 점검 · 못 읽었어요")
 
     def test_no_score_leaves_the_card_as_it_was(self):
         self.assertEqual(cv.build_blocks([], lang="ko"), cv.build_blocks([], lang="ko", score=None))
@@ -1365,7 +1527,7 @@ class ConfirmSampleRowTests(unittest.TestCase):
             self.assertEqual(
                 [el["action_id"] for el in actions["elements"]], [f"card:{slot}:do", f"card:{slot}:drop"]
             )
-            self.assertEqual([el["text"]["text"] for el in actions["elements"]], ["맞아요", "아니에요"])
+            self.assertEqual([el["text"]["text"] for el in actions["elements"]], ["채택", "거절"])
             for el in actions["elements"]:
                 self.assertEqual(json.loads(el["value"])["sample"], "confirm")
         self.assertNotIn("value", review_actions["elements"][0])
@@ -1435,13 +1597,15 @@ class ConfirmSampleRowTests(unittest.TestCase):
         full = cv.build_blocks([], reviews=reviews, samples=samples, score=score, lang="ko")
         self.assertGreater(cv.card_chars(full), cv.CARD_CHARS_BUDGET)
         fitted = cv.fit_card([], reviews=reviews, samples=samples, score=score, lang="ko")
-        self.assertEqual(fitted.samples, samples)
+        # the prose is no longer squeezed, so the second sample is what goes first (the first
+        # sample and the score line always stay), then review rows.
+        self.assertEqual(fitted.samples, samples[:1])
         self.assertTrue(any(b.get("block_id") == cv.SAMPLES_BLOCK_ID for b in fitted.blocks))
         self.assertLessEqual(cv.card_chars(fitted.blocks), cv.CARD_CHARS_BUDGET)
-        self.assertTrue(any(t.startswith("채점") for t in _context_texts(fitted.blocks)))
+        self.assertTrue(any(t.startswith("에이전트 판정 점검") for t in _context_texts(fitted.blocks)))
         self.assertEqual(
             sum(1 for b in fitted.blocks if b["type"] == "actions"),
-            5 - fitted.report.left_out.reviews + len(samples),
+            5 - fitted.report.left_out.reviews + len(fitted.samples),
         )
 
 
@@ -1483,7 +1647,7 @@ class ReadableReviewRowTests(unittest.TestCase):
         )
         self.assertNotIn("근거:", cv._review_tag_block(review, strings)["text"]["text"])
         whole = review.model_copy(update={"reason": "이 문장은 온전해서 짧아도 근거로 보입니다 정말로."})
-        self.assertLess(len(cv.evidence_excerpt(whole.reason)), cv.TEXT_FLOOR)
+        self.assertLess(len(cv.evidence_excerpt(whole.reason)), SMALL_TEXT_MAX)
         self.assertIn("근거: 「이 문장은 온전해서", cv._review_tag_block(whole, strings)["text"]["text"])
         clipped_short = review.model_copy(update={"reason": "ng.md` 앞뒤가 잘린 짧은 문장 잘린낱…"})
         self.assertNotIn("근거:", cv._review_tag_block(clipped_short, strings)["text"]["text"])
@@ -1507,9 +1671,9 @@ class ReadableReviewRowTests(unittest.TestCase):
                 session_id="s", note="/vault/wiki/wiki-1.md", kind="used", at="t", reason=reason
             ),
             strings,
-            text_max=cv.TEXT_FLOOR,
+            text_max=SMALL_TEXT_MAX,
         )["text"]["text"]
-        self.assertGreater(len(whole), cv.TEXT_FLOOR)
+        self.assertGreater(len(whole), SMALL_TEXT_MAX)
         self.assertIn(strings["review_evidence"].format(quote=whole.replace("&", "&amp;")), shown(whole))
         self.assertNotIn(whole[:-1] + "…", shown(whole))
         self.assertNotIn("근거:", shown(clipped))
@@ -1765,10 +1929,10 @@ class MorePageTests(unittest.TestCase):
         self.assertEqual(
             [b["text"]["text"] for b in lines],
             [
-                "+1건 더 있음 (카드 상한)",
-                "+2건 더 있음 (카드 상한)",
-                "+1건 더 있음 (카드 상한)",
-                "+1건 더 있음 (카드 상한)",
+                "1건 더 있어요",
+                "2건 더 있어요",
+                "1건 더 있어요",
+                "1건 더 있어요",
             ],
         )
 
@@ -1832,7 +1996,7 @@ class MorePageTests(unittest.TestCase):
         self.assertEqual(len(page.shown), 1)
         (line,) = [b for b in page.blocks if "accessory" in b]
         self.assertEqual(line["accessory"]["action_id"], "card:more:advice")
-        self.assertEqual(line["text"]["text"], "+1건 더 있음 (카드 상한)")
+        self.assertEqual(line["text"]["text"], "1건 더 있어요")
         self.assertEqual([(r.idx, r.shown) for r in page.rows], [(4, False)])
         self.assertEqual(page.rows[0].detail["pos"], 2)
 

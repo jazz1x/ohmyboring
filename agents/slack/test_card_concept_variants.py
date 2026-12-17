@@ -42,6 +42,8 @@ SUBJECT_REPAIR = cc.Repair(
     variants=["foodspring front", "foodspring-front"],
     rows=3218,
     notes=212,
+    change_rows=1100,
+    change_notes=70,
 )
 
 
@@ -65,7 +67,8 @@ class ViewTests(unittest.TestCase):
         text = json.dumps(blocks, ensure_ascii=False)
         self.assertIn("개념 이름 합치기", text)
         self.assertIn("`handoffs`, `handoffing`", text)  # the names that change, never the canonical
-        self.assertIn("handoff 로 합칩니다 (노트 7)", text)
+        self.assertIn("`handoffs`, `handoffing` → `handoff`", text)
+        self.assertIn("끝만 다른 개념 이름을 합칩니다 (노트 7개)", text)
         self.assertIn("이름 맞추기", text)  # the claim-subject row keeps its own label
         self.assertEqual(cv._repair_row_value(SUBJECT_REPAIR).get("kind"), None)
         self.assertEqual(cv._repair_row_value(_concept())["kind"], "concept")

@@ -465,16 +465,16 @@ class GraphTests(unittest.TestCase):
         hit = dict(CANDIDATE_HITS[subject][0], superseded_by=["/vault/wiki/wiki-0576.md"])
         with mock.patch.dict(CANDIDATE_HITS, {subject: [hit]}):
             self.graph.invoke({}, self.cfg)
-        code_pieces = [
+        label_pieces = [
             el["text"]
             for b in self.sends[-1]
             if b["type"] == "rich_text"
             for el in b["elements"][0]["elements"]
-            if el.get("style") == {"code": True}
+            if el["text"].startswith("\n근거")
         ]
-        marked = [p for p in code_pieces if "대체됨" in p]
-        self.assertEqual(marked, ["\nwiki-0900 L2 · 대체됨 → wiki-0576"])
-        self.assertEqual(len(code_pieces), 3)
+        marked = [p for p in label_pieces if "대체됨" in p]
+        self.assertEqual(marked, ["\n근거 · 2번째 줄 · 더 새 노트로 대체됨"])
+        self.assertEqual(len(label_pieces), 3)
 
     def test_notworth_candidates_are_skipped_not_counted_as_proposals(self):
         stubs = Stubs(responses=[NOT_WORTH_JSON, NOT_WORTH_JSON] + [ADVICE[s] for s in CANDIDATE_QUEUE[2:]])
@@ -619,7 +619,7 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(confirmation.unknown, [])
         blocks = self.sends[0]
         self.assertEqual(blocks[1]["type"], "context")
-        self.assertEqual(blocks[1]["elements"][0]["text"], "지난 승인 3 · 했다 2 · 아직 1")
+        self.assertEqual(blocks[1]["elements"][0]["text"], "지난번에 승인한 3건 · 끝남 2 · 아직 1")
         confirmation_events = [r for r in self.stubs.records if r[0] == "card_confirmation"]
         self.assertEqual(
             confirmation_events,
@@ -642,7 +642,9 @@ class GraphTests(unittest.TestCase):
             ["/vault/wiki/wiki-0900.md", "/vault/wiki/wiki-9999.md", "/vault/wiki/wiki-9998.md"],
         )
         blocks = self.sends[-1]
-        self.assertEqual(blocks[1]["elements"][0]["text"], "지난 승인 3 · 했다 0 · 아직 0 · 확인불가 3")
+        self.assertEqual(
+            blocks[1]["elements"][0]["text"], "지난번에 승인한 3건 · 끝남 0 · 아직 0 · 확인 못 함 3"
+        )
         confirmation_events = [r for r in stubs.records if r[0] == "card_confirmation"]
         self.assertEqual(
             confirmation_events,
@@ -712,7 +714,7 @@ class GraphTests(unittest.TestCase):
         graph = self._build(stubs)
         out = graph.invoke({}, {"configurable": {"thread_id": "test-card-empty"}})
         self.assertIsNone(out["confirmation"])
-        self.assertNotIn("지난 승인", _blocks_text(self.sends[-1]))
+        self.assertNotIn("지난번에 승인한", _blocks_text(self.sends[-1]))
         self.assertNotIn("card_confirmation", [r[0] for r in stubs.records])
 
     def test_card_proposal_and_confirmation_events_fire_for_every_row(self):
@@ -887,6 +889,38 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(stubs.repairs_calls, [card_live.REPAIRS_SCAN_LIMIT])
             self.assertEqual([r.subject for r in out["repairs"]], shown)
 
+    def test_a_hold_on_a_group_matches_by_fold_when_its_name_moves(self):
+        # C-CARD-POLISH1 W7: the group is named by its most-used spelling, so a hold written
+        # under the folded name (or the other way round) must still rest the group.
+        groups = [
+            {
+                "subject": "Foodspring_Front",
+                "variants": ["Foodspring_Front", "foodspring front"],
+                "rows": 9,
+                "notes": 2,
+            }
+        ]
+        judgments = {
+            ("Foodspring_Front", ("Foodspring_Front", "foodspring front")): cc.RepairJudgment(
+                subject="Foodspring_Front",
+                variants=["Foodspring_Front", "foodspring front"],
+                verdict="same_name",
+                reason="같은 서비스",
+            )
+        }
+        for held, shown in (
+            (set(), ["Foodspring_Front"]),
+            ({"foodspring-front"}, []),
+            ({"Foodspring_Front"}, []),
+        ):
+            stubs = Stubs(
+                repairs_payload={"groups": groups, "total_groups": 1},
+                held_repair_subjects=held,
+                repair_judgment_items=judgments,
+            )
+            out = self._build(stubs).invoke({}, {"configurable": {"thread_id": f"test-fold-{sorted(held)}"}})
+            self.assertEqual([r.subject for r in out["repairs"]], shown, held)
+
     def test_the_judgment_rides_the_row_it_belongs_to(self):
         stubs = Stubs(
             repairs_payload={"groups": REPAIR_GROUPS, "total_groups": 5},
@@ -932,7 +966,7 @@ class GraphTests(unittest.TestCase):
         )
         self._build(stubs).invoke({}, {"configurable": {"thread_id": "test-score"}})
         text = _blocks_text(self.sends[-1])
-        self.assertIn("채점 · 세션 끝 판정: 표본 부족 3/20", text)
+        self.assertIn("에이전트 판정 점검 · 아직 건수가 모자라요 (3/20)", text)
         self.assertIn("확인용 무작위 표본", text)
         self.assertEqual(stubs.score_calls[0][0], [review])
         shown = [fields for event, fields in stubs.records if event == "verdict_sample_shown"]
@@ -1087,7 +1121,7 @@ class GraphTests(unittest.TestCase):
         )
         self._build(stubs).invoke({}, {"configurable": {"thread_id": "test-score-budget"}})
         text = _blocks_text(self.sends[-1])
-        self.assertIn("채점 · 세션 끝 판정", text)
+        self.assertIn("에이전트 판정 점검", text)
         self.assertIn("확인용 무작위 표본", text)
         self.assertEqual(
             [f["note"] for e, f in stubs.records if e == "verdict_sample_shown"],
@@ -1097,16 +1131,16 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(fit["card_ts"], CARD_TS)
         self.assertEqual(fit["chars"], card_view.card_chars(self.sends[-1]))
         self.assertLessEqual(fit["chars"], card_view.CARD_CHARS_BUDGET)
-        self.assertEqual(fit["text_max"], card_view.TEXT_FLOOR)
+        self.assertEqual(fit["text_max"], card_view.REVIEW_TEXT_MAX)
         self.assertGreater(fit["left_out_advice"] + fit["left_out_repairs"] + fit["left_out_reviews"], 0)
         self.assertEqual((fit["samples_asked"], fit["samples_shown"]), (1, 1))
 
     def test_an_unread_tally_prints_as_unreadable_and_nobody_asked_prints_nothing(self):
         failed = Stubs(score_reading=cc.ScoreReading(score=cc.ScoreUnreadable(reason="boom")))
         self._build(failed).invoke({}, {"configurable": {"thread_id": "test-score-fail"}})
-        self.assertIn("채점 · 읽기 실패", _blocks_text(self.sends[-1]))
+        self.assertIn("에이전트 판정 점검 · 못 읽었어요", _blocks_text(self.sends[-1]))
         self._build(Stubs()).invoke({}, {"configurable": {"thread_id": "test-score-none"}})
-        self.assertNotIn("채점", _blocks_text(self.sends[-1]))
+        self.assertNotIn("에이전트 판정 점검", _blocks_text(self.sends[-1]))
 
     def test_read_repairs_populates_state_once_and_a_dead_door_refuses_the_card(self):
         # AC4: the door's GET is called exactly once, its groups land in state, and a
@@ -3043,6 +3077,98 @@ class WorkAtFallbackTests(unittest.TestCase):
             (9999, "2026-11-01", "work 9999"),
         ]
         self.assertEqual(card_live._work_at(notes, "2026-10-01"), "work 9999")
+
+
+class HeldRepairSubjectsTests(unittest.TestCase):
+    """C-CARD-POLISH1 W7: a hold, a drop or an owner's comment rests the group for the 이레 window."""
+
+    @staticmethod
+    def _events(held: list[dict], comments: list[dict]):
+        def read(name: str, since_hours: int) -> list[dict]:
+            self_calls.append((name, since_hours))
+            return {"repair_reviewed": held, "card_comment": comments}.get(name, [])
+
+        self_calls: list[tuple[str, int]] = []
+        return read, self_calls
+
+    def test_an_owner_comment_on_a_repair_row_rests_the_group(self):
+        comment = {
+            "attributes": {"judge": "owner", "lane": "repair", "subject": "next-step", "text": "합치지 마"}
+        }
+        read, calls = self._events([], [comment])
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), {"next-step"})
+        self.assertIn(("card_comment", 168), calls)
+
+    def test_a_hold_and_a_comment_both_count(self):
+        held = [{"attributes": {"subject": "a-b"}}]
+        comment = {"attributes": {"judge": "owner", "lane": "repair", "subject": "c-d", "text": "x"}}
+        read, _ = self._events(held, [comment])
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), {"a-b", "c-d"})
+
+    def test_comments_that_are_not_the_owners_or_not_on_a_repair_row_do_not_rest_it(self):
+        others = [
+            {"attributes": {"judge": "agent:x", "lane": "repair", "subject": "s1", "text": "x"}},
+            {"attributes": {"judge": "owner", "lane": "review", "note": "n", "text": "x"}},
+        ]
+        read, _ = self._events([], others)
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), set())
+
+    def test_a_repair_comment_without_a_subject_is_refused(self):
+        bad = {"attributes": {"judge": "owner", "lane": "repair", "text": "x"}}
+        read, _ = self._events([], [bad])
+        with mock.patch.object(card_live, "_live_events", side_effect=read), self.assertRaises(ValueError):
+            card_live._held_repair_subjects()
+
+
+class RepairBodyNamesTheSpellingItMergesIntoTests(unittest.TestCase):
+    """C-CARD-POLISH1 W7 (owner 12-17): the card says 「`변종` → `대표`」 and the merge writes exactly
+    that 대표 (door/engine: the group is merged INTO its most-used spelling)."""
+
+    @staticmethod
+    def _text(subject: str, variants: list[str]) -> str:
+        from ohmyboring.i18n import ko
+
+        repair = cc.Repair(subject=subject, variants=variants, rows=9, notes=3, change_rows=4, change_notes=2)
+        block = card_view._repair_section_block(repair, ko.STRINGS)
+        return block["text"]["text"]
+
+    def test_the_dotted_trio_is_merged_into_the_dotted_spelling(self):
+        text = self._text("claude.md", ["claude md", "claude-md", "claude.md"])
+        self.assertTrue(text.startswith("`claude md`, `claude-md` → `claude.md`\n"), text)
+
+    def test_the_spelling_it_merges_into_is_never_shown_as_the_one_that_changes(self):
+        # sorted() puts `Claude_MD` first; listing it as a spelling that changes would be empty
+        text = self._text("Claude_MD", ["Claude_MD", "claude md"])
+        self.assertTrue(text.startswith("`claude md` → `Claude_MD`\n"), text)
+
+
+class FoldSubjectTests(unittest.TestCase):
+    def test_it_folds_like_the_engines_group_key(self):
+        self.assertEqual(cc.fold_subject("  OH-my  Boring  DB "), "oh-my-boring-db")
+        self.assertEqual(cc.fold_subject("a_b--c"), "a-b-c")
+        # a dot counts like `-`, `_` and a space (C-CARD-POLISH1 W7, owner 12-17)
+        self.assertEqual(cc.fold_subject("Claude.MD"), "claude-md")
+        self.assertEqual(cc.fold_subject("claude.md"), cc.fold_subject("claude md"))
+
+
+class WorkLineTests(unittest.TestCase):
+    """C-CARD-POLISH1 W4: a project or a day the title already names is not said twice."""
+
+    def test_the_project_and_day_ride_when_the_title_does_not_name_them(self) -> None:
+        fields = {"project": "ds-pilot", "date": "2026-12-16T09:00:00", "title": "발표 주제 선정"}
+        self.assertEqual(card_live._work_line(fields), "ds-pilot · 12-16 · 발표 주제 선정")
+
+    def test_a_project_and_a_day_inside_the_title_are_left_out(self) -> None:
+        title = "[FEDEV-1301] 시계 표시 정리 (ds-pilot, 2026-12-16)"
+        fields = {"project": "ds-pilot", "date": "2026-12-16T09:00:00", "title": title}
+        self.assertEqual(card_live._work_line(fields), title)
+
+    def test_only_the_repeated_part_goes(self) -> None:
+        fields = {"project": "ds-pilot", "date": "2026-12-16T09:00:00", "title": "정리 (ds-pilot)"}
+        self.assertEqual(card_live._work_line(fields), "12-16 · 정리 (ds-pilot)")
 
 
 if __name__ == "__main__":

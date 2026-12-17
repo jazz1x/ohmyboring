@@ -392,7 +392,7 @@ class ReviewPress(CardPress):
     """The review lane's press — `session` is the proposing session a flip would judge;
     `sessions` is every session the row grouped (the press fans out to all of them; empty
     for an ungrouped row, where `session` alone is the list). `sample` is set only on a
-    확인용 무작위 표본 row, whose buttons are 맞아요/아니에요 alone."""
+    확인용 무작위 표본 row, whose buttons are 채택/거절 alone."""
 
     lane: Literal["review"] = "review"
     choice: Literal["do", "delegate", "defer", "drop"]
@@ -501,6 +501,24 @@ class PostedCard(BaseModel):
 REPAIR_JUDGE_VERDICTS: tuple[str, ...] = ("same_name", "generic", "unsure")
 
 
+def fold_subject(subject: str) -> str:
+    """The engine's `ingest::group_key`: lowercase, whitespace/`_`/`-`/`.` runs folded into one `-`
+    (a dot counts like the others — `claude.md`, `claude-md`, `claude md` are one group).
+    An 이름 맞추기 group is named by its most-used raw spelling, which can move as rows come and
+    go, so a hold or a comment on the group is matched by this fold, not by the spelling."""
+    out: list[str] = []
+    prev_sep = False
+    for ch in subject.lower():
+        if ch.isspace() or ch in "_-.":
+            prev_sep = True
+            continue
+        if prev_sep and out:
+            out.append("-")
+        prev_sep = False
+        out.append(ch)
+    return "".join(out)
+
+
 class RepairJudgment(BaseModel):
     """One 이름 맞추기 group's agent judgment — the verdict the repair-judge run left on a
     repair_judged 사건 and the card rides on its row (이유 한 줄 + 철자 목록 전부). `judge`
@@ -543,6 +561,10 @@ class Repair(BaseModel):
     variants: list[str] = Field(min_length=2)
     rows: int
     notes: int
+    #: What the merge changes: the rows (and their notes) NOT already spelled as `subject`. An
+    #: older engine does not send them; the card then says no count rather than the total.
+    change_rows: int | None = None
+    change_notes: int | None = None
     judgment: RepairJudgment | None = None
     #: "concept" rows come from GET /repairs/concept-variants: `subject` is the canonical's
     #: label, `variants` every member's label (canonical first), `canonical` the key the merge

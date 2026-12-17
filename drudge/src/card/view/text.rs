@@ -1,6 +1,7 @@
 //! The strings the card's blocks are made of (`card_view`'s text helpers): a note's short label,
 //! a vault string cut to fit a line, and the part of a stored sentence that reads as a quote.
 
+use crate::card::types::MIN_QUOTE_CHARS;
 use crate::hook::pyfmt::{collapse, is_py_space, rstrip};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -56,6 +57,37 @@ fn trim_end(s: &str) -> String {
     rstrip(s).to_owned()
 }
 
+/// A quote that ends on one of these reads as finished; any other ending gets a `…`.
+const QUOTE_END_CHARS: &str = ".!?。…)]」』\"'`다요죠까음함됨임";
+const SENTENCE_END_CHARS: &str = ".!?。";
+
+/// `card_view.quote_shown`: the quote as the card shows it — whole when it fits, else cut on the
+/// last sentence end in the first `limit` chars (past their middle), else on a word with `…`
+/// after it. A quote that fits but does not end like a sentence was stored cut off and gets
+/// the `…` too (only from `MIN_QUOTE_CHARS` on: a stored quote is never shorter).
+pub fn quote_shown(quote: &str, limit: usize) -> String {
+    let chars: Vec<char> = quote.chars().collect();
+    if chars.len() <= limit {
+        let tail = rstrip(quote);
+        return match tail.chars().last() {
+            Some(last)
+                if tail.chars().count() >= MIN_QUOTE_CHARS && !QUOTE_END_CHARS.contains(last) =>
+            {
+                format!("{tail}…")
+            }
+            _ => tail.to_owned(),
+        };
+    }
+    for i in (limit / 2..limit).rev() {
+        if SENTENCE_END_CHARS.contains(chars[i])
+            && (i + 1 == chars.len() || is_py_space(chars[i + 1]))
+        {
+            return chars[..=i].iter().collect();
+        }
+    }
+    cut_words(quote, limit)
+}
+
 /// A vault string shown as-is in mrkdwn, cut to `limit`.
 pub fn mrkdwn_plain(text: &str, limit: usize) -> String {
     escape_mrkdwn(&cut_words(text, limit))
@@ -100,6 +132,25 @@ fn unclosed_from(chars: &[char]) -> usize {
         }
     }
     opened.into_iter().chain(tick).min().unwrap_or(chars.len())
+}
+
+static PER_NOTE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b[Pp]er\s+wiki-\d+\s*[:,]?\s*").ok());
+static NOTE_NUMBER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"wiki-\d+").ok());
+
+/// `card_view.plain_reason`: a stored reason as the owner may read it — a 「per wiki-N」 lead-in
+/// is taken out, and a reason that still spells a note number says nothing without it, so it
+/// comes back empty.
+pub fn plain_reason(reason: &str) -> String {
+    let text = match PER_NOTE.as_ref() {
+        Some(re) if re.is_match(reason) => collapse(&re.replace_all(reason, "")),
+        _ => reason.to_owned(),
+    };
+    if NOTE_NUMBER.as_ref().is_some_and(|re| re.is_match(&text)) {
+        String::new()
+    } else {
+        text
+    }
 }
 
 /// The part of a stored reason sentence that reads as a quote: it begins on a whole word and
@@ -213,6 +264,30 @@ mod tests {
         assert!(!is_whole_sentence("it ends here.", "it ends here."));
         assert!(is_korean(s));
         assert!(!is_korean("only english words"));
+    }
+
+    #[test]
+    fn a_quote_is_cut_on_a_sentence_or_a_word_never_mid_word() {
+        let whole = "배포 전에 점검표를 훑지 않아 사고가 두 번 났다.";
+        assert_eq!(quote_shown(whole, 90), whole);
+        let first = "첫 문장은 여기서 끝납니다 그리고 이 문장은 조금 더 길게 이어집니다.";
+        let quote = format!(
+            "{first} 둘째 문장은 한계를 넘어서 잘려야 합니다 그래서 보이지 않습니다 정말로요."
+        );
+        assert_eq!(quote_shown(&quote, 40), first);
+        let words = "CARGO_TARGET_DIR 가 상대 경로면 워크트리마다 다른 폴더를 가리켜서 빌드가 매번 처음부터 다시 돈다";
+        let shown = quote_shown(words, 40);
+        assert!(shown.ends_with('…') && shown.chars().count() <= 40);
+        let kept = shown.chars().count() - 1;
+        assert_eq!(
+            words.chars().nth(kept),
+            Some(' '),
+            "cut inside a word: {shown}"
+        );
+        assert_eq!(
+            quote_shown("여러 PR 을 연달아 머지하면, 끝에 합친", 90),
+            "여러 PR 을 연달아 머지하면, 끝에 합친…"
+        );
     }
 
     #[test]

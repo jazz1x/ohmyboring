@@ -1003,6 +1003,33 @@ class WriterCase(unittest.TestCase):
         self.assertEqual(self.sql_with("FROM (SELECT c.subject, c.predicate, max(c.valid_from)"), [])
         self.assertTrue(self.sql_with("GROUP BY subject, predicate, source_path"))
 
+    def test_a_merged_name_group_is_written_under_the_alias(self):
+        # C-CARD-POLISH1 W7 (owner 12-17): 이름 합치기가 정한 철자(claim_subject_alias)로 쓴다 —
+        # remember 가 다시 접은 이름으로 되돌리지 않는다. 별칭이 없으면 전과 같다(통제군).
+        args = {
+            "title": "합친 이름",
+            "body": "본문",
+            "claims": [{"subject": "Claude MD", "predicate": "rule", "value": "v", "kind": "fact"}],
+        }
+        base = _handler(self.sql)
+
+        def with_alias(sql, params):
+            if "FROM claim_subject_alias" in sql:
+                return [("claude-md", "claude.md")] if "claude-md" in params["keys"] else []
+            return base(sql, params)
+
+        self.write(args, self.deps(with_alias))
+        claim = self.sql_with("INSERT INTO claim")[0][1]
+        self.assertEqual(claim["subject"], "claude.md")
+        self.assertIn(
+            ("claims", "claim:claude.md:rule"),
+            [(p["kind"], p["dst"]) for _, p in self.sql_with("INSERT INTO edge")],
+        )
+
+        self.sql.clear()
+        self.write({**args, "title": "합치지 않은 이름", "body": "다른 본문"}, self.deps())
+        self.assertEqual(self.sql_with("INSERT INTO claim")[0][1]["subject"], "claude-md")
+
     def test_anchor_ported_from_body_citation(self):
         args = {
             "title": "앵커 시험",
