@@ -535,6 +535,55 @@ fn flows() -> Vec<Flow> {
             ]),
             door(remembered()),
         ),
+        // one line of nothing but titles: the line is not content, whatever its length
+        flow(
+            "title-bare-repair-fixes",
+            "headings",
+            model(&[headings_note_of("## 결과"), good()]),
+            door(remembered()),
+        ),
+        flow(
+            "title-bare-repair-empty",
+            "headings",
+            model(&[headings_note_of("## 결과"), headings_note_of("## 결과")]),
+            door(remembered()),
+        ),
+        flow(
+            "titles-one-line-repair-fixes",
+            "headings",
+            model(&[headings_note_of("## 배경 / 문제 ## 결정 ## 결과"), good()]),
+            door(remembered()),
+        ),
+        flow(
+            "titles-one-line-repair-empty",
+            "headings",
+            model(&[
+                headings_note_of("## 배경 / 문제 ## 결정 ## 결과"),
+                headings_note_of("## 배경 / 문제 ## 결정 ## 결과"),
+            ]),
+            door(remembered()),
+        ),
+        flow(
+            "title-ja-repair-fixes",
+            "headings",
+            model(&[headings_note_of("## 結果"), good()]),
+            door(remembered()),
+        ),
+        flow(
+            "title-ja-repair-empty",
+            "headings",
+            model(&[headings_note_of("## 結果"), headings_note_of("## 結果")]),
+            door(remembered()),
+        ),
+        flow(
+            "title-en-repair-empty",
+            "headings",
+            model(&[
+                headings_note_of("## Background / Problem"),
+                headings_note_of("## Background / Problem"),
+            ]),
+            door(remembered()),
+        ),
         // ───────── the door's answers
         flow(
             "door-5xx-then-ok",
@@ -1485,41 +1534,63 @@ fn remembered_body(r: &Ran) -> String {
         .to_owned()
 }
 
-/// Python fault 3: a chunk whose body is only headings. `merge` turns it into prose and the note
-/// reads as covering that chunk; Rust counts the chunk as unanswered and says so.
+/// Python fault 3: a chunk whose body is only headings (one title, a line of titles, several
+/// headings, in any language). `merge` turns it into prose and the note reads as covering that chunk;
+/// Rust counts the chunk as unanswered and says so. A title with text after it stays covered in both.
 pub fn chunk_heading_scene() {
     python_ready();
     let n = |t: &str| note(t, &rich_body(EVIDENCE));
-    let answers = vec![
-        reply(&headings_note()),
-        reply(&n("second")),
-        reply(&n("third")),
+    // (body, what python's merge makes of it, is the chunk empty of content)
+    let cases = [
+        (
+            "## 배경 / 문제\n## 결정\n## 근거\n## 결과\n## 남은 일",
+            "배경 / 문제",
+            true,
+        ),
+        ("## 결과", "결과", true),
+        ("## 배경 / 문제 ## 결정 ## 결과", "배경 / 문제", true),
+        ("## 結果", "結果", true),
+        ("## Background / Problem", "Background / Problem", true),
+        ("## 결과 모두 통과", "결과 모두 통과", false),
     ];
-    let f = flow("chunk-headings-only", "faults", answers, vec![remembered()])
-        .text(&turns(6))
-        .env("DISTILL_CLAMP", "260");
-    let tmp = tempfile::tempdir().unwrap();
-    let py = run_python(&f, &tmp.path().join("py"));
-    let rs = run_rust(&f, &tmp.path().join("rs"));
-    let (py_body, rs_body) = (remembered_body(&py), remembered_body(&rs));
-    assert!(
-        py_body.contains("**[조각 1/3] 수집 정리**\n\n배경 / 문제"),
-        "python takes the headings as chunk 1: {py_body}"
-    );
-    assert!(
-        !py_body.contains("만 증류함"),
-        "python says nothing is missing"
-    );
-    assert!(
-        rs_body.contains("조각 2/3 만 증류함 — 모델 답 없음(조각 1)"),
-        "rust: {rs_body}"
-    );
-    assert!(
-        !rs_body.contains("배경 / 문제"),
-        "rust leaves the headings out"
-    );
+    for (body, prose, empty) in cases {
+        let answers = vec![
+            reply(&headings_note_of(body)),
+            reply(&n("second")),
+            reply(&n("third")),
+        ];
+        let f = flow("chunk-headings-only", "faults", answers, vec![remembered()])
+            .text(&turns(6))
+            .env("DISTILL_CLAMP", "260");
+        let tmp = tempfile::tempdir().unwrap();
+        let py = run_python(&f, &tmp.path().join("py"));
+        let rs = run_rust(&f, &tmp.path().join("rs"));
+        let (py_body, rs_body) = (remembered_body(&py), remembered_body(&rs));
+        assert!(
+            py_body.contains(&format!("**[조각 1/3] 수집 정리**\n\n{prose}")),
+            "python takes {body:?} as chunk 1: {py_body}"
+        );
+        assert!(
+            !py_body.contains("만 증류함"),
+            "python says nothing is missing for {body:?}"
+        );
+        if empty {
+            assert!(
+                rs_body.contains("조각 2/3 만 증류함 — 모델 답 없음(조각 1)"),
+                "rust {body:?}: {rs_body}"
+            );
+            assert!(!rs_body.contains(prose), "rust leaves {body:?} out");
+        } else {
+            assert!(
+                !rs_body.contains("만 증류함") && rs_body.contains(prose),
+                "rust keeps {body:?}: {rs_body}"
+            );
+        }
+    }
     eprintln!(
-        "chunk heading scene: python covers chunk 1 with its headings; rust reports it unanswered"
+        "chunk heading scene: {} of {} bodies: python covers chunk 1 with them; rust reports the empty ones unanswered",
+        cases.len(),
+        cases.len()
     );
 }
 
