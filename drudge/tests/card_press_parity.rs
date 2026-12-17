@@ -17,7 +17,9 @@
 //! loopback by the shim in `tests/fixtures/card_press_parity`.
 //!
 //! The 62 tests of `test_boring_card.py`, by what became of each (S = a scene here, R = a Rust-only
-//! test below, H = `tests/hermes_card_hook.rs`, — = no Rust counterpart, with the reason):
+//! test below, H = `tests/hermes_card_hook.rs`, — = no Rust counterpart, with the reason). The
+//! numbers in parentheses are rough group sizes (a test can sit in two groups), not a partition;
+//! the list of tests with no counterpart at the end is exact:
 //! - import path langchain-free, register without BORING_HOME, plugin reads the card root,
 //!   (3 tests) —: there is no registration and no Python import path; the hook is the entry.
 //! - register without owner id, register hands the handler the `card:` ids, handler acks first
