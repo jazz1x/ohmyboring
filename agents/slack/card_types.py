@@ -392,7 +392,7 @@ class ReviewPress(CardPress):
     """The review lane's press — `session` is the proposing session a flip would judge;
     `sessions` is every session the row grouped (the press fans out to all of them; empty
     for an ungrouped row, where `session` alone is the list). `sample` is set only on a
-    확인용 무작위 표본 row, whose buttons are 맞아요/아니에요 alone."""
+    확인용 무작위 표본 row, whose buttons are 채택/거절 alone."""
 
     lane: Literal["review"] = "review"
     choice: Literal["do", "delegate", "defer", "drop"]

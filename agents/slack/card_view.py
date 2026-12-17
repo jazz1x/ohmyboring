@@ -82,6 +82,7 @@ from card_types import (  # noqa: E402
 
 from ohmyboring.config import FileLink, NoteLink, ObsidianLink  # noqa: E402
 from ohmyboring.i18n import card as card_i18n  # noqa: E402
+from ohmyboring.i18n import josa  # noqa: E402
 
 #: Language-independent register glyphs — the words come from card_i18n.REGISTER_LABELS.
 REGISTER_ICONS: dict[str, str] = {
@@ -495,12 +496,22 @@ def _repair_tag_block(idx: int, total: int, repair: Repair, strings: dict[str, s
 def _repair_section_block(repair: Repair, strings: dict[str, str]) -> dict:
     if repair.kind == "concept":
         # variants[0] is the canonical itself; the names that change are the rest
+        variant = "`, `".join(repair.variants[1:])
         body = strings["repair_body_concept"].format(
-            variant="`, `".join(repair.variants[1:]), notes=repair.notes, subject=repair.subject
+            variant=variant,
+            variant_eul=josa.particle(variant, "eul"),
+            notes=repair.notes,
+            subject=repair.subject,
+            subject_euro=josa.particle(repair.subject, "euro"),
         )
         return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
     body = strings["repair_body"].format(
-        variant=repair.variants[0], rows=f"{repair.rows:,}", notes=repair.notes, subject=repair.subject
+        variant=repair.variants[0],
+        variant_ira=josa.particle(repair.variants[0], "ira"),
+        rows=f"{repair.rows:,}",
+        notes=repair.notes,
+        subject=repair.subject,
+        subject_euro=josa.particle(repair.subject, "euro"),
     )
     return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
 
@@ -754,7 +765,7 @@ def _review_buttons(idx: int, strings: dict[str, str]) -> list[tuple[str, dict]]
 def _review_actions_block(
     idx: int, review: ProposedVerdict, strings: dict[str, str], *, sample: bool = False
 ) -> dict:
-    # 맞아요/아니에요는 오너 판정, 맡길게요는 에이전트 판정을 그대로 받는 맡긴 판정,
+    # 채택/거절은 오너 판정, 맡길게요는 에이전트 판정을 그대로 받는 맡긴 판정,
     # 보류는 판정 없이 사건 한 줄 — 넷 다 묶인 세션 전부에 닿는다. 안 누르는 것도 여전히
     # 아무 흔적 없는 보류다.
     if sample:
@@ -1257,7 +1268,7 @@ def build_card(
     `reviews` leaves the card exactly as it was —
     a zero-proposal morning must not change the card's shape.
     `score` adds the 채점 줄 right under the head lines; `samples` adds the 확인용 무작위 표본
-    below the review lane, 맞아요/아니에요 only, idx slots after the reviews. The score line
+    below the review lane, 채택/거절 only, idx slots after the reviews. The score line
     and the first sample never give way: the lanes above reserve that sample's blocks (a
     second one rides only in what is left under the 50-block cap), and `caps`
     (the first n rows of a lane) is how a caller makes room — what a lane left out, by cap

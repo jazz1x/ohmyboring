@@ -2560,11 +2560,89 @@ fn quote_scenes() -> Vec<Case> {
     ]
 }
 
+/// One claim-subject repair row whose first spelling and name end in the given sounds; the card
+/// must pick 이라고/라고 and 으로/로 from them.
+fn particle_scene(
+    name: &str,
+    subject: &'static str,
+    first: &'static str,
+    has: Vec<&'static str>,
+) -> Case {
+    with(name, has.into_iter().map(Expect::Has).collect(), move |c| {
+        c.split = json!({"groups": [group(subject, &[first, subject], 9, 2)], "total_groups": 1});
+        put(
+            c,
+            "repair_judged",
+            vec![judged(subject, &[first, subject], "same_name")],
+        );
+    })
+}
+
 /// C-CARD-POLISH1 W3 · W4 · W5: no note number on the card, a 「근거」 link instead; the work line
 /// names a project and a day once; the guide lines are plain words.
 fn polish_scenes() -> Vec<Case> {
     let obsidian = r#"{"note_lang": "ko", "card": {"note_links": {"obsidian": {"vault": "내 볼트", "folder": "wiki"}}}}"#;
     vec![
+        // same meaning, same word: the accept / reject pair reads 채택 / 거절 on every lane
+        with(
+            "polish-the-same-meaning-wears-the-same-button-word",
+            vec![
+                Expect::Has("\"text\":\"채택\""),
+                Expect::Has("\"text\":\"거절\""),
+                Expect::Lacks("\"text\":\"실행\""),
+                Expect::Lacks("\"text\":\"맞아요\""),
+                Expect::Lacks("\"text\":\"아니에요\""),
+            ],
+            |_| {},
+        ),
+        particle_scene(
+            "polish-particle-after-a-batchim",
+            "배포점",
+            "배포 점검",
+            vec!["`배포 점검` 이라고 적힌", "`배포점` 으로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-a-vowel",
+            "릴리스노트",
+            "릴리스",
+            vec!["`릴리스` 라고 적힌", "`릴리스노트` 로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-rieul",
+            "서울",
+            "서 울",
+            vec!["`서 울` 이라고 적힌", "`서울` 로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-rieul-first-spelling",
+            "서울시",
+            "서울",
+            vec!["`서울` 이라고 적힌", "`서울시` 로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-english",
+            "deploy",
+            "Main-N",
+            vec!["`Main-N` 이라고 적힌", "`deploy` 로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-english-batchim-letter",
+            "main-n",
+            "Deploy",
+            vec!["`Deploy` 라고 적힌", "`main-n` 으로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-a-digit",
+            "v6",
+            "V-2",
+            vec!["`V-2` 라고 적힌", "`v6` 으로 통일"],
+        ),
+        particle_scene(
+            "polish-particle-after-a-digit-rieul",
+            "v7",
+            "V-3",
+            vec!["`V-3` 이라고 적힌", "`v7` 로 통일"],
+        ),
         with(
             "polish-evidence-is-a-link-when-a-note-link-is-configured",
             vec![
@@ -3691,7 +3769,7 @@ fn fit_scenes() -> Vec<Case> {
     vec![
         text_scene(
             "fit-first-attempt-exactly-9000",
-            4864,
+            4867,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("text_max", 200),
@@ -3702,9 +3780,9 @@ fn fit_scenes() -> Vec<Case> {
         // text stays at 200 and the review row goes to 더보기.
         text_scene(
             "fit-9001-keeps-the-text-at-200-and-gives-up-the-review-row",
-            4865,
+            4868,
             vec![
-                Expect::Fit("chars", 8129),
+                Expect::Fit("chars", 8132),
                 Expect::Fit("text_max", 200),
                 Expect::LeftOut(1),
                 Expect::Has("1건 더 있어요"),
@@ -3715,16 +3793,16 @@ fn fit_scenes() -> Vec<Case> {
             "fit-whole-card-with-every-lane",
             0,
             vec![
-                Expect::Fit("chars", 8775),
+                Expect::Fit("chars", 8763),
                 Expect::Fit("samples_shown", 2),
                 Expect::LeftOut(0),
             ],
         ),
         full_scene(
             "fit-second-sample-goes-first",
-            226,
+            238,
             vec![
-                Expect::Fit("chars", 8493),
+                Expect::Fit("chars", 8496),
                 Expect::Fit("text_max", 200),
                 Expect::Fit("samples_asked", 2),
                 Expect::Fit("samples_shown", 1),
@@ -3732,7 +3810,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-review-row-goes-next-exactly-9000",
-            1443,
+            1449,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 1),
@@ -3741,15 +3819,15 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-char-more-and-a-second-review-row-goes",
-            1444,
+            1450,
             vec![
-                Expect::Fit("chars", 8062),
+                Expect::Fit("chars", 8065),
                 Expect::Fit("left_out_reviews", 2),
             ],
         ),
         full_scene(
             "fit-two-review-rows-exactly-9000",
-            2382,
+            2385,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 2),
@@ -3766,7 +3844,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-repair-row-exactly-9000",
-            4072,
+            4073,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 1),
@@ -3775,7 +3853,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-repair-row-exactly-9000",
-            5052,
+            5055,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 2),
@@ -3784,7 +3862,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-advice-row-exactly-9000",
-            5712,
+            5715,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_advice", 1),
@@ -3792,9 +3870,9 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-advice-row-goes-last",
-            5713,
+            5716,
             vec![
-                Expect::Fit("chars", 2399),
+                Expect::Fit("chars", 2396),
                 Expect::Fit("left_out_advice", 2),
             ],
         ),
@@ -3803,7 +3881,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(50),
                 Expect::LeftOut(0),
-                Expect::Fit("chars", 8534),
+                Expect::Fit("chars", 8536),
             ],
             |c| {
                 empty(c);
@@ -3818,7 +3896,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(47),
                 Expect::LeftOut(1),
-                Expect::Fit("chars", 7966),
+                Expect::Fit("chars", 7968),
             ],
             |c| {
                 empty(c);

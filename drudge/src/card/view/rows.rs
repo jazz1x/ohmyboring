@@ -14,6 +14,7 @@ use crate::card::config::NoteLink;
 use crate::card::cross_check::Confirmation;
 use crate::card::door::quote_but;
 use crate::card::i18n::{Labels, Strings, fill};
+use crate::card::josa::{self, Kind};
 use crate::card::pytime::kst_minute;
 use crate::card::score::{AGREEMENT_FLOOR, MIN_COMPARED};
 use crate::card::types::{Evidence, Pairs, Proposal, Repair, RepairKind, Review, Score};
@@ -551,18 +552,23 @@ fn repair_section_block(r: &Repair, strings: &Strings) -> J {
             strings.repair_body_concept,
             &[
                 ("variant", &variant),
+                ("variant_eul", josa::particle(&variant, Kind::Eul)),
                 ("notes", &notes),
                 ("subject", &r.subject),
+                ("subject_euro", josa::particle(&r.subject, Kind::Euro)),
             ],
         ));
     }
+    let variant = r.variants.first().map_or("", String::as_str);
     section(&fill(
         strings.repair_body,
         &[
-            ("variant", r.variants.first().map_or("", String::as_str)),
+            ("variant", variant),
+            ("variant_ira", josa::particle(variant, Kind::Ira)),
             ("rows", &thousands(r.rows)),
             ("notes", &notes),
             ("subject", &r.subject),
+            ("subject_euro", josa::particle(&r.subject, Kind::Euro)),
         ],
     ))
 }

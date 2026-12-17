@@ -19,6 +19,7 @@ import card_view as cv  # noqa: E402
 
 from ohmyboring.config import ObsidianLink  # noqa: E402
 from ohmyboring.i18n import card as card_i18n  # noqa: E402
+from ohmyboring.i18n import josa  # noqa: E402
 
 # The happy path's candidate order is: f64_risk (priority) → wiki-0536 → wiki-0576 →
 # essential_mode → draft_wiring (recurrence sources are sorted, so 0536 precedes 0576).
@@ -263,6 +264,47 @@ class CardI18nTests(unittest.TestCase):
         self.assertIsNotNone(_LATIN_SENTENCE.search("오늘 제안 please do the thing now"))
         self.assertIsNotNone(_HANGUL.search("Today's picks 오늘"))
         self.assertIsNotNone(_HANGUL.search("今日の提案 오늘"))
+
+
+class JosaTests(unittest.TestCase):
+    """The particle after a quoted name follows the name's last sound (mirrored in josa.rs)."""
+
+    def test_hangul_by_batchim(self):
+        self.assertEqual(josa.particle("배포 점검", "ira"), "이라고")
+        self.assertEqual(josa.particle("릴리스", "ira"), "라고")
+        self.assertEqual(josa.particle("배포점", "euro"), "으로")
+        self.assertEqual(josa.particle("릴리스", "euro"), "로")
+
+    def test_rieul_takes_ro_but_still_has_a_batchim_elsewhere(self):
+        self.assertEqual(josa.particle("서울", "euro"), "로")
+        self.assertEqual(josa.particle("서울", "ira"), "이라고")
+        self.assertEqual(josa.particle("서울", "eul"), "을")
+
+    def test_english_by_letter_name_and_digits_by_korean_reading(self):
+        self.assertEqual(josa.particle("deploy", "euro"), "로")
+        self.assertEqual(josa.particle("claude.md", "euro"), "로")
+        self.assertEqual(josa.particle("kubectl", "euro"), "로")
+        self.assertEqual(josa.particle("main-n", "eun"), "은")
+        self.assertEqual(josa.particle("v2", "i"), "가")
+        self.assertEqual(josa.particle("v3", "i"), "이")
+        self.assertEqual(josa.particle("v6", "euro"), "으로")
+        self.assertEqual(josa.particle("v7", "euro"), "로")
+
+    def test_marks_are_skipped_and_nothing_readable_takes_the_vowel_form(self):
+        self.assertEqual(josa.particle("점검)", "eul"), "을")
+        self.assertEqual(josa.particle("", "eun"), "는")
+        self.assertEqual(josa.particle("!!", "i"), "가")
+
+    def test_the_repair_card_uses_it(self):
+        def body(subject: str, variant: str) -> str:
+            repair = cc.Repair(subject=subject, variants=[variant, subject], rows=3, notes=1)
+            return cv._repair_section_block(repair, card_i18n.STRINGS["ko"])["text"]["text"]
+
+        self.assertIn("`배포 점검` 이라고 적힌", body("배포점", "배포 점검"))
+        self.assertIn("철자를 `배포점` 으로 통일", body("배포점", "배포 점검"))
+        self.assertIn("철자를 `deploy` 로 통일", body("deploy", "Deploy"))
+        self.assertIn("`claude.md` 로 통일", body("claude.md", "claude md"))
+        self.assertIn("`v6` 으로 통일", body("v6", "V-6"))
 
 
 class QuoteShownTests(unittest.TestCase):
@@ -525,7 +567,7 @@ class CardV2ShapeTests(unittest.TestCase):
             {"card:0:do", "card:0:defer", "card:0:drop", "card:0:comment", "card:0:unclear"},
         )
         labels = {el["action_id"]: el["text"]["text"] for el in repair_action_row["elements"]}
-        self.assertEqual(labels["card:0:do"], "실행")
+        self.assertEqual(labels["card:0:do"], "채택")
         # the advice row's own button idx is offset by n_repairs=1, not 0
         advice_action_row = [b for b in blocks if b["type"] == "actions"][1]
         self.assertEqual(
@@ -644,7 +686,7 @@ class CardV2ShapeTests(unittest.TestCase):
             )
         self.assertEqual(
             [el["text"]["text"] for el in action_rows[1]["elements"]],
-            ["맞아요", "아니에요", "맡길게요", "보류", "💬 코멘트", "모르겠음"],
+            ["채택", "거절", "맡길게요", "보류", "💬 코멘트", "모르겠음"],
         )
         tag = next(b for b in blocks if b["type"] == "section" and "wiki-0700" in _blocks_text([b]))
         self.assertEqual(
@@ -677,7 +719,7 @@ class CardV2ShapeTests(unittest.TestCase):
             for b in judged
             if b["type"] == "context" and any(k in _blocks_text([b]) for k in ("✓", "↺", "⏸"))
         ]
-        self.assertEqual(marks[0]["elements"][0]["text"], "✓ 맞음")
+        self.assertEqual(marks[0]["elements"][0]["text"], "✓ 채택")
         self.assertEqual(marks[1]["elements"][0]["text"], "↺ 뒤집음 — 소유자 판정으로 틀린 노트")
         self.assertEqual(marks[2]["elements"][0]["text"], "✓ 맡김 — 에이전트 판정 그대로")
         self.assertEqual(marks[3]["elements"][0]["text"], "⏸ 보류 — 7일 뒤에 다시 올려요")
@@ -1489,7 +1531,7 @@ class ConfirmSampleRowTests(unittest.TestCase):
             self.assertEqual(
                 [el["action_id"] for el in actions["elements"]], [f"card:{slot}:do", f"card:{slot}:drop"]
             )
-            self.assertEqual([el["text"]["text"] for el in actions["elements"]], ["맞아요", "아니에요"])
+            self.assertEqual([el["text"]["text"] for el in actions["elements"]], ["채택", "거절"])
             for el in actions["elements"]:
                 self.assertEqual(json.loads(el["value"])["sample"], "confirm")
         self.assertNotIn("value", review_actions["elements"][0])

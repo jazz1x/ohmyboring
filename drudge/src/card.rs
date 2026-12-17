@@ -16,6 +16,7 @@ pub mod cross_check;
 pub mod door;
 pub mod history;
 pub mod i18n;
+pub mod josa;
 pub mod morning;
 pub mod mt;
 pub mod pairs;
