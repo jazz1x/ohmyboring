@@ -100,14 +100,23 @@ def is_revise_prompt(prompt: str) -> bool:
     return prompt.startswith(REVISE_HEAD)
 
 
-def build_revise_prompt(bottleneck: str, advice: str, lang: str, flagged: list[str]) -> str:
-    """One goal, one line. After a flagged pass the same prompt carries what was left."""
+def build_revise_prompt(
+    bottleneck: str,
+    advice: str,
+    lang: str,
+    flagged: list[str],
+    quotes: list[str],
+    records: list[str],
+) -> str:
+    """One goal, one line. After a flagged pass the same prompt carries what was left, and the
+    notes' own words the two sentences came from — the only place a name's meaning may come from."""
     lines = [
         REVISE_HEAD,
         "목표: 처음 읽는 사람이 한 번에 이해한다.",
         "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 그대로 쓰지 않는다. "
-        "지우고 얼버무리지 말고, 그것이 무엇인지 풀어서 한 문장 안에 쓴다 "
-        "(「부품」「구성 요소」 같은 뭉뚱그린 말로 바꾸지 않는다).",
+        "이름의 뜻은 아래 근거와 과거 기록에 적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다 "
+        "(「부품」「구성 요소」 같은 뭉뚱그린 말로도 바꾸지 않는다). "
+        "오늘 할 것도 근거가 말하는 일 밖으로 나가지 않는다.",
         "대괄호([ ])는 남기지 않는다.",
     ]
     if flagged:
@@ -116,6 +125,8 @@ def build_revise_prompt(bottleneck: str, advice: str, lang: str, flagged: list[s
         "",
         f"병목: {bottleneck}",
         f"오늘 할 것: {advice}",
+        *(f"근거: {quote}" for quote in quotes),
+        *(["", "과거 기록:", *records] if records else []),
         "",
         '아래 JSON 하나만 출력하라: {"bottleneck": "...", "advice": "..."}',
         card_advice.ADVICE_LANG_INSTRUCTION.get(lang, card_advice.ADVICE_LANG_INSTRUCTION["en"]),
@@ -150,7 +161,7 @@ def _facts_to_keep(original: str) -> set[str]:
     return polish.facts(plain)
 
 
-def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str) -> Revised:
+def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str, records: list[str]) -> Revised:
     """Rewrite the proposal's two sentences once (twice when the checker still flags the first
     rewrite). The original stays when a rewrite loses a number, cannot be parsed, or is still
     flagged after the second pass — the model proposes, this function decides."""
@@ -158,8 +169,11 @@ def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str) -> Revis
     keep = _facts_to_keep(original)
     bottleneck, advice = proposal.bottleneck, proposal.advice
     flagged: list[str] = []
+    quotes = [" ".join(e.quote.split()) for e in proposal.evidence]
     for _ in range(REWRITE_PASSES):
-        parsed = parse_revision(invoke(build_revise_prompt(bottleneck, advice, lang, flagged)))
+        parsed = parse_revision(
+            invoke(build_revise_prompt(bottleneck, advice, lang, flagged, quotes, records))
+        )
         if parsed is None:
             return Revised(proposal, "unusable")
         bottleneck, advice = parsed

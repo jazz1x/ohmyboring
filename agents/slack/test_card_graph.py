@@ -2962,6 +2962,31 @@ class AdviceAheadTests(unittest.TestCase):
         self.assertEqual({f["day"] for f in written}, {aw.today_kst()})
         self.assertEqual(len(stubs.revise_calls), 3)
         self.assertEqual(len(stubs.propose_calls), 3)
+        # the rewrite reads what the first write read of the hits (card polish 2)
+        # ... and each proposal gets its own records and its own evidence quote, no other's
+        seen = []
+        for call in stubs.revise_calls:
+            subject = call.split("병목: ", 1)[1].split(" 병목", 1)[0]
+            note = CANDIDATE_HITS[subject][0]["source_path"]
+            quote = NOTE_TEXTS[note].splitlines()[1]
+            self.assertEqual(
+                [line for line in call.splitlines() if line.startswith("근거: ")], [f"근거: {quote}"]
+            )
+            block = call.split("\n과거 기록:\n", 1)[1].split("\n\n", 1)[0]
+            # the search hit's snippet, or — for a recurrence, whose own note is read whole — its text
+            own = (
+                NOTE_TEXTS[note].splitlines()[1]
+                if subject.startswith("/vault/")
+                else CANDIDATE_HITS[subject][0]["snippet"]
+            )
+            lines = block.splitlines()
+            self.assertIn(own, lines)
+            for other in set(CANDIDATE_HITS) - {subject}:
+                other_note = CANDIDATE_HITS[other][0]["source_path"]
+                self.assertNotIn(NOTE_TEXTS[other_note].splitlines()[1], lines)
+                self.assertNotIn(CANDIDATE_HITS[other][0]["snippet"], lines)
+            seen.append(subject)
+        self.assertEqual(len(set(seen)), 3)
         self.assertEqual(self.sends, [])
         self.assertEqual(self.handovers, [])
         self.assertEqual([name for name, _ in events if name != aw.EVENT], [aw.RUN_EVENT])
