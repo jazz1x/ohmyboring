@@ -531,6 +531,12 @@ enum CollectCmd {
         /// queue the NEWEST session now, ignoring done markers and writing none
         #[arg(long)]
         now: bool,
+        /// report the queue, markers and workers instead of distilling
+        #[arg(long)]
+        status: bool,
+        /// with --status: exit 1 unless one scheduler owns the ingestion and no marker is stuck
+        #[arg(long, requires = "status")]
+        strict: bool,
     },
     /// Claude Code sessions the SessionEnd hook missed → the distill queue (COLLECT_LIMIT per run)
     Claude {
@@ -615,12 +621,17 @@ async fn main() -> Result<()> {
     if let Cmd::Collect { sub } = &cli.cmd {
         let env = drudge::hook::Env::from_process();
         let outcome = match sub {
-            CollectCmd::Codex { now } => {
-                drudge::hook::collect_codex::run(
-                    drudge::hook::collect_codex::Args { now: *now },
-                    &env,
-                )
-                .await
+            CollectCmd::Codex {
+                now,
+                status,
+                strict,
+            } => {
+                let args = drudge::hook::collect_codex::Args {
+                    now: *now,
+                    status: *status,
+                    strict: *strict,
+                };
+                drudge::hook::collect_codex::run(args, &env).await
             }
             CollectCmd::Claude { now } => {
                 drudge::hook::collect_claude::run(

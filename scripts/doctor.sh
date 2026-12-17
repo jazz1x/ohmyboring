@@ -794,19 +794,22 @@ fi
 
 # (d3) Codex worker/queue status — Codex has no SessionEnd hook, so the write-door
 # is a hermes cron worker scanning ~/.codex/sessions. Keep the collector status as
-# an internal read-only probe and expose it here with the rest of doctor.
-codex_status="$BORING_HOME/agents/codex/collect-sessions.py"
-if [ -f "$codex_status" ]; then
+# an internal read-only probe and expose it here with the rest of doctor. The host CLI
+# answers it (`drudge collect codex --status`); no binary, or one that predates `collect`,
+# is "cannot measure", never a silent skip.
+codex_args="--status"
+[ "$STRICT" -eq 1 ] && codex_args="--status --strict"
+if [ -n "$drudge_why" ]; then
+    note_no_drudge; failed_codex=1
+elif ! "$DRUDGE_BIN" collect codex --help >/dev/null 2>&1; then
+    bad "cannot measure Codex session ingestion — host CLI too old: $DRUDGE_BIN has no collect subcommand — cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml"; failed_codex=1
+else
     ok "Codex session ingestion status:"
-    codex_args="--status"
-    [ "$STRICT" -eq 1 ] && codex_args="--status --strict"
-    if BORING_HOME="$BORING_HOME" BORING_VAULT_DIR="${BORING_VAULT_DIR:-$BORING_HOME/vault}" uv run --locked --project "$BORING_HOME" python "$codex_status" $codex_args; then
+    if BORING_HOME="$BORING_HOME" BORING_VAULT_DIR="${BORING_VAULT_DIR:-$BORING_HOME/vault}" "$DRUDGE_BIN" collect codex $codex_args; then
         :
     else
         bad "Codex session ingestion status failed"; failed_codex=1
     fi
-else
-    bad "Codex collector not found at $codex_status"; failed_codex=1
 fi
 
 # (d4) Recent resolution quality failures — these mean the write-door is reachable but
