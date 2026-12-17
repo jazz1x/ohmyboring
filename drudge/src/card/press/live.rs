@@ -46,8 +46,14 @@ impl<'a> Live<'a> {
     /// [`Live::new`] for a press that is already refused for a bad setting: the settings that do
     /// not parse fall back to their defaults, so the refusal can still be recorded as a 사건.
     pub fn lenient(env: &'a Env, now: DateTime<Utc>) -> Result<Self, String> {
-        let engine = env_float(env, "CARD_ENGINE_TIMEOUT", 30.0).unwrap_or(30.0);
-        let repair = env_float(env, "CARD_REPAIR_TIMEOUT", 600.0).unwrap_or(600.0);
+        let sane = |name: &str, default: f64| {
+            env_float(env, name, default)
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 3600.0)
+                .unwrap_or(default)
+        };
+        let engine = sane("CARD_ENGINE_TIMEOUT", 30.0);
+        let repair = sane("CARD_REPAIR_TIMEOUT", 600.0);
         Self::with_timeouts(env, now, engine, repair)
     }
 
@@ -247,13 +253,21 @@ impl<'a> Live<'a> {
                     Ok(other) => Err(format!("{key} is {}", other.repr())),
                     Err(e) => Err(e.text),
                 };
-                Ok(RepairResult::Done {
-                    deleted_rows: count("deleted_rows")?,
-                    reread_notes: count("reread_notes")?,
-                    owner_held: owner_held(&payload),
-                    kind: RepairKind::Subject,
-                    rewritten_notes: None,
-                })
+                // A 200 that carries no counts is not a failure the owner can merge again from: the
+                // merge may be committed. It is shown as unknown (the plugin raises here and shows
+                // ✕ 실패 with the button back — a deliberate difference).
+                match (count("deleted_rows"), count("reread_notes")) {
+                    (Ok(deleted_rows), Ok(reread_notes)) => Ok(RepairResult::Done {
+                        deleted_rows,
+                        reread_notes,
+                        owner_held: owner_held(&payload),
+                        kind: RepairKind::Subject,
+                        rewritten_notes: None,
+                    }),
+                    (Err(e), _) | (_, Err(e)) => Ok(RepairResult::Unanswered {
+                        reason: format!("door answered without counts: {e}"),
+                    }),
+                }
             }
             Full::Status(code, _, body) => Ok(door_failure(code, &body)),
             Full::Down(text) => Ok(RepairResult::Unanswered {

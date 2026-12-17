@@ -71,9 +71,20 @@ impl Seat {
     /// `OLLAMA_HOST`, `CARD_DELEGATE_TIMEOUT` (default 120).
     pub fn from_env(env: &Env) -> Self {
         let mut seat = Self::missing();
-        let built = crate::card::env_float(env, "CARD_DELEGATE_TIMEOUT", 120.0).and_then(|secs| {
-            OllamaChat::from_host(env.get("OLLAMA_HOST").unwrap_or("")).map(|chat| (chat, secs))
-        });
+        // a number a call can wait on: finite, above 0, and no more than half an hour
+        let built = crate::card::env_float(env, "CARD_DELEGATE_TIMEOUT", 120.0)
+            .and_then(|secs| {
+                if secs.is_finite() && secs > 0.0 && secs <= 1800.0 {
+                    Ok(secs)
+                } else {
+                    Err(format!(
+                        "ValueError: CARD_DELEGATE_TIMEOUT must be a number above 0 and at most 1800, not {secs}"
+                    ))
+                }
+            })
+            .and_then(|secs| {
+                OllamaChat::from_host(env.get("OLLAMA_HOST").unwrap_or("")).map(|chat| (chat, secs))
+            });
         match built {
             Ok((chat, secs)) => {
                 let model = env

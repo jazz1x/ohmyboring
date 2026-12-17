@@ -17,7 +17,8 @@
 //! the platform event's result is not used.
 
 use super::{Env, Outcome};
-use crate::card::press::flow::state_dir;
+use crate::card::press::flow::{self, state_dir};
+use crate::card::press::tidy;
 use crate::card::press::types::COMMENT_CALLBACK_ID;
 use crate::card::py::Py;
 use crate::card::wire::decode;
@@ -81,32 +82,6 @@ fn judge(stdin: &str) -> Result<Verdict, String> {
     })
 }
 
-/// The card and row a click or submission names, for the 사건 of a hook that failed: the message's
-/// ts and the row of `card:<idx>:…` (0 for the lane buttons), or the modal's own metadata.
-fn card_of(kind: &str, payload: &Py) -> (String, i64) {
-    if kind == "view_submission" {
-        let meta = text(payload, "private_metadata").and_then(|raw| decode(raw.as_bytes()).ok());
-        let card_ts = meta
-            .as_ref()
-            .and_then(|m| text(m, "card_ts"))
-            .unwrap_or_default()
-            .to_owned();
-        let idx = match meta.as_ref().map(|m| m.get("idx")) {
-            Some(Ok(Some(Py::Int(i)))) => *i,
-            _ => 0,
-        };
-        return (card_ts, idx);
-    }
-    let idx = text(payload, "action_id")
-        .and_then(|id| id.split(':').nth(1))
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or(0);
-    (
-        text(payload, "message_ts").unwrap_or_default().to_owned(),
-        idx,
-    )
-}
-
 /// One `card_press_failed` 사건 for a press that never started. The event path may itself be down;
 /// then the stderr line is all there is.
 async fn record_failure(
@@ -117,28 +92,7 @@ async fn record_failure(
     reason: &str,
     out: &mut Outcome,
 ) {
-    let (card_ts, idx) = card_of(kind, payload);
-    let fields = [
-        ("stage", J::str(stage)),
-        ("card_ts", J::str(&card_ts)),
-        ("idx", J::Int(idx)),
-        ("reason", J::str(reason)),
-    ];
-    if let Err(e) = crate::hook::events::append_ordered_at(
-        env,
-        "slack-card",
-        "card_press_failed",
-        "ok",
-        &fields,
-        out,
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        out.warn(&format!(
-            "{TAG} card_press_failed could not be recorded — {e}"
-        ));
-    }
+    flow::record_failure(env, chrono::Utc::now(), kind, payload, stage, reason, out).await;
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
@@ -154,7 +108,7 @@ fn write_event(dir: &Path, kind: &str, payload: &Py) -> std::io::Result<PathBuf>
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = dir.join(format!("{}-{stamp}.json", std::process::id()));
+    let path = dir.join(tidy::event_file(std::process::id(), stamp));
     let body = dumps(
         &J::obj([("event_type", J::str(kind)), ("payload", payload.to_j())]),
         false,
@@ -217,7 +171,15 @@ pub async fn run(stdin: &str, env: &Env) -> Outcome {
     if user.as_deref() != Some(owner) {
         return out;
     }
-    let state = state_dir(env);
+    let state = match state_dir(env) {
+        Ok(state) => state,
+        Err(why) => {
+            out.warn(&format!("{TAG} {why}"));
+            record_failure(env, &kind, &payload, "hook_state_dir", &why, &mut out).await;
+            out.exit = 1;
+            return out;
+        }
+    };
     let started = write_event(&state.join("events"), &kind, &payload)
         .map_err(|e| ("hook_write", format!("cannot write the event — {e}")))
         .and_then(|file| {

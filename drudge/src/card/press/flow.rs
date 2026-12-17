@@ -16,6 +16,7 @@ use super::parse::{
     parse_comment_open, parse_comment_submit, parse_more, parse_press, parse_unclear,
     row_from_entries, sent_from_entries, session_name, unclear_fields,
 };
+use super::tidy::{DONE, OWN_DIR, SETTLED};
 use super::types::{
     Delegated, Effect, Key, Lane, MorePress, Outcome as Mark, Press, Record, RepairResult, RowRef,
     fields,
@@ -28,55 +29,183 @@ use crate::card::view::press::{
     received_outcome, replace_row, row_pressed, row_progress,
 };
 use crate::card::wire::decode;
-use crate::hook::pyfmt::{J, collapse};
+use crate::hook::pyfmt::{J, collapse, dumps};
 use crate::hook::{Env, Outcome};
 use crate::slack;
 use crate::weekly::Clock;
+use futures_util::FutureExt as _;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 const TAG: &str = "boring-card";
 
-/// Where the press keeps what must outlive it: the events the hook wrote, the claims, the log.
-pub fn state_dir(env: &Env) -> PathBuf {
-    env.nonempty("BORING_PRESS_STATE_DIR").map_or_else(
-        || PathBuf::from(env.under_home(".cache/oh-my-boring/card-press")),
-        PathBuf::from,
-    )
+/// Where the press keeps what must outlive it: the events the hook wrote, the claims, the log. It
+/// is a folder of the press's own — `BORING_PRESS_STATE_DIR/boring-card-press`, or the default
+/// under `~/.cache` — so a shared parent such as `/opt/data` is safe. A configured directory that
+/// is relative, `/`, or the home folder itself is refused.
+pub fn state_dir(env: &Env) -> Result<PathBuf, String> {
+    let Some(raw) = env.nonempty("BORING_PRESS_STATE_DIR") else {
+        return Ok(PathBuf::from(
+            env.under_home(".cache/oh-my-boring/card-press"),
+        ));
+    };
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() {
+        return Err(format!(
+            "BORING_PRESS_STATE_DIR {raw:?} is not an absolute path"
+        ));
+    }
+    if dir.components().eq(Path::new("/").components()) {
+        return Err("BORING_PRESS_STATE_DIR is the root folder".to_owned());
+    }
+    let home = env.home();
+    if !home.is_empty() && dir.components().eq(Path::new(&home).components()) {
+        return Err("BORING_PRESS_STATE_DIR is the home folder itself".to_owned());
+    }
+    Ok(dir.join(OWN_DIR))
 }
 
-/// One claimed press: the lock stays held until the process ends, so a crash releases it. The
-/// file says `done` once the press's effects ran — a press that ran them is never run again.
+/// What a claim file saved for the next press: the row as it was (pressable again) and the row as
+/// the press settles it.
+#[derive(Default)]
+struct Saved {
+    heal: Vec<J>,
+    settled: Vec<J>,
+}
+
+fn saved_of(path: &Path) -> Saved {
+    let list = |doc: &Py, key: &str| match doc.get(key) {
+        Ok(Some(Py::List(items))) => items.iter().map(Py::to_j).collect(),
+        _ => Vec::new(),
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| loads(&text).ok())
+        .map_or_else(Saved::default, |doc| Saved {
+            heal: list(&doc, "heal"),
+            settled: list(&doc, "settled"),
+        })
+}
+
+/// What `Claim::take` found.
+enum Taken {
+    Fresh(Claim),
+    /// Another process holds it, or it is running right now.
+    Busy,
+    /// Its effects ran; `settled` says the row was drawn in its settled state.
+    Done {
+        settled: bool,
+        saved: Saved,
+    },
+}
+
+/// One claimed press: the lock stays held until the process ends, so a crash releases it. Where
+/// the press stands is the claim file's name — `X` (running or free), `X.done` (the effects ran),
+/// `X.settled` (and the row shows it). A rename needs no space on the disk, so a press that ran its
+/// effects is never run again whatever the disk says; the file's text (the rows to draw) is only a
+/// help for the next press.
 struct Claim {
     file: File,
+    path: PathBuf,
+    /// The effects ran (`done` was called).
+    finished: bool,
 }
 
 impl Claim {
-    /// `None` when the press is taken: another process holds it, or it already ran.
-    fn take(dir: &Path, name: &str) -> std::io::Result<Option<Self>> {
+    fn take(dir: &Path, name: &str) -> std::io::Result<Taken> {
         std::fs::create_dir_all(dir)?;
-        let mut file = std::fs::OpenOptions::new()
+        let path = dir.join(name);
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(name))?;
+            .open(&path)?;
         if file.try_lock().is_err() {
-            return Ok(None);
+            return Ok(Taken::Busy);
         }
-        let mut seen = String::new();
-        file.read_to_string(&mut seen)?;
-        if seen.trim() == "done" {
-            return Ok(None);
+        for (suffix, settled) in [(SETTLED, true), (DONE, false)] {
+            let at = dir.join(format!("{name}{suffix}"));
+            if at.exists() {
+                // a press still running holds the lock of the file it renamed
+                let running = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&at)
+                    .is_ok_and(|f| f.try_lock().is_err());
+                if running {
+                    return Ok(Taken::Busy);
+                }
+                let saved = saved_of(&at);
+                if file.metadata().is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Ok(Taken::Done { settled, saved });
+            }
         }
-        Ok(Some(Self { file }))
+        Ok(Taken::Fresh(Self {
+            file,
+            path,
+            finished: false,
+        }))
     }
 
-    /// The effects ran: from now on the claim stays, even if the card could not be edited.
+    /// Keep the two rows where the next press can find them. Best effort: a full disk costs the
+    /// next press its help, never the once-only of the effects.
+    fn save(&mut self, heal: &[J], settled: &[J]) {
+        let text = dumps(
+            &J::obj([
+                ("heal", J::Arr(heal.to_vec())),
+                ("settled", J::Arr(settled.to_vec())),
+            ]),
+            false,
+            false,
+        );
+        let mut write = || -> std::io::Result<()> {
+            #[cfg(feature = "test-knobs")]
+            if std::env::var_os("PRESS_TEST_CLAIM_WRITE_FAILS").is_some() {
+                return Err(std::io::Error::other("no space left on device"));
+            }
+            self.file.set_len(0)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(text.as_bytes())?;
+            self.file.sync_all()
+        };
+        let _ = write();
+    }
+
+    /// The effects ran: from now on the press is never run again, even if the card cannot be
+    /// edited.
     fn done(&mut self) -> std::io::Result<()> {
+        let at = PathBuf::from(format!("{}{DONE}", self.path.display()));
+        self.finished = true;
+        std::fs::rename(&self.path, &at)?;
+        self.path = at;
+        Ok(())
+    }
+
+    /// The row was drawn settled.
+    fn settled(&mut self) {
+        if let Some(name) = self.path.to_str().and_then(|p| p.strip_suffix(DONE)) {
+            let at = PathBuf::from(format!("{name}{SETTLED}"));
+            if std::fs::rename(&self.path, &at).is_ok() {
+                self.path = at;
+            }
+        }
+    }
+
+    /// A claim another run left at `.done` is drawn: it is `.settled` now.
+    fn settle_named(dir: &Path, name: &str) {
+        let _ = std::fs::rename(
+            dir.join(format!("{name}{DONE}")),
+            dir.join(format!("{name}{SETTLED}")),
+        );
+    }
+
+    /// Given back before the effects ran to the end: the press can be pressed again.
+    fn release(&mut self) -> std::io::Result<()> {
         self.file.set_len(0)?;
-        self.file.write_all(b"done")?;
         self.file.sync_all()
     }
 }
@@ -166,15 +295,51 @@ struct Handler<'a> {
     row_window: String,
     state: PathBuf,
     out: Outcome,
+    /// How long a press waits for the card's lock before it gives up.
+    lock_wait: std::time::Duration,
+    /// The card and row this press is about, for its closing record.
+    ident: (String, i64),
+    /// A closing record is written: the press's one `card_press_done` or `card_press_failed`.
+    closed: bool,
+    /// The press ran its effects (the claim is `done`).
+    effect_done: bool,
+    /// The last redraw of the card was refused, after its retries; cleared by a redraw that went
+    /// through.
+    redraw_failed: Option<String>,
+}
+
+/// How many times a refused `chat.update` is tried, and the pause before the n-th retry.
+const REDRAW_TRIES: u32 = 3;
+const REDRAW_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What the card lock gave.
+enum Held {
+    Lock(#[allow(dead_code)] File),
+    /// The lock could not even be made: the press goes on without it (the edit is not worth a dead
+    /// press).
+    Without,
+    /// The wait ran out: nothing is written to this card by this press.
+    TimedOut,
 }
 
 impl Handler<'_> {
+    /// One line in the press's log, written at once — a press that is killed has said where it was.
+    #[allow(clippy::unused_self)] // a method so every line is the handler's own
     fn log(&mut self, line: &str) {
-        self.out.warn(&format!("{TAG}: {line}"));
+        let _ = writeln!(std::io::stderr(), "{TAG}: {line}");
     }
 
-    /// The press ended badly: its line in the log and one 사건 the next reader can find.
+    /// The press ended badly: its line in the log and, if it has none yet, the one closing 사건
+    /// the next reader can find. A press has exactly one closing record.
     async fn failed(&mut self, stage: &str, card: &Card<'_>, reason: &str) {
+        if self.closed {
+            self.log(&format!(
+                "{stage} after the press closed — {}",
+                collapse(reason)
+            ));
+            return;
+        }
+        self.closed = true;
         let record = Record {
             event: "card_press_failed".to_owned(),
             fields: fields([
@@ -186,6 +351,46 @@ impl Handler<'_> {
         };
         if let Err(e) = self.live.record(&record, &mut self.out).await {
             self.log(&format!("card_press_failed could not be recorded — {e}"));
+        }
+    }
+
+    /// The press's closing record when nothing went wrong, and the failure's when something did
+    /// that no step recorded: a redraw that never went through, or a panic.
+    async fn close(&mut self, panicked: Option<String>) {
+        if self.closed {
+            return;
+        }
+        let (card_ts, idx) = self.ident.clone();
+        let card = Card {
+            channel: "",
+            card_ts: &card_ts,
+            idx,
+        };
+        if let Some(why) = panicked {
+            let effect = if self.effect_done { "done" } else { "not run" };
+            self.failed("panic", &card, &format!("effects {effect}; {why}"))
+                .await;
+        } else if let Some(why) = self.redraw_failed.take() {
+            let effect = if self.effect_done { "done" } else { "not run" };
+            self.failed(
+                "redraw",
+                &card,
+                &format!("effects {effect}; the card was not redrawn — {why}"),
+            )
+            .await;
+        } else {
+            self.closed = true;
+            let record = Record {
+                event: "card_press_done".to_owned(),
+                fields: fields([
+                    ("card_ts", J::str(&card_ts)),
+                    ("idx", J::Int(idx)),
+                    ("effects", J::Bool(self.effect_done)),
+                ]),
+            };
+            if let Err(e) = self.live.record(&record, &mut self.out).await {
+                self.log(&format!("card_press_done could not be recorded — {e}"));
+            }
         }
     }
 
@@ -227,9 +432,38 @@ impl Handler<'_> {
         snapshot.to_vec()
     }
 
+    /// One `chat.update`, tried a bounded number of times. A call that never goes through is the
+    /// press's closing record (`redraw`) unless a later one does: the effect is done and the card
+    /// does not say so.
+    async fn update(&mut self, channel: &str, card_ts: &str, idx: i64, blocks: &[J]) -> bool {
+        let mut last = String::new();
+        for attempt in 0..REDRAW_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(REDRAW_PAUSE * attempt).await;
+            }
+            match slack::chat_update(self.env, channel, card_ts, blocks).await {
+                Ok(()) => {
+                    self.redraw_failed = None;
+                    return true;
+                }
+                Err(e) => {
+                    self.log(&format!(
+                        "press card_ts={card_ts} idx={idx} chat_update failed ({} of {REDRAW_TRIES}) — {}",
+                        attempt + 1,
+                        e.text
+                    ));
+                    last = e.text;
+                }
+            }
+        }
+        self.redraw_failed = Some(collapse(&last));
+        false
+    }
+
     /// One chat.update of the card: the pressed row's own blocks spliced into the card as Slack
-    /// holds it now. A refused value or a failed call is one log line, never a dead press.
-    async fn put(&mut self, card: &Card<'_>, current: &[J], row: &[J]) {
+    /// holds it now. A refused value or a failed call is a log line and, in the end, the closing
+    /// record — never a dead press.
+    async fn put(&mut self, card: &Card<'_>, current: &[J], row: &[J]) -> bool {
         let blocks = match replace_row(current, card.idx, row) {
             Ok(blocks) => blocks,
             Err(reason) => {
@@ -237,66 +471,100 @@ impl Handler<'_> {
                     "press card_ts={} idx={} could not re-render the card — {reason}",
                     card.card_ts, card.idx
                 ));
-                return;
+                return false;
             }
         };
-        if let Err(e) = slack::chat_update(self.env, card.channel, card.card_ts, &blocks).await {
-            self.log(&format!(
-                "press card_ts={} idx={} chat_update failed — {}",
-                card.card_ts, card.idx, e.text
-            ));
-        }
+        self.update(card.channel, card.card_ts, card.idx, &blocks)
+            .await
     }
 
-    async fn push(&mut self, card: &Card<'_>, snapshot: &[J], row: Result<Vec<J>, String>) {
+    async fn push(&mut self, card: &Card<'_>, snapshot: &[J], row: Result<Vec<J>, String>) -> bool {
         match row {
-            Err(reason) => self.log(&format!(
-                "press card_ts={} idx={} could not re-render the card — {reason}",
-                card.card_ts, card.idx
-            )),
+            Err(reason) => {
+                self.log(&format!(
+                    "press card_ts={} idx={} could not re-render the card — {reason}",
+                    card.card_ts, card.idx
+                ));
+                false
+            }
             Ok(row) => {
-                let _held = self.card_lock(card.card_ts);
+                let held = self.card_lock(card).await;
+                if matches!(held, Held::TimedOut) {
+                    return false;
+                }
                 let current = self.current_blocks(card, snapshot).await;
-                self.put(card, &current, &row).await;
+                self.put(card, &current, &row).await
             }
         }
     }
 
     /// One card is read and written back by one press at a time: another row's press in another
     /// process would otherwise read the card before this one's write and write it back without
-    /// this row's mark. The lock is held until the guard drops; a lock that cannot be taken is
-    /// logged and the press goes on without it (the card edit is not worth a dead press).
-    fn card_lock(&mut self, card_ts: &str) -> Option<File> {
+    /// this row's mark. The lock is held until the guard drops. A lock that cannot be made is
+    /// logged and the press goes on without it; one that is not given within `lock_wait` ends the
+    /// wait: the press writes nothing to this card, and says so in its closing record.
+    async fn card_lock(&mut self, card: &Card<'_>) -> Held {
         let dir = self.state.join("cards");
+        let card_ts = card.card_ts;
         let opened = std::fs::create_dir_all(&dir).and_then(|()| {
-            let file = std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(dir.join(format!("card-{card_ts}.lock")))?;
-            file.lock()?;
-            Ok(file)
+                .open(dir.join(super::tidy::card_lock(card_ts)))
         });
-        match opened {
-            Ok(file) => Some(file),
+        let file = match opened {
+            Ok(file) => file,
             Err(e) => {
                 self.log(&format!("card {card_ts} lock not taken — {e}"));
-                None
+                return Held::Without;
             }
+        };
+        let deadline = std::time::Instant::now() + self.lock_wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Held::Lock(file),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    self.log(&format!("card {card_ts} lock not taken — {e}"));
+                    return Held::Without;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let secs = self.lock_wait.as_secs_f64();
+                self.log(&format!(
+                    "card {card_ts} lock not given in {secs}s — nothing is written to the card"
+                ));
+                let effects = if self.effect_done { "done" } else { "not run" };
+                self.failed(
+                    "card_lock",
+                    card,
+                    &format!("effects {effects}; the card's lock was not given in {secs}s"),
+                )
+                .await;
+                return Held::TimedOut;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
     /// One outcome on one row of the card as Slack holds it now — the row keeps its buttons for a
     /// failure or a received comment.
-    async fn show(&mut self, card: &Card<'_>, outcome: &Mark) {
-        let _held = self.card_lock(card.card_ts);
+    async fn show(&mut self, card: &Card<'_>, outcome: &Mark) -> bool {
+        let held = self.card_lock(card).await;
+        if matches!(held, Held::TimedOut) {
+            return false;
+        }
         let current = self.current_blocks(card, &[]).await;
         match row_progress(&current, card.idx, outcome, &self.lang) {
-            Err(reason) => self.log(&format!(
-                "press card_ts={} idx={} could not re-render the card — {reason}",
-                card.card_ts, card.idx
-            )),
+            Err(reason) => {
+                self.log(&format!(
+                    "press card_ts={} idx={} could not re-render the card — {reason}",
+                    card.card_ts, card.idx
+                ));
+                false
+            }
             Ok(row) => self.put(card, &current, &row).await,
         }
     }
@@ -350,7 +618,8 @@ impl Handler<'_> {
                 ));
                 self.failed("row_unread", &card, &why).await;
                 let mark = Mark::Failed(self.strings().row_unread_reason.to_owned());
-                return self.show(&card, &mark).await;
+                self.show(&card, &mark).await;
+                return;
             }
         };
         let fields = match unclear_fields(&key, &row) {
@@ -361,7 +630,8 @@ impl Handler<'_> {
                     key.card_ts, key.idx
                 ));
                 self.failed("row_refused", &card, &why).await;
-                return self.show(&card, &Mark::Failed(why)).await;
+                self.show(&card, &Mark::Failed(why)).await;
+                return;
             }
         };
         let record = Record {
@@ -375,7 +645,8 @@ impl Handler<'_> {
                 key.card_ts, key.idx
             ));
             self.failed("not_recorded", &card, &why).await;
-            return self.show(&card, &Mark::Failed(why)).await;
+            self.show(&card, &Mark::Failed(why)).await;
+            return;
         }
         let mark = Mark::Received(self.strings().button_unclear.to_owned());
         let received = match &mark {
@@ -432,7 +703,8 @@ impl Handler<'_> {
                 ));
                 self.failed("row_unread", &card, &why).await;
                 let mark = Mark::Failed(self.strings().row_unread_reason.to_owned());
-                return self.show(&card, &mark).await;
+                self.show(&card, &mark).await;
+                return;
             }
         };
         let fields = match comment_fields(&submit, &row) {
@@ -443,7 +715,8 @@ impl Handler<'_> {
                     submit.card_ts, submit.idx
                 ));
                 self.failed("row_refused", &card, &why).await;
-                return self.show(&card, &Mark::Failed(why)).await;
+                self.show(&card, &Mark::Failed(why)).await;
+                return;
             }
         };
         let record = Record {
@@ -457,7 +730,8 @@ impl Handler<'_> {
                 submit.card_ts, submit.idx
             ));
             self.failed("not_recorded", &card, &why).await;
-            return self.show(&card, &Mark::Failed(why)).await;
+            self.show(&card, &Mark::Failed(why)).await;
+            return;
         }
         self.show(&card, &received_outcome(&submit.text)).await;
     }
@@ -465,30 +739,34 @@ impl Handler<'_> {
     // ───────────────────────── 더보기 ─────────────────────────
 
     /// The lane's [더보기] line on the card as Slack holds it now, settled: only that block changes.
-    async fn settle_more(&mut self, press: &MorePress, outcome: &MoreOutcome, snapshot: &[J]) {
+    async fn settle_more(
+        &mut self,
+        press: &MorePress,
+        outcome: &MoreOutcome,
+        snapshot: &[J],
+    ) -> bool {
         let card = Card {
             channel: &press.channel,
             card_ts: &press.card_ts,
             idx: 0,
         };
-        let _held = self.card_lock(card.card_ts);
+        let held = self.card_lock(&card).await;
+        if matches!(held, Held::TimedOut) {
+            return false;
+        }
         let current = self.current_blocks(&card, snapshot).await;
         let blocks = match more_progress(&current, &press.lane, outcome, &self.lang) {
             Ok(blocks) => blocks,
             Err(reason) => {
-                return self.log(&format!(
+                self.log(&format!(
                     "card_ts={} lane={} [더보기] line not settled — {reason}",
                     press.card_ts, press.lane
                 ));
+                return false;
             }
         };
-        if let Err(e) = slack::chat_update(self.env, &press.channel, &press.card_ts, &blocks).await
-        {
-            self.log(&format!(
-                "card_ts={} lane={} [더보기] chat_update failed — {}",
-                press.card_ts, press.lane, e.text
-            ));
-        }
+        self.update(&press.channel, &press.card_ts, 0, &blocks)
+            .await
     }
 
     async fn write_page(
@@ -523,10 +801,15 @@ impl Handler<'_> {
         if !self.fresh(&press.card_ts, "more press") {
             return;
         }
-        let name = format!("more-{}-{}", press.card_ts, press.lane);
-        let mut claim = match Claim::take(&self.state.join("claims"), &name) {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
+        let name = super::tidy::more_claim(&press.card_ts, &press.lane);
+        self.ident = (press.card_ts.clone(), 0);
+        let claims = self.state.join("claims");
+        // A page already sent whose line was never redrawn is taken up again: the page is not
+        // posted twice (the sent page is read back below), the line is drawn.
+        let mut claim = match Claim::take(&claims, &name) {
+            Ok(Taken::Fresh(claim)) => Some(claim),
+            Ok(Taken::Done { settled: false, .. }) => None,
+            Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
                 return self.log(&format!(
                     "more press card_ts={} lane={} refused — already taken",
                     press.card_ts, press.lane
@@ -540,7 +823,8 @@ impl Handler<'_> {
                 };
                 self.claim_failed(&card, "more press", &e).await;
                 let failed = MoreOutcome::Failed(collapse(&e.to_string()));
-                return self.settle_more(&press, &failed, snapshot).await;
+                self.settle_more(&press, &failed, snapshot).await;
+                return;
             }
         };
         let card = Card {
@@ -559,10 +843,26 @@ impl Handler<'_> {
         }
         .await;
         let left = match read {
+            Ok(Ok(_)) if claim.is_none() => {
+                // taken up again, but no page was ever recorded as sent: nothing to draw, and
+                // nothing to post a second time
+                self.log(&format!(
+                    "more press card_ts={} lane={} refused — already taken, no page recorded",
+                    press.card_ts, press.lane
+                ));
+                return;
+            }
             Ok(Err(sent)) => {
-                return self
+                let drawn = self
                     .settle_more(&press, &MoreOutcome::Sent(sent.n), snapshot)
                     .await;
+                if drawn {
+                    match claim.as_mut() {
+                        Some(claim) => claim.settled(),
+                        None => Claim::settle_named(&claims, &name),
+                    }
+                }
+                return;
             }
             Ok(Ok(left)) => left,
             Err(why) => {
@@ -572,9 +872,9 @@ impl Handler<'_> {
                 ));
                 self.failed("row_unread", &card, &why).await;
                 let reason = self.strings().row_unread_reason.to_owned();
-                return self
-                    .settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
+                self.settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
                     .await;
+                return;
             }
         };
         // a left-out row that does not rebuild is a row nobody can read: the plugin's
@@ -590,9 +890,9 @@ impl Handler<'_> {
                 ));
                 self.failed("row_unread", &card, &why).await;
                 let reason = self.strings().row_unread_reason.to_owned();
-                return self
-                    .settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
+                self.settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
                     .await;
+                return;
             }
         };
         let page = (|| {
@@ -608,9 +908,9 @@ impl Handler<'_> {
                     press.card_ts, press.lane
                 ));
                 self.failed("page_refused", &card, &why).await;
-                return self
-                    .settle_more(&press, &MoreOutcome::Failed(collapse(&why)), snapshot)
+                self.settle_more(&press, &MoreOutcome::Failed(collapse(&why)), snapshot)
                     .await;
+                return;
             }
         };
         let title = page_title(&press.lane, &self.lang).unwrap_or_default();
@@ -622,14 +922,15 @@ impl Handler<'_> {
                     press.card_ts, press.lane, e.text
                 ));
                 self.failed("post_failed", &card, &e.text).await;
-                return self
-                    .settle_more(&press, &MoreOutcome::Failed(collapse(&e.text)), snapshot)
+                self.settle_more(&press, &MoreOutcome::Failed(collapse(&e.text)), snapshot)
                     .await;
+                return;
             }
         };
-        if let Err(e) = claim.done() {
+        if let Some(Err(e)) = claim.as_mut().map(Claim::done) {
             self.log(&format!("more claim not kept — {e}"));
         }
+        self.effect_done = true;
         let new_ts = match &posted {
             serde_json::Value::String(ts) => ts.clone(),
             other => other.to_string(),
@@ -646,12 +947,17 @@ impl Handler<'_> {
             self.failed("page_records", &card, &why).await;
         }
         let n = i64::try_from(page.shown.len()).unwrap_or(i64::MAX);
-        self.settle_more(&press, &MoreOutcome::Sent(n), snapshot)
+        let drawn = self
+            .settle_more(&press, &MoreOutcome::Sent(n), snapshot)
             .await;
+        if drawn && let Some(claim) = claim.as_mut() {
+            claim.settled();
+        }
     }
 
     // ───────────────────────── 보통 누름 ─────────────────────────
 
+    #[allow(clippy::too_many_lines)] // one press, read top to bottom
     async fn press(&mut self, click: &Click, snapshot: &[J]) {
         let mut parsed = parse_press(click, Some(&self.owner), None);
         if let Parsed::Rejected(why) = &parsed {
@@ -710,7 +1016,8 @@ impl Handler<'_> {
                     self.failed("row_unread", &card, &why).await;
                     let failed = Mark::Failed(self.strings().row_unread_reason.to_owned());
                     let shown = row_progress(snapshot, key.idx, &failed, &self.lang);
-                    return self.push(&card, snapshot, shown).await;
+                    self.push(&card, snapshot, shown).await;
+                    return;
                 }
             };
             parsed = parse_press(click, Some(&self.owner), Some(&row));
@@ -720,10 +1027,15 @@ impl Handler<'_> {
             Parsed::Rejected(why) => return self.log(&format!("press rejected — {why}")),
             Parsed::NeedsRow(_) => return,
         };
-        let name = format!("press-{}-{}", press.key.card_ts, press.key.idx);
-        let mut claim = match Claim::take(&self.state.join("claims"), &name) {
-            Ok(Some(claim)) => claim,
-            Ok(None) => {
+        let name = super::tidy::press_claim(&press.key.card_ts, press.key.idx);
+        let claims = self.state.join("claims");
+        let mut claim = match Claim::take(&claims, &name) {
+            Ok(Taken::Fresh(claim)) => claim,
+            Ok(Taken::Done {
+                settled: false,
+                saved,
+            }) => return self.resettle(&press, snapshot, saved, &name).await,
+            Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
                 return self.log(&format!(
                     "press card_ts={} idx={} refused — already pressed",
                     press.key.card_ts, press.key.idx
@@ -738,7 +1050,8 @@ impl Handler<'_> {
                 self.claim_failed(&card, "press", &e).await;
                 let failed = Mark::Failed(collapse(&e.to_string()));
                 let shown = row_progress(snapshot, press.key.idx, &failed, &self.lang);
-                return self.push(&card, snapshot, shown).await;
+                self.push(&card, snapshot, shown).await;
+                return;
             }
         };
         if let Err(reason) = mark_pressed(snapshot, &press, &self.lang, None) {
@@ -747,9 +1060,45 @@ impl Handler<'_> {
                 press.key.card_ts, press.key.idx
             ));
         }
+        // The two rows the next press may need if this one ends half way: the row as it was
+        // (pressable again, with a line saying the press did not finish) and the row settled.
+        let unfinished = Mark::Failed(self.strings().press_unfinished_reason.to_owned());
+        let heal =
+            row_progress(snapshot, press.key.idx, &unfinished, &self.lang).unwrap_or_default();
+        let settled =
+            row_pressed(snapshot, &press, &self.lang, None, self.live.now).unwrap_or_default();
+        claim.save(&heal, &settled);
         self.run_press(&press, snapshot, &mut claim).await;
+        if !claim.finished {
+            // ended without its effects (a refusal, a failure shown on the row): nothing to heal
+            let _ = claim.release();
+        }
     }
 
+    /// A press whose effects ran and whose row was never drawn settled — the redraw was refused,
+    /// or the process was killed before it. The effects are not run again; the row is drawn.
+    async fn resettle(&mut self, press: &Press, snapshot: &[J], saved: Saved, name: &str) {
+        let key = &press.key;
+        self.log(&format!(
+            "press card_ts={} idx={} already pressed — drawing its row settled",
+            key.card_ts, key.idx
+        ));
+        let card = Card {
+            channel: &key.channel,
+            card_ts: &key.card_ts,
+            idx: key.idx,
+        };
+        let row = if saved.settled.is_empty() {
+            row_pressed(snapshot, press, &self.lang, None, self.live.now)
+        } else {
+            Ok(saved.settled)
+        };
+        if self.push(&card, snapshot, row).await {
+            Claim::settle_named(&self.state.join("claims"), name);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // the effect, then the row, in the one order
     async fn run_press(&mut self, press: &Press, snapshot: &[J], claim: &mut Claim) {
         let key: &Key = &press.key;
         let card = Card {
@@ -806,8 +1155,17 @@ impl Handler<'_> {
                 }
             }
         }
-        if let Err(e) = claim.done() {
-            self.log(&format!("press claim not kept — {e}"));
+        // the row as this press settles it, kept for a next press if this one cannot draw it
+        let repair = results.first();
+        let shown_final = row_pressed(snapshot, press, &self.lang, repair, self.live.now);
+        if !matches!(delegated, Some(Delegated::Failed(_))) {
+            if let Ok(row) = &shown_final {
+                claim.save(&[], row);
+            }
+            if let Err(e) = claim.done() {
+                self.log(&format!("press claim not kept — {e}"));
+            }
+            self.effect_done = true;
         }
         for result in &results {
             match result {
@@ -827,7 +1185,6 @@ impl Handler<'_> {
             press.lane.name(),
             key.choice
         ));
-        let repair = results.first();
         if matches!(
             repair,
             Some(RepairResult::Done {
@@ -837,6 +1194,7 @@ impl Handler<'_> {
         ) {
             // The door committed the merge and rereads in the background; it settles this row
             // itself when the reread ends, so the row stays "in progress" until then.
+            claim.settled();
             return;
         }
         if let Some(Delegated::Failed(reason)) = &delegated {
@@ -850,8 +1208,9 @@ impl Handler<'_> {
             self.failed("delegation", &card, reason).await;
             return;
         }
-        let shown = row_pressed(snapshot, press, &self.lang, repair, self.live.now);
-        self.push(&card, snapshot, shown).await;
+        if self.push(&card, snapshot, shown_final).await {
+            claim.settled();
+        }
     }
 }
 
@@ -937,13 +1296,6 @@ impl Handler<'_> {
     }
 }
 
-impl Claim {
-    fn release(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        self.file.sync_all()
-    }
-}
-
 fn effect_name(effect: &Effect) -> String {
     match effect {
         Effect::Record(r) => format!("record({})", r.event),
@@ -954,11 +1306,132 @@ fn effect_name(effect: &Effect) -> String {
 
 /// `drudge card press <file>`: the event file, read and removed; the exit code is 0 when the
 /// press was handled (whatever it showed the owner) and 1 when it could not even start.
-#[allow(clippy::too_many_lines)] // setup, then the one dispatch on the event's kind
+#[allow(clippy::too_many_lines)] // setup, then the one outer call that closes the press
 pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
     let mut out = Outcome::default();
-    // what earlier presses and a crashed hook left behind, before this press adds its own
-    let tidied = super::tidy::tidy(&state_dir(env), std::time::SystemTime::now());
+    let now = clock.now();
+    // The event file is the press's mark of being alive: its lock is held to the end, so a press
+    // that was killed leaves a file nobody holds, and the next press sees it.
+    let Some(held) = hold(file) else {
+        out.warn(&format!(
+            "{TAG}: {} is held by another press — nothing to do",
+            file.display()
+        ));
+        out.exit = 1;
+        return out;
+    };
+    let event = match read_event(file) {
+        Ok(event) => event,
+        Err(why) => {
+            out.warn(&format!("{TAG}: {why}"));
+            record_failure(env, now, "", &Py::None, "event_unreadable", &why, &mut out).await;
+            drop(held);
+            let _ = std::fs::remove_file(file);
+            out.exit = 1;
+            return out;
+        }
+    };
+    let Some(owner) = env.nonempty("SECRETARY_OWNER_ID").map(str::to_owned) else {
+        let why = "SECRETARY_OWNER_ID is not set — refusing the press; without an owner check no press is trustworthy";
+        out.warn(&format!("{TAG}: {why}"));
+        record_failure(
+            env,
+            now,
+            &event.kind,
+            &event.payload,
+            "owner_unset",
+            why,
+            &mut out,
+        )
+        .await;
+        drop(held);
+        let _ = std::fs::remove_file(file);
+        out.exit = 1;
+        return out;
+    };
+    // Not the owner's card press: nothing is read, written or tidied for it.
+    if !is_ours(&event, &owner) {
+        out.warn(&format!("{TAG}: not the owner's card press — ignored"));
+        drop(held);
+        let _ = std::fs::remove_file(file);
+        return out;
+    }
+    let state = match state_dir(env) {
+        Ok(state) => state,
+        Err(why) => {
+            out.warn(&format!("{TAG}: {why}"));
+            record_failure(
+                env,
+                now,
+                &event.kind,
+                &event.payload,
+                "state_dir",
+                &why,
+                &mut out,
+            )
+            .await;
+            drop(held);
+            let _ = std::fs::remove_file(file);
+            out.exit = 1;
+            return out;
+        }
+    };
+    // Settings are checked at the boundary: a number that is not finite, not above 0 or past its
+    // cap refuses the press (the refusal is still a 사건 and a mark on the row), and the values
+    // read here fall back to their defaults for that.
+    let mut refused: Option<String> = None;
+    let mut setting = |name: &str, default: f64, cap: f64| match bounded(env, name, default, cap) {
+        Ok(v) => v,
+        Err(why) => {
+            refused.get_or_insert(why);
+            default
+        }
+    };
+    let answerable_hours = setting("CARD_ANSWERABLE_HOURS", 23.0, 24.0 * 365.0);
+    let lock_wait = setting("CARD_LOCK_WAIT", 20.0, 120.0);
+    setting("CARD_ENGINE_TIMEOUT", 30.0, 600.0);
+    setting("CARD_REPAIR_TIMEOUT", 600.0, 3600.0);
+    let live = match Live::new(env, now) {
+        Ok(live) if refused.is_none() => live,
+        other => {
+            if let Err(why) = other {
+                refused.get_or_insert(why);
+            }
+            match Live::lenient(env, now) {
+                Ok(live) => live,
+                Err(why) => {
+                    out.warn(&format!("{TAG}: {why}"));
+                    record_failure(
+                        env,
+                        now,
+                        &event.kind,
+                        &event.payload,
+                        "setup",
+                        &why,
+                        &mut out,
+                    )
+                    .await;
+                    drop(held);
+                    let _ = std::fs::remove_file(file);
+                    out.exit = 1;
+                    return out;
+                }
+            }
+        }
+    };
+    let lang = match config::note_lang(env, &mut out) {
+        Ok(lang) => lang,
+        Err(crate::card::Stop::Refused(why) | crate::card::Stop::Crashed(why)) => {
+            refused.get_or_insert(why);
+            "en".to_owned()
+        }
+    };
+    // what earlier presses left behind: old files out, a press that was killed recorded as such
+    let tidied = super::tidy::tidy(
+        &state,
+        std::time::SystemTime::now(),
+        super::tidy::claim_keep(answerable_hours),
+    );
     if tidied.removed > 0 || tidied.log_cut {
         out.warn(&format!(
             "{TAG}: tidied {} old state file(s){}",
@@ -970,58 +1443,31 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
             }
         ));
     }
-    let event = read_event(file);
-    // the file holds a click; nothing waits for it after this read
-    let _ = std::fs::remove_file(file);
-    let event = match event {
-        Ok(event) => event,
-        Err(why) => {
-            out.warn(&format!("{TAG}: {why}"));
-            out.exit = 1;
-            return out;
+    for (path, text) in super::tidy::unfinished_events(&state, std::time::SystemTime::now()) {
+        if path == file {
+            continue;
         }
-    };
-    let Some(owner) = env.nonempty("SECRETARY_OWNER_ID").map(str::to_owned) else {
-        out.warn(&format!(
-            "{TAG}: SECRETARY_OWNER_ID is not set — refusing the press; without an owner check no press is trustworthy"
-        ));
-        out.exit = 1;
-        return out;
-    };
-    let now = clock.now();
-    // A setting that does not parse refuses the press — but the refusal is still a 사건 and a mark
-    // on the row, so the settings read here fall back to their defaults for that.
-    let mut refused: Option<String> = None;
-    let live = match Live::new(env, now) {
-        Ok(live) => live,
-        Err(why) => {
-            refused = Some(why);
-            match Live::lenient(env, now) {
-                Ok(live) => live,
-                Err(why) => {
-                    out.warn(&format!("{TAG}: {why}"));
-                    out.exit = 1;
-                    return out;
-                }
-            }
-        }
-    };
-    let answerable_hours = match crate::card::env_float(env, "CARD_ANSWERABLE_HOURS", 23.0) {
-        Ok(hours) => hours,
-        Err(why) => {
-            refused.get_or_insert(why);
-            23.0
-        }
-    };
-    let lang = match config::note_lang(env, &mut out) {
-        Ok(lang) => lang,
-        Err(crate::card::Stop::Refused(why) | crate::card::Stop::Crashed(why)) => {
-            refused.get_or_insert(why);
-            "en".to_owned()
-        }
-    };
+        let (kind, payload) = decode(text.as_bytes()).map_or_else(
+            |_| (String::new(), Py::None),
+            |doc| {
+                (
+                    text_of(&doc, "event_type").unwrap_or_default().to_owned(),
+                    doc.get("payload")
+                        .ok()
+                        .flatten()
+                        .cloned()
+                        .unwrap_or(Py::None),
+                )
+            },
+        );
+        let why = "a press ended without a closing record — it was killed, or lost its process";
+        out.warn(&format!("{TAG}: {} — {why}", path.display()));
+        record_failure(env, now, &kind, &payload, "killed", why, &mut out).await;
+        let _ = std::fs::remove_file(&path);
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let row_window = (answerable_hours.ceil() as i64 + 1).to_string();
+    let (card_ts, idx, _) = event_card(&event.kind, &event.payload);
     let mut handler = Handler {
         env,
         live,
@@ -1032,31 +1478,233 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
         now: now.timestamp_micros() as f64 / 1e6,
         answerable_hours,
         row_window,
-        state: state_dir(env),
+        state,
         out,
+        lock_wait: std::time::Duration::from_secs_f64(lock_wait),
+        ident: (card_ts, idx),
+        closed: false,
+        effect_done: false,
+        redraw_failed: None,
     };
     let payload = event.payload;
-    if let Some(why) = refused {
-        handler.refuse_setup(&event.kind, &payload, &why).await;
+    handler.log(&format!(
+        "start {} card_ts={} idx={}",
+        event.kind, handler.ident.0, handler.ident.1
+    ));
+    // The whole press runs inside this one call; whatever it does, however it ends, the press is
+    // closed here with its one record — done, or failed with the stage — and a panic is caught.
+    let ran = std::panic::AssertUnwindSafe(async {
+        if let Some(why) = &refused {
+            handler.refuse_setup(&event.kind, &payload, why).await;
+        } else {
+            handler.dispatch(&event.kind, &payload).await;
+        }
+    })
+    .catch_unwind()
+    .await;
+    let panicked = ran.err().map(|p| {
+        let said = p
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_owned());
+        handler.log(&format!("panicked — {said}"));
+        format!("panicked — {said}")
+    });
+    if refused.is_some() {
         handler.out.exit = 1;
-        return handler.out;
     }
-    match event.kind.as_str() {
-        "block_action" => {
-            let pressed = click_of(&payload);
-            let snapshot = blocks_of(&payload);
-            if is_more_action(&pressed) {
-                handler.more(&pressed, &snapshot).await;
-            } else if is_comment_action(&pressed) {
-                handler.open_comment(&pressed).await;
-            } else if is_unclear_action(&pressed) {
-                handler.unclear(&pressed).await;
-            } else {
-                handler.press(&pressed, &snapshot).await;
+    handler.close(panicked).await;
+    handler.log("end");
+    drop(held);
+    let _ = std::fs::remove_file(file);
+    handler.out
+}
+
+/// The event file, locked for the press's whole life; `None` when another press holds it.
+fn hold(file: &Path) -> Option<File> {
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(file)
+        .ok()?;
+    held.try_lock().ok()?;
+    Some(held)
+}
+
+/// A number setting that is finite, above 0 and at most `cap`.
+fn bounded(env: &Env, name: &str, default: f64, cap: f64) -> Result<f64, String> {
+    let value = crate::card::env_float(env, name, default)?;
+    if value.is_finite() && value > 0.0 && value <= cap {
+        Ok(value)
+    } else {
+        Err(format!(
+            "ValueError: {name} must be a number above 0 and at most {cap}, not {value}"
+        ))
+    }
+}
+
+/// Is this event a card button of the owner's, or the owner's comment modal: the hook's own test,
+/// repeated, so that a press started by hand on anything else touches nothing.
+fn is_ours(event: &Event, owner: &str) -> bool {
+    let payload = &event.payload;
+    let ours = match event.kind.as_str() {
+        "block_action" => text_of(payload, "action_id").is_some_and(|id| id.starts_with("card:")),
+        "view_submission" => {
+            text_of(payload, "callback_id") == Some(super::types::COMMENT_CALLBACK_ID)
+        }
+        _ => false,
+    };
+    ours && text_of(payload, "user_id") == Some(owner)
+}
+
+/// The card, row and channel an event names: the message's ts and the row of `card:<idx>:…` (0 for
+/// the lane buttons), or the comment modal's own metadata.
+pub fn event_card(kind: &str, payload: &Py) -> (String, i64, String) {
+    if kind == "view_submission" {
+        let meta = text_of(payload, "private_metadata").and_then(|raw| loads(raw).ok());
+        let field = |key: &str| {
+            meta.as_ref()
+                .and_then(|m| text_of(m, key))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let idx = match meta.as_ref().map(|m| m.get("idx")) {
+            Some(Ok(Some(Py::Int(i)))) => *i,
+            _ => 0,
+        };
+        return (field("card_ts"), idx, field("channel"));
+    }
+    let idx = text_of(payload, "action_id")
+        .and_then(|id| id.split(':').nth(1))
+        .and_then(|n| n.parse::<i64>().ok())
+        .unwrap_or(0);
+    let own = |key: &str| text_of(payload, key).unwrap_or_default().to_owned();
+    (own("message_ts"), idx, own("channel_id"))
+}
+
+/// One `card_press_failed` 사건 for a press that has no handler to write it: the hook's failures,
+/// a press refused before it started, a press that was found killed.
+pub async fn record_failure(
+    env: &Env,
+    now: chrono::DateTime<chrono::Utc>,
+    kind: &str,
+    payload: &Py,
+    stage: &str,
+    reason: &str,
+    out: &mut Outcome,
+) {
+    let (card_ts, idx, _) = event_card(kind, payload);
+    let pairs = [
+        ("stage", J::str(stage)),
+        ("card_ts", J::str(&card_ts)),
+        ("idx", J::Int(idx)),
+        ("reason", J::str(collapse(reason))),
+    ];
+    if let Err(e) = crate::hook::events::append_ordered_at(
+        env,
+        "slack-card",
+        "card_press_failed",
+        "ok",
+        &pairs,
+        out,
+        now,
+    )
+    .await
+    {
+        out.warn(&format!(
+            "{TAG}: card_press_failed could not be recorded — {e}"
+        ));
+    }
+}
+
+impl Handler<'_> {
+    /// The event, by kind. Rows another press left half done on this card are given back first.
+    async fn dispatch(&mut self, kind: &str, payload: &Py) {
+        #[cfg(feature = "test-knobs")]
+        assert!(
+            std::env::var_os("PRESS_TEST_PANIC").is_none(),
+            "a press that panics (test knob)"
+        );
+        match kind {
+            "block_action" => {
+                let pressed = click_of(payload);
+                let snapshot = blocks_of(payload);
+                if is_more_action(&pressed) {
+                    self.more(&pressed, &snapshot).await;
+                } else if is_comment_action(&pressed) {
+                    self.open_comment(&pressed).await;
+                } else if is_unclear_action(&pressed) {
+                    self.unclear(&pressed).await;
+                } else {
+                    self.press(&pressed, &snapshot).await;
+                }
+            }
+            "view_submission" => self.submit_comment(&submission_of(payload)).await,
+            other => self.log(&format!("unknown event_type {other:?}")),
+        }
+        // after the press's own work, so the modal and the owner's own row never wait for it
+        let (card_ts, idx, channel) = event_card(kind, payload);
+        if !card_ts.is_empty() && !channel.is_empty() {
+            let click = click_of(payload);
+            let own_row = kind == "block_action"
+                && !is_more_action(&click)
+                && !is_comment_action(&click)
+                && !is_unclear_action(&click);
+            self.heal(&channel, &card_ts, if own_row { idx } else { -1 })
+                .await;
+        }
+    }
+
+    /// Rows of this card whose press ended half way — killed before its end — are made pressable
+    /// again (their effects had not run to the end) or drawn settled (they had), by the next press
+    /// on the card. A press that is running right now holds its claim and is left alone.
+    async fn heal(&mut self, channel: &str, card_ts: &str, own_idx: i64) {
+        let dir = self.state.join("claims");
+        for (path, idx) in super::tidy::claims_of_card(&dir, card_ts) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if idx == own_idx || name.ends_with(SETTLED) {
+                continue;
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            else {
+                continue;
+            };
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let saved = saved_of(&path);
+            let done = name.ends_with(DONE);
+            let row = if done { saved.settled } else { saved.heal };
+            if row.is_empty() {
+                continue;
+            }
+            self.log(&format!(
+                "card_ts={card_ts} idx={idx} was left half done ({}) — drawing its row {}",
+                if done {
+                    "effects ran"
+                } else {
+                    "killed before its end"
+                },
+                if done { "settled" } else { "pressable again" }
+            ));
+            let card = Card {
+                channel,
+                card_ts,
+                idx,
+            };
+            if self.push(&card, &[], Ok(row)).await {
+                if done {
+                    Claim::settle_named(&dir, &name[..name.len() - DONE.len()]);
+                } else {
+                    let _ = file.set_len(0);
+                }
             }
         }
-        "view_submission" => handler.submit_comment(&submission_of(&payload)).await,
-        other => handler.log(&format!("unknown event_type {other:?}")),
     }
-    handler.out
 }

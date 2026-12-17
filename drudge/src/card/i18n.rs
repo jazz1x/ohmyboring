@@ -92,6 +92,9 @@ pub struct Strings {
     pub comment_modal_close: &'static str,
     pub row_unread_reason: &'static str,
     pub comment_open_failed_reason: &'static str,
+    /// Rust only (the plugin never leaves a press half done): the line a row shows when a press
+    /// ended before its end and the next press gives the buttons back.
+    pub press_unfinished_reason: &'static str,
     pub pressed_line: &'static str,
     pub more_sent: &'static str,
 }
@@ -229,6 +232,7 @@ static EN: Strings = Strings {
     comment_modal_close: "Close",
     row_unread_reason: "could not read this row's details",
     comment_open_failed_reason: "could not open the comment window",
+    press_unfinished_reason: "the press did not finish — press again",
     pressed_line: "✅ {name} · {label} · {time} (KST)",
     more_sent: "↓ Sent the rest below ({n})",
 };
@@ -325,6 +329,7 @@ static KO: Strings = Strings {
     comment_modal_close: "닫기",
     row_unread_reason: "줄 정보를 못 읽었어요",
     comment_open_failed_reason: "코멘트 창을 못 열었어요",
+    press_unfinished_reason: "누름이 끝나지 않았어요 — 다시 눌러 주세요",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 이어서 보냈어요 ({n}건)",
 };
@@ -421,6 +426,7 @@ static JA: Strings = Strings {
     comment_modal_close: "閉じる",
     row_unread_reason: "行の情報を読めませんでした",
     comment_open_failed_reason: "コメント画面を開けませんでした",
+    press_unfinished_reason: "押下が終わりませんでした — もう一度押してください",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 続きを送りました（{n}件）",
 };
