@@ -23,6 +23,14 @@ pub enum Reply {
     Down(String),
 }
 
+/// [`Reply`] for a caller that wants the body of an error answer too.
+#[derive(Debug)]
+pub enum Full {
+    Body(Vec<u8>),
+    Status(u16, String, Vec<u8>),
+    Down(String),
+}
+
 enum Gate {
     Ready(reqwest::Client),
     /// A timeout of zero: the socket never gets to finish connecting.
@@ -92,6 +100,47 @@ impl Wire {
         }
     }
 
+    /// A JSON POST whose error answer keeps its body (`HTTPError.read()`): the merge reads the
+    /// counts the door reports in a failure.
+    pub async fn post_full(
+        &self,
+        url: &str,
+        body: String,
+        headers: &[(&str, &str)],
+    ) -> Result<Full, Stop> {
+        let client = match self.client()? {
+            Ok(client) => client,
+            Err(Reply::Down(text)) => return Ok(Full::Down(text)),
+            Err(_) => return Ok(Full::Down(in_progress_text())),
+        };
+        let mut request = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let down = |e: &reqwest::Error| {
+            Full::Down(if e.is_timeout() {
+                "timed out".to_owned()
+            } else {
+                format!("<urlopen error {e}>")
+            })
+        };
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => return Ok(down(&e)),
+        };
+        let status = response.status();
+        let reason = status.canonical_reason().unwrap_or_default().to_owned();
+        match response.bytes().await {
+            Ok(bytes) if status.is_success() => Ok(Full::Body(bytes.to_vec())),
+            Ok(bytes) => Ok(Full::Status(status.as_u16(), reason, bytes.to_vec())),
+            Err(e) if status.is_success() => Ok(down(&e)),
+            Err(_) => Ok(Full::Status(status.as_u16(), reason, Vec::new())),
+        }
+    }
+
     pub async fn get(&self, url: &str) -> Result<Reply, Stop> {
         match self.client()? {
             Ok(client) => Ok(Self::finish(client.get(url).send().await).await),
@@ -101,16 +150,27 @@ impl Wire {
 
     /// A JSON POST: `content-type: application/json` and the body as given.
     pub async fn post(&self, url: &str, body: String) -> Result<Reply, Stop> {
+        self.post_with(url, body, &[]).await
+    }
+
+    /// [`Self::post`] with more headers (the owner's token).
+    pub async fn post_with(
+        &self,
+        url: &str,
+        body: String,
+        headers: &[(&str, &str)],
+    ) -> Result<Reply, Stop> {
         match self.client()? {
-            Ok(client) => Ok(Self::finish(
-                client
+            Ok(client) => {
+                let mut request = client
                     .post(url)
                     .header("content-type", "application/json")
-                    .body(body)
-                    .send()
-                    .await,
-            )
-            .await),
+                    .body(body);
+                for (name, value) in headers {
+                    request = request.header(*name, *value);
+                }
+                Ok(Self::finish(request.send().await).await)
+            }
             Err(down) => Ok(down),
         }
     }

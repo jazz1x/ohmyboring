@@ -192,11 +192,22 @@ fn judge(url: &str, status: u16, body: &str) -> Result<Map<String, Value>, Slack
 enum Body {
     Json(String),
     Empty,
+    /// A GET with its query string (`conversations.history`).
+    Query(String),
 }
 
 /// One Web API call: the retry-once-on-a-connection-error, the wording of a refusal, the class of
 /// every failure. The callers have checked the token.
 async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>, SlackError> {
+    call_text(env, method, body).await.map(|(data, _)| data)
+}
+
+/// [`call`], and the answer's own text as well, for the caller that keeps the order of its keys.
+async fn call_text(
+    env: &Env,
+    method: &str,
+    body: Body,
+) -> Result<(Map<String, Value>, String), SlackError> {
     let token = env.get("SLACK_BOT_TOKEN").unwrap_or_default();
     let api = env.nonempty("BORING_SLACK_API_URL").unwrap_or(DEFAULT_API);
     let url = format!("{}/{method}", api.trim_end_matches('/'));
@@ -207,14 +218,18 @@ async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>,
         .map_err(|e| SlackError::of(Class::Other, e.to_string()))?;
     let mut attempt = 0;
     let response = loop {
-        let request = client.post(&url).bearer_auth(token);
         let request = match &body {
-            Body::Json(text) => request
+            Body::Json(text) => client
+                .post(&url)
+                .bearer_auth(token)
                 .header("content-type", "application/json;charset=utf-8")
                 .body(text.clone()),
-            Body::Empty => request
+            Body::Empty => client
+                .post(&url)
+                .bearer_auth(token)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(String::new()),
+            Body::Query(query) => client.get(format!("{url}?{query}")).bearer_auth(token),
         };
         match request.send().await {
             Ok(r) => break r,
@@ -235,7 +250,67 @@ async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>,
         .map_err(|e| SlackError::of(Class::Os, e.to_string()))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| SlackError::of(Class::Value, utf8_error_text(&bytes, &e)))?;
-    judge(&url, status, text)
+    judge(&url, status, text).map(|data| (data, text.to_owned()))
+}
+
+/// `chat_update(channel=, ts=, blocks=)`: the blocks as given, in the order given.
+pub async fn chat_update(
+    env: &Env,
+    channel: &str,
+    ts: &str,
+    blocks: &[J],
+) -> Result<(), SlackError> {
+    let body = J::obj([
+        ("channel", J::str(channel)),
+        ("ts", J::str(ts)),
+        ("blocks", J::Arr(blocks.to_vec())),
+    ]);
+    call(env, "chat.update", Body::Json(dumps(&body, true, false)))
+        .await
+        .map(|_| ())
+}
+
+/// `views_open(trigger_id=, view=)`.
+pub async fn views_open(env: &Env, trigger_id: &str, view: &J) -> Result<(), SlackError> {
+    let body = J::obj([("trigger_id", J::str(trigger_id)), ("view", view.clone())]);
+    call(env, "views.open", Body::Json(dumps(&body, true, false)))
+        .await
+        .map(|_| ())
+}
+
+/// `chat_postMessage(channel=, blocks=, text=)` to the channel the press came from; the answer's
+/// `ts`.
+pub async fn post_to(
+    env: &Env,
+    channel: &str,
+    blocks: &[J],
+    text: &str,
+) -> Result<Value, SlackError> {
+    let body = J::obj([
+        ("channel", J::str(channel)),
+        ("text", J::str(text)),
+        ("blocks", J::Arr(blocks.to_vec())),
+    ]);
+    let data = call(
+        env,
+        "chat.postMessage",
+        Body::Json(dumps(&body, true, false)),
+    )
+    .await?;
+    Ok(data.get("ts").cloned().unwrap_or(Value::Null))
+}
+
+/// `conversations_history(channel=, latest=ts, inclusive=True, limit=1)`: the answer's own text,
+/// for a reader that keeps the order of its keys.
+pub async fn history_text(env: &Env, channel: &str, latest: &str) -> Result<String, SlackError> {
+    let query = format!(
+        "channel={}&inclusive=1&limit=1&latest={}",
+        crate::card::door::quote_but(channel, ""),
+        crate::card::door::quote_but(latest, "")
+    );
+    call_text(env, "conversations.history", Body::Query(query))
+        .await
+        .map(|(_, text)| text)
 }
 
 /// Post one payload to `SLACK_CARD_CHANNEL`; the callers have checked the token and the channel.

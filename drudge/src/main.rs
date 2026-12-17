@@ -230,6 +230,9 @@ enum CardCmd {
     /// and leaves its ledger; with `--render-only` it draws the card from live reads and prints one
     /// JSON line, writing and posting nothing. The dry run (`CARD_DRY_RUN`) is not ported
     Morning(MorningArgs),
+    /// One card button press or 💬 modal submission, from the event file `drudge hook hermes-card`
+    /// wrote (replaces the hermes boring-card plugin's handlers). Started detached by the hook
+    Press(PressArgs),
     /// The hermes cron entry for one card (replaces agents/hermes/card_runner.py): under the card's
     /// lock and DOOR_RUN_CARD_TIMEOUT, with SLACK_BOT_TOKEN read from $HERMES_HOME/.env, run this
     /// binary's `card <name>` and say one line. Cards: morning-card, weekly-card, repair-judge,
@@ -286,6 +289,54 @@ impl MorningArgs {
     #[allow(clippy::unused_self)]
     fn clock(&self) -> drudge::weekly::Clock {
         drudge::weekly::Clock::Real
+    }
+}
+
+/// One button press or modal submission the shell hook wrote to a file.
+#[derive(clap::Args)]
+struct PressArgs {
+    /// The event file (`drudge hook hermes-card` wrote it; it is removed once read)
+    file: std::path::PathBuf,
+    /// Pin the clock (RFC 3339), so the rows a test compares carry the same time
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, value_parser = pinned_clock)]
+    now: Option<chrono::DateTime<Utc>>,
+    /// A canned model seat: `reply:<text>` answers, `error:<text>` is a dead call
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true)]
+    model: Option<String>,
+    /// Where the canned seat writes the prompt it was asked
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true)]
+    model_prompt_out: Option<std::path::PathBuf>,
+}
+
+impl PressArgs {
+    #[cfg(feature = "test-knobs")]
+    fn clock(&self) -> drudge::weekly::Clock {
+        self.now
+            .map_or(drudge::weekly::Clock::Real, drudge::weekly::Clock::Pinned)
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn clock(&self) -> drudge::weekly::Clock {
+        drudge::weekly::Clock::Real
+    }
+
+    #[cfg(feature = "test-knobs")]
+    fn seat(&self) -> drudge::card::press::delegate::Seat {
+        self.model
+            .as_deref()
+            .map_or_else(drudge::card::press::delegate::Seat::missing, |spec| {
+                drudge::card::press::delegate::Seat::canned(spec, self.model_prompt_out.clone())
+            })
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn seat(&self) -> drudge::card::press::delegate::Seat {
+        drudge::card::press::delegate::Seat::missing()
     }
 }
 
@@ -477,6 +528,10 @@ enum HookCmd {
     /// hermes pre_llm_call shell hook: named notes + recall for Slack turns, as {"context": …}
     /// (replaces the boring-memory plugin)
     HermesMemory,
+    /// hermes gateway_platform_event shell hook: a card button or the 💬 modal's submission is
+    /// written to a file and handed to a detached `drudge card press`; returns at once
+    /// (replaces the boring-card plugin's entry)
+    HermesCard,
 }
 
 #[derive(Subcommand)]
@@ -520,6 +575,7 @@ async fn main() -> Result<()> {
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
             HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
             HookCmd::HermesMemory => drudge::hook::hermes_memory::run(&stdin, &env).await,
+            HookCmd::HermesCard => drudge::hook::hermes_card::run(&stdin, &env),
         };
         let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
@@ -562,6 +618,9 @@ async fn main() -> Result<()> {
                 drudge::card::morning::render_only(&env, args.clock()).await
             }
             CardCmd::Morning(args) => drudge::card::post::run(&env, args.clock()).await,
+            CardCmd::Press(args) => {
+                drudge::card::press::flow::run(&env, &args.file, args.clock(), &args.seat()).await
+            }
         };
         finish(&outcome);
     }
