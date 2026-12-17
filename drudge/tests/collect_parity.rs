@@ -38,6 +38,8 @@ use std::time::Duration;
 
 #[path = "collect_parity/codex_hook.rs"]
 mod codex_hook;
+#[path = "collect_parity/collectors.rs"]
+mod collectors;
 
 /// Which program a scene runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,10 +259,13 @@ fn make_cwd(work: &Path, scene: &Scene) -> String {
 
 /// A pid that has exited (the lock holder that died).
 fn dead_pid() -> u32 {
-    let mut child = Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
+    static PID: OnceLock<u32> = OnceLock::new();
+    *PID.get_or_init(|| {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    })
 }
 
 fn expand(text: &str, home: &Path, cwd: &str) -> String {
@@ -321,12 +326,26 @@ pub const MASKED: [&str; 7] = [
     "span_id",
 ];
 
+/// Why the engine could not be reached is the HTTP library's wording, urllib's or reqwest's.
+const UNREACHABLE: &str = "drudge /health unreachable:";
+
 pub fn mask_clocks(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
                 if MASKED.contains(&k.as_str()) {
                     *x = Value::String("<masked>".to_owned());
+                } else if k == "reason"
+                    && x.as_str()
+                        .is_some_and(|s| s.starts_with(UNREACHABLE) && !s.contains("HTTP Error"))
+                {
+                    *x = Value::String(UNREACHABLE.to_owned());
+                } else if k == "reason" && x.as_str().is_some_and(|s| s.contains("age=")) {
+                    // How long a lock has been held is the test's own clock.
+                    static AGE: std::sync::LazyLock<regex::Regex> =
+                        std::sync::LazyLock::new(|| regex::Regex::new(r"age=\d+s").unwrap());
+                    let s = x.as_str().unwrap_or_default().to_owned();
+                    *x = Value::String(AGE.replace_all(&s, "age=<n>s").into_owned());
                 } else {
                     mask_clocks(x);
                 }
@@ -509,23 +528,39 @@ pub fn stderr_shape(text: &str) -> Vec<String> {
             }
         })
         .filter(|l| {
-            !(l.starts_with("  ")
-                || l.starts_with("AttributeError")
-                || l.starts_with("TypeError")
-                || l.starts_with("ValueError")
-                || l.starts_with("UnicodeDecodeError")
-                || l.starts_with("json.decoder")
-                || l.starts_with("File "))
+            // Rust counts a line it cannot read and says so; Python skips it in silence. The
+            // difference is taken out here and asserted by `unreadable_lines_are_counted_in_rust`.
+            !(l.contains("] skipped ") && l.ends_with("unreadable transcript line(s)"))
+                && !(l.starts_with("  ")
+                    || l.starts_with("AttributeError")
+                    || l.starts_with("TypeError")
+                    || l.starts_with("ValueError")
+                    || l.starts_with("UnicodeDecodeError")
+                    || l.starts_with("json.decoder")
+                    || l.starts_with("File "))
         })
         .map(|l| {
             let l = clock.replace_all(&l, "(L:C)").into_owned();
             // The age of a lock is seconds that passed between two clock reads.
             let l = age.replace_all(&l, "age=<n>s").into_owned();
             // Python dies with a traceback; Rust says so in one line.
-            if l.starts_with("[omb-distill-codex] crashed")
-                || l.starts_with("[omb-distill-codex] import failed")
+            if [
+                "[omb-distill-codex] crashed",
+                "[omb-distill-codex] import failed",
+                "[omb-distill] import failed",
+                "[codex-collect] crashed",
+                "[claude-collect] crashed",
+            ]
+            .iter()
+            .any(|head| l.starts_with(head))
             {
                 return "<crash>".to_owned();
+            }
+            // The wording of a JSON error is the library's.
+            if let Some(at) = l.find(".jsonl: ")
+                && l.starts_with("[codex-collect] malformed transcript header")
+            {
+                return l[..at + 7].to_owned();
             }
             for tag in [
                 "[omb-distill-codex] invalid stdin JSON",

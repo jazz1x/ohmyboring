@@ -197,6 +197,14 @@ enum Cmd {
         #[command(subcommand)]
         sub: HookCmd,
     },
+    /// Session collectors: walk the agents' session folders and queue the sessions that have no
+    /// marker yet (replace agents/codex/collect-sessions.py and
+    /// agents/schedulers/collect-sessions.py). Opens no database and reads no config but
+    /// boring.json's `collect`
+    Collect {
+        #[command(subcommand)]
+        sub: CollectCmd,
+    },
     /// Workflow-event probes doctor runs (replaces adapters/events.py's --record, --sink-mode,
     /// --recent-resolution-failures and --stale-gates). Opens no database
     Events {
@@ -517,6 +525,22 @@ fn finish(outcome: &drudge::hook::Outcome) -> ! {
 }
 
 #[derive(Subcommand)]
+enum CollectCmd {
+    /// Codex sessions under ~/.codex/sessions → the distill queue (COLLECT_LIMIT per run, one lock)
+    Codex {
+        /// queue the NEWEST session now, ignoring done markers and writing none
+        #[arg(long)]
+        now: bool,
+    },
+    /// Claude Code sessions the SessionEnd hook missed → the distill queue (COLLECT_LIMIT per run)
+    Claude {
+        /// queue the NEWEST session now, ignoring done markers and writing none
+        #[arg(long)]
+        now: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum HookCmd {
     /// Recall notes that fit the prompt and inject them (replaces hooks/recall.py)
     Recall,
@@ -585,6 +609,28 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
         let _ = std::io::stdout().flush();
         std::process::exit(outcome.exit);
+    }
+    // The collectors read boring.json's `collect` block, the session folders and the door's
+    // /health; like the hook they must not wait on (or fail with) the engine's own config.
+    if let Cmd::Collect { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            CollectCmd::Codex { now } => {
+                drudge::hook::collect_codex::run(
+                    drudge::hook::collect_codex::Args { now: *now },
+                    &env,
+                )
+                .await
+            }
+            CollectCmd::Claude { now } => {
+                drudge::hook::collect_claude::run(
+                    drudge::hook::collect_claude::Args { now: *now },
+                    &env,
+                )
+                .await
+            }
+        };
+        finish(&outcome);
     }
     // Doctor's probes read files, the spool and `gh`; like the hook they must not wait on (or fail
     // with) the engine's own config.
@@ -1128,6 +1174,7 @@ async fn main() -> Result<()> {
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }
+        | Cmd::Collect { .. }
         | Cmd::Events { .. }
         | Cmd::Card { .. }
         | Cmd::DoctorProbe { .. }
