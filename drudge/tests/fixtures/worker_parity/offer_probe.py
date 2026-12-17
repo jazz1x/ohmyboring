@@ -43,6 +43,7 @@ else:
     worker._attempt = attempt
     worker._budget_state = lambda unlogged=(): None
     worker._budget_defer_reason = lambda state: None if budget == "within" else budget
-    worker._reachable = lambda: worker.Ok(None) if reachable == "yes" else worker.Err(reachable)
+    if reachable != "real":  # "real": the script's own _reachable, against the sockets it is given
+        worker._reachable = lambda: worker.Ok(None) if reachable == "yes" else worker.Err(reachable)
 
 worker.main(os.environ.get("PROBE_ARGV", "").split())

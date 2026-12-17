@@ -158,7 +158,7 @@ fn left(home: &Path) -> Value {
         .unwrap_or_default()
         .lines()
         .map(|l| {
-            let mut v: Value = serde_json::from_str(l).unwrap();
+            let mut v: Value = serde_json::from_str(&transport_text(l)).unwrap();
             for key in ["ts", "run_id", "timestamp", "pid", "host", "otel"] {
                 v.as_object_mut().unwrap().remove(key);
             }
@@ -206,11 +206,29 @@ fn left(home: &Path) -> Value {
     json!({"events": events, "files": files})
 }
 
+/// The engine client words a refused connection its own way (urllib's `<urlopen error [Errno 61]
+/// Connection refused>` against reqwest's `error sending request for url (…)`): the scenes compare
+/// that a door that cannot be reached is said to be, and not the transport's phrasing of it.
+fn transport_text(line: &str) -> String {
+    const HEAD: &str = "drudge /health unreachable: ";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(HEAD) {
+        out.push_str(&rest[..at]);
+        out.push_str(HEAD);
+        out.push_str("<transport>");
+        let tail = &rest[at + HEAD.len()..];
+        rest = &tail[tail.find('"').unwrap_or(tail.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn hide(text: &str, home: &Path) -> Vec<String> {
     let mut lines: Vec<String> = text
         .replace(home.to_str().unwrap(), "<HOME>")
         .lines()
-        .map(str::to_owned)
+        .map(transport_text)
         .collect();
     lines.sort();
     lines
@@ -586,6 +604,21 @@ fn drain_scenes() -> Vec<Scene> {
             "closed for the day",
             "yes",
         )),
+        // The sockets themselves, not a stand-in: a door nobody listens at (port 9, discard, is
+        // closed on a developer's machine and a CI box alike; nothing is sent to it).
+        {
+            let mut s = drain_only(drained(
+                "drain_a_door_nobody_listens_at",
+                vec![queued("q1", 1.0)],
+                "",
+                "within",
+                "yes",
+            ));
+            s.env.retain(|(k, _)| !k.ends_with("REACHABLE"));
+            s.env.push(("PROBE_REACHABLE", "real"));
+            s.env.push(("BORING_DOOR_URL", "http://127.0.0.1:9"));
+            s
+        },
         // The whole tick: offered this tick, distilled this tick, and no idle event.
         drained(
             "a_whole_tick_offers_then_drains",

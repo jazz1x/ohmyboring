@@ -302,3 +302,27 @@ fn knob_requeue(env: &Env, item: &QueueItem) {
 
 #[cfg(not(feature = "test-knobs"))]
 fn knob_requeue(_env: &Env, _item: &QueueItem) {}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn a_socket_that_answers_is_reachable_and_one_that_does_not_is_named() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            connects("llm", &format!("http://127.0.0.1:{port}/v1")).await,
+            Ok(())
+        );
+        drop(listener);
+        let why = connects("llm", &format!("http://127.0.0.1:{port}/v1"))
+            .await
+            .unwrap_err();
+        assert!(
+            why.starts_with(&format!("llm 127.0.0.1:{port} unreachable: [Errno ")),
+            "{why}"
+        );
+    }
+}
