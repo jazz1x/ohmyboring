@@ -9,6 +9,7 @@
 //! as Python judges it, on every path: the `heads-*` groups run the verifier's 47 title-only forms
 //! and its other samples through the single draft, the repair and the chunks.
 
+use super::head_forms;
 use super::{
     Answer, Command, Fake, Seen, Stdio, fixtures, message, ok, python, python_ready, raw, root,
     status,
@@ -771,218 +772,23 @@ fn flows() -> Vec<Flow> {
     out.extend(chunk_flows());
     out.extend(budget_flows());
     out.extend(head_flows());
+    out.extend(section_min_flows());
     out
 }
 
-// ───────────────────────── the verifier's 47 heading forms ─────────────────────────
-
-const KO: [&str; 7] = [
-    "배경 / 문제",
-    "현재 상태",
-    "목표 상태",
-    "결정",
-    "근거 / 검증",
-    "결과",
-    "남은 일",
-];
-const JA: [&str; 7] = [
-    "背景 / 問題",
-    "現状",
-    "あるべき姿",
-    "決定",
-    "根拠 / 検証",
-    "結果",
-    "残件",
-];
-const EN: [&str; 7] = [
-    "Background / Problem",
-    "As-Is",
-    "To-Be",
-    "Decision",
-    "Evidence",
-    "Result",
-    "Next",
-];
-/// The prompt's own description of each section, copied into a heading by some models.
-const DESC: [&str; 7] = [
-    "what was being solved and why it mattered",
-    "the previous or current state before the change",
-    "the intended target state after the change",
-    "what was decided, with the reason",
-    "commands, PRs, ids, counts",
-    "what changed and what was verified",
-    "unfinished work or next action",
-];
-const KO_NFD: [&str; 7] = [
-    "\u{1107}\u{1162}\u{1100}\u{1167}\u{11bc}\u{20}\u{2f}\u{20}\u{1106}\u{116e}\u{11ab}\u{110c}\u{1166}",
-    "\u{1112}\u{1167}\u{11ab}\u{110c}\u{1162}\u{20}\u{1109}\u{1161}\u{11bc}\u{1110}\u{1162}",
-    "\u{1106}\u{1169}\u{11a8}\u{1111}\u{116d}\u{20}\u{1109}\u{1161}\u{11bc}\u{1110}\u{1162}",
-    "\u{1100}\u{1167}\u{11af}\u{110c}\u{1165}\u{11bc}",
-    "\u{1100}\u{1173}\u{11ab}\u{1100}\u{1165}\u{20}\u{2f}\u{20}\u{1100}\u{1165}\u{11b7}\u{110c}\u{1173}\u{11bc}",
-    "\u{1100}\u{1167}\u{11af}\u{1100}\u{116a}",
-    "\u{1102}\u{1161}\u{11b7}\u{110b}\u{1173}\u{11ab}\u{20}\u{110b}\u{1175}\u{11af}",
-];
-
-/// The verifier's 47 forms of "a note that is only section titles", at one resolution level: the
-/// sections the level asks for, each titled as the model might write it, joined as given.
-fn head_forms(level: &str) -> Vec<(&'static str, String)> {
-    let idx: Vec<usize> = match level {
-        "compact" => vec![0, 5],
-        "standard" => vec![0, 3, 5],
-        _ => (0..7).collect(),
-    };
-    let mk = |titles: &[String], f: &dyn Fn(usize, &str) -> String, sep: &str| {
-        idx.iter()
-            .map(|&i| f(i, &titles[i]))
-            .collect::<Vec<_>>()
-            .join(sep)
-    };
-    let own = |t: &[&str; 7]| t.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    let (ko, ja, en) = (own(&KO), own(&JA), own(&EN));
-    let h = |_: usize, t: &str| format!("## {t}");
-    let with =
-        |pre: &'static str, post: &'static str| move |_: usize, t: &str| format!("{pre}{t}{post}");
-    let tail = |f: String| f;
-    let slash = |to: &str| ko.iter().map(|t| t.replace(" / ", to)).collect::<Vec<_>>();
-    let words: Vec<String> = [
-        "문제점",
-        "현재 상황",
-        "목표",
-        "결정사항",
-        "근거",
-        "결과 요약",
-        "다음 할 일",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let plural: Vec<String> = [
-        "Problems",
-        "As-Is",
-        "To-Be",
-        "Decisions",
-        "Evidence",
-        "Results",
-        "Next",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let spaced: Vec<String> = [
-        "Background",
-        "As Is",
-        "To Be",
-        "Decision",
-        "Evidence",
-        "Result",
-        "Next Steps",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    let lower: Vec<String> = en.iter().map(|t| t.to_lowercase()).collect();
-    let upper: Vec<String> = en.iter().map(|t| t.to_uppercase()).collect();
-    let nfd = own(&KO_NFD);
-    vec![
-        ("ko-bare-one-line", mk(&ko, &h, " ")),
-        ("ko-colon", mk(&ko, &with("## ", ":"), " ")),
-        ("ko-fullwidth-colon", mk(&ko, &with("## ", "："), " ")),
-        ("ko-bold", mk(&ko, &with("## **", "**"), " ")),
-        ("ko-paren", mk(&ko, &with("## ", " (요약)"), " ")),
-        (
-            "ko-number-dot",
-            mk(&ko, &|i, t| format!("## {}. {t}", i + 1), " "),
-        ),
-        (
-            "ko-number-paren",
-            mk(&ko, &|i, t| format!("## {}) {t}", i + 1), " "),
-        ),
-        ("ko-dash", mk(&ko, &with("## ", " —"), " ")),
-        ("ko-period", mk(&ko, &with("## ", "."), " ")),
-        ("ko-bracket", mk(&ko, &with("## [", "]"), " ")),
-        ("ko-none", mk(&ko, &with("## ", " 없음"), " ")),
-        ("ko-hyphen", mk(&ko, &with("## ", " -"), " ")),
-        ("ko-na", mk(&ko, &with("## ", " N/A"), " ")),
-        ("ko-dots", mk(&ko, &with("## ", " ..."), " ")),
-        ("ko-level-1", mk(&ko, &with("# ", ""), " ")),
-        ("ko-level-3", mk(&ko, &with("### ", ""), " ")),
-        ("ko-closing-marks", mk(&ko, &with("## ", " ##"), " ")),
-        ("ko-emoji", mk(&ko, &with("## ✅ ", ""), " ")),
-        ("ko-slash-tight", mk(&slash("/"), &h, " ")),
-        ("ko-slash-fullwidth", mk(&slash("／"), &h, " ")),
-        ("ko-middle-dot", mk(&slash("·"), &h, " ")),
-        ("ko-variant-words", mk(&words, &h, " ")),
-        ("en-bare", mk(&en, &h, " ")),
-        ("en-lower", mk(&lower, &h, " ")),
-        ("en-upper", mk(&upper, &h, " ")),
-        ("en-plural", mk(&plural, &h, " ")),
-        ("en-as-is-next-steps", mk(&spaced, &h, " ")),
-        ("en-colon", mk(&en, &with("## ", ":"), " ")),
-        ("ja-bare", mk(&ja, &h, " ")),
-        ("ja-fullwidth-colon", mk(&ja, &with("## ", "："), " ")),
-        ("ko-nfd", mk(&nfd, &h, " ")),
-        (
-            "prompt-description-copied",
-            mk(&en, &|i, t| format!("## {t} — {}", DESC[i]), " "),
-        ),
-        ("fullwidth-hash", mk(&ko, &with("＃＃ ", ""), " ")),
-        ("bold-only-one-line", mk(&ko, &with("**", "**"), " ")),
-        ("multi-line-bare", mk(&ko, &h, "\n")),
-        ("multi-line-colon", mk(&ko, &with("## ", ":"), "\n\n")),
-        ("multi-line-bold", mk(&ko, &with("**", "**"), "\n")),
-        (
-            "multi-line-empty-bullet",
-            mk(&ko, &|_, t| format!("## {t}\n-"), "\n"),
-        ),
-        (
-            "multi-line-none-under",
-            mk(&ko, &|_, t| format!("## {t}\n없음"), "\n"),
-        ),
-        (
-            "multi-line-zero-width-under",
-            mk(&ko, &|_, t| format!("## {t}\n\u{200b}"), "\n"),
-        ),
-        ("joined-by-literal-backslash-n", mk(&ko, &h, "\\n")),
-        ("joined-by-cr", mk(&ko, &h, "\r")),
-        ("joined-by-u2028", mk(&ko, &h, "\u{2028}")),
-        ("joined-by-form-feed", mk(&ko, &h, "\u{c}")),
-        ("tab-after-marks", mk(&ko, &with("##\t", ""), " ")),
-        ("nbsp-after-marks", mk(&ko, &with("##\u{a0}", ""), " ")),
-        (
-            "titles-then-one-colon",
-            tail(format!("{}:", mk(&ko, &h, " "))),
-        ),
-    ]
-}
-
-/// What the verifier's other samples looked like: a sentence after the title, prose, a title with
-/// one line under it.
-const HEAD_REAL: [(&str, &str); 6] = [
-    (
-        "real-lines-with-sentences",
-        "## 배경 / 문제 CI 가 2m10s 걸려 실패\n## 현재 상태 재시도 없음\n## 목표 상태 초록\n## 결정 재시도 2번으로 정함\n## 근거 / 검증 PR #159 8 checks 통과\n## 결과 모두 통과\n## 남은 일 문서 고침",
-    ),
-    (
-        "real-one-line-with-sentences",
-        "## 배경 / 문제 CI 가 2m10s 걸려 실패 ## 현재 상태 재시도 없음 ## 목표 상태 초록 ## 결정 재시도 2번으로 정함 ## 근거 / 검증 PR #159 8 checks 통과 ## 결과 모두 통과 ## 남은 일 문서 고침",
-    ),
-    (
-        "real-title-then-title-with-sentence",
-        "## 결과\n## PR #159 병합, 8 checks 통과",
-    ),
-    ("real-short-prose-line", "PR #159 병합함. 8 checks 통과."),
-    ("real-title-then-prose", "## 결과\nPR #159 병합함."),
-    ("real-prose-then-empty-title", "PR #159 병합함.\n## 남은 일"),
-];
+// ───────────────────────── the verifier's heading forms, a few through the whole run ─────────────────────────
+// Every form is judged against Python in `pure_scenes` (one Python process for all of them); these
+// few run the whole try, to pin that the judgement is wired into the single draft, the repair and
+// the chunks the way Python wires it.
 
 fn head_note(body: &str) -> String {
     json!({"title": "수집 PR #159", "body": body, "tags": ["x"], "tools": [], "concepts": [], "claims": claims()})
         .to_string()
 }
 
-/// The 47 forms (two levels) on three paths, and the other samples on the single, repair and chunk
-/// paths, each against the real Python: a draft that is the form (then a sound repair), a repair
-/// that is the form (after a draft too short to pass), and chunks that are the form.
+/// A few forms on the four paths, each against the real Python: a draft that is the form (then a
+/// sound repair), a repair that is the form (after a draft too short to pass), chunks that are the
+/// form, and chunks that are the form after a good first one.
 fn head_flows() -> Vec<Flow> {
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let reply_all = |texts: &[String]| texts.iter().map(|t| reply(t)).collect::<Vec<_>>();
@@ -1024,13 +830,21 @@ fn head_flows() -> Vec<Flow> {
         .env("BORING_DISTILL_RESOLUTION", level);
         out.extend([single, repair, chunk, chunk_after_good]);
     };
-    for level in ["compact", "evidence"] {
-        for (name, body) in head_forms(level) {
-            add(name, level, &body);
-        }
-    }
-    for (name, body) in HEAD_REAL {
-        add(name, "evidence", body);
+    // one that Python rejects as empty, one it lets through, one over several lines, and two of the
+    // verifier's real samples
+    let wanted = [
+        "ko-bare-one-line",
+        "ko-colon",
+        "multi-line-bare",
+        "real-one-line-with-sentences",
+        "real-title-then-prose",
+    ];
+    for (name, body) in head_forms::forms("evidence")
+        .into_iter()
+        .chain(head_forms::REAL.iter().map(|(n, b)| (*n, (*b).to_owned())))
+        .filter(|(n, _)| wanted.contains(n))
+    {
+        add(name, "evidence", &body);
     }
     out
 }
@@ -1345,31 +1159,87 @@ fn run_python(f: &Flow, work: &Path) -> Ran {
         door: fakes.1.url(),
         events: fakes.2.url(),
     };
-    let mut cmd = Command::new(python());
-    cmd.arg(fixtures().join("run_distill.py"))
-        .arg(work.join("case.json"))
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("PYTHONPATH", root().join("src"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .current_dir(work)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut env: serde_json::Map<String, Value> = serde_json::Map::new();
+    env.insert(
+        "PATH".into(),
+        json!(std::env::var("PATH").unwrap_or_default()),
+    );
+    env.insert("PYTHONPATH".into(), json!(root().join("src")));
+    env.insert("PYTHONDONTWRITEBYTECODE".into(), json!("1"));
     for (k, v) in pairs(f, work, &urls) {
-        cmd.env(k, v);
+        env.insert(k, json!(v));
     }
-    let out = cmd.output().unwrap();
+    let request = json!({"env": env, "cwd": work, "case": case});
+    let ended = PythonWorkers::ask(&request, f.name);
     assert!(
-        out.status.success(),
+        ended.get("server_error").is_none(),
         "{}: python failed: {}",
         f.name,
-        String::from_utf8_lossy(&out.stderr)
+        ended["server_error"]
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().last().unwrap_or_default();
-    let ended: Value = serde_json::from_str(line)
-        .unwrap_or_else(|e| panic!("{}: python said {e}: {stdout}", f.name));
     collect(f, work, ended, &fakes)
+}
+
+/// Long-lived Pythons that take one scene per line (`run_distill.py --serve`): a scene costs a
+/// reload of this repository's modules instead of an interpreter and its libraries. A scene takes a
+/// worker out of the pool for its turn, so scenes running side by side never share one. Set
+/// `DISTILL_PARITY_FRESH_PYTHON=1` to give every scene its own process, as the first version did.
+struct PythonWorkers;
+
+struct Worker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+static POOL: std::sync::Mutex<Vec<Worker>> = std::sync::Mutex::new(Vec::new());
+
+impl PythonWorkers {
+    fn start() -> Worker {
+        let mut child = Command::new(python())
+            .arg(fixtures().join("run_distill.py"))
+            .arg("--serve")
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("PYTHONPATH", root().join("src"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .current_dir(root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        Worker {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn ask(request: &Value, name: &str) -> Value {
+        use std::io::{BufRead, Write};
+        let mut worker = POOL
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(PythonWorkers::start);
+        writeln!(worker.stdin, "{request}").unwrap();
+        worker.stdin.flush().unwrap();
+        let mut line = String::new();
+        let read = worker.stdout.read_line(&mut line).unwrap();
+        assert!(read > 0, "{name}: the python worker died");
+        let answer: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("{name}: python said {e}: {line}"));
+        if std::env::var("DISTILL_PARITY_FRESH_PYTHON").is_ok() {
+            drop(worker.stdin);
+            let _ = worker.child.wait();
+        } else {
+            POOL.lock().unwrap().push(worker);
+        }
+        answer
+    }
 }
 
 fn run_rust(f: &Flow, work: &Path) -> Ran {
@@ -1703,7 +1573,7 @@ fn d4_exit(rows: &[Value], work: &Path) -> i32 {
     .exit
 }
 
-/// Python fault 1: a run that spent tokens and ended with no row left them out of the day's sum.
+/// The one Python fault this port does not copy: a run that spent tokens and ended with no row left them out of the day's sum.
 /// Rust writes one row for it; the budget counts it and d4 does not read it as a failed verdict.
 pub fn leak_scenes() {
     python_ready();
@@ -1775,6 +1645,61 @@ pub fn leak_scenes() {
         names.len(),
         reasons.join(", ")
     );
+}
+
+/// `BORING_SECTION_MIN_CONTENT_CHARS` through the whole run: a draft whose sections hold two
+/// characters each passes at 1 and 2, and is sent to repair at 3 and up. The spellings are the ones
+/// Python's `int()` takes (blanks around, a sign, underscores, other scripts' digits).
+fn section_min_flows() -> Vec<Flow> {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let draft = headings_note_of("## Problem\nok\n## Result\nok");
+    ["1", "2", "3", "20", "0", "-5", " 3 ", "+3", "3_0", "٣"]
+        .iter()
+        .map(|raw| {
+            flow(
+                leak(format!("section-min/{raw:?}")),
+                "section-min",
+                vec![reply(&draft), reply(&good())],
+                vec![remembered()],
+            )
+            .env("BORING_DISTILL_RESOLUTION", "compact")
+            .env("BORING_SECTION_MIN_CONTENT_CHARS", raw)
+        })
+        .collect()
+}
+
+/// A value `int()` cannot read stops Python before it does anything (the module that holds it fails
+/// to import); the run ends the same way here, with nothing asked of the model and nothing written.
+pub fn section_min_invalid_scene() {
+    python_ready();
+    for raw in ["", "many", "1.5", "3 3", "--3", "3__0"] {
+        let f = flow(
+            "section-min-invalid",
+            "faults",
+            vec![reply(&good())],
+            vec![remembered()],
+        )
+        .env("BORING_SECTION_MIN_CONTENT_CHARS", raw);
+        let tmp = tempfile::tempdir().unwrap();
+        let py = run_python(&f, &tmp.path().join("py"));
+        let rs = run_rust(&f, &tmp.path().join("rs"));
+        assert_eq!(py.ended["import_error"], "ValueError", "{raw:?}: python");
+        assert_eq!(rs.ended["status"], "failed", "{raw:?}: rust {:?}", rs.ended);
+        assert!(
+            rs.ended["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("ValueError: invalid literal for int()"),
+            "{raw:?}: {:?}",
+            rs.ended
+        );
+        for (side, r) in [("python", &py), ("rust", &rs)] {
+            assert!(
+                r.model.is_empty() && r.door.is_empty(),
+                "{raw:?} {side}: asked nothing"
+            );
+        }
+    }
 }
 
 /// A reply with no `usage`: Python's run fails (`resp.usage.input_tokens`), so Rust fails it too

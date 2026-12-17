@@ -9,6 +9,7 @@
 
 use crate::hook::Crash;
 use fancy_regex::{Regex, RegexBuilder};
+use std::sync::LazyLock;
 
 /// Python's `\w`: letters, numbers (`isalnum`) and `_`.
 const WORD: &str = r"[\p{L}\p{N}_]";
@@ -104,11 +105,54 @@ pub fn slice_chars(s: &str, start: usize, end: usize) -> String {
         .collect()
 }
 
+static DECIMAL: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"^\p{Nd}$").ok());
+
+/// The value of a character Unicode calls a decimal digit (Python's `int` and `float` read them as
+/// digits): they come in runs of ten starting at zero, so its place in its run is its value.
+fn decimal_value(c: char) -> Option<u32> {
+    let is_decimal = |c: char| {
+        DECIMAL
+            .as_ref()
+            .is_some_and(|re| re.is_match(c.encode_utf8(&mut [0; 4])))
+    };
+    if !is_decimal(c) {
+        return None;
+    }
+    let mut steps = 0;
+    let mut at = u32::from(c);
+    while let Some(before) = at
+        .checked_sub(1)
+        .and_then(char::from_u32)
+        .filter(|p| is_decimal(*p))
+    {
+        at = u32::from(before);
+        steps += 1;
+    }
+    Some(steps % 10)
+}
+
+/// `raw` with every decimal digit of any script written as `0`..`9`.
+fn ascii_digits(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c
+            } else {
+                decimal_value(c)
+                    .and_then(|v| char::from_digit(v, 10))
+                    .unwrap_or(c)
+            }
+        })
+        .collect()
+}
+
 /// `int(raw)` as Python reads a decimal: surrounding white space, one sign, digit groups joined by
-/// single underscores.
+/// single underscores, digits of any script.
 #[must_use]
 pub fn py_int(raw: &str) -> Option<i64> {
-    let text = crate::hook::pyfmt::strip(raw);
+    let text = ascii_digits(crate::hook::pyfmt::strip(raw));
+    let text = text.as_str();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     let well_formed = !digits.is_empty()
         && !digits.starts_with('_')
@@ -126,7 +170,8 @@ pub fn py_int(raw: &str) -> Option<i64> {
 /// `inf`/`nan` spellings.
 #[must_use]
 pub fn py_float(raw: &str) -> Option<f64> {
-    let text = crate::hook::pyfmt::strip(raw);
+    let text = ascii_digits(crate::hook::pyfmt::strip(raw));
+    let text = text.as_str();
     if text.is_empty() || text.starts_with('_') || text.ends_with('_') || text.contains("__") {
         return None;
     }
@@ -145,6 +190,19 @@ pub fn py_float(raw: &str) -> Option<f64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_read_digits_of_any_script_as_python_does() {
+        // Arabic-Indic, Devanagari, fullwidth, mathematical bold (a run that starts mid-block)
+        assert_eq!(py_int("٣"), Some(3));
+        assert_eq!(py_int(" +१२ "), Some(12));
+        assert_eq!(py_int("３_０"), Some(30));
+        assert_eq!(py_int("\u{1d7d1}"), Some(3));
+        assert_eq!(py_int("-\u{1d7ce}"), Some(0));
+        assert_eq!(py_float("１.５"), Some(1.5));
+        assert_eq!(py_int("²"), None);
+        assert_eq!(py_int("3 3"), None);
+    }
 
     #[test]
     fn python_word_boundaries_leave_marks_and_joiners_out() {

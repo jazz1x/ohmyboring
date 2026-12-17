@@ -7,7 +7,7 @@
 //! Unicode `\w` and `\b` (marks and joiners are not word characters), the lookbehind of the inline
 //! heading, `\s` including the file separators, ignore-case folding, and code-point lengths.
 
-use super::{Command, Stdio, fixtures, python, python_ready, root};
+use super::{Command, Stdio, fixtures, head_forms, python, python_ready, root};
 use drudge::distill::chunks;
 use drudge::distill::note::{Note, prepare_note};
 use drudge::distill::polish::{self, KeptKind, PolishResult};
@@ -58,7 +58,100 @@ pub fn groups() -> Vec<Group> {
             verified_cases(),
         ),
         ("polish: facts, judge, readability", polish_cases()),
+        (
+            "resolution: BORING_SECTION_MIN_CONTENT_CHARS (1, 3, 20, 0, -5)",
+            section_min_cases(),
+        ),
+        (
+            "headings: the verifier's 47 forms and 6 samples, judged",
+            heading_cases(),
+        ),
     ]
+}
+
+/// A section needs `section_min` characters of prose under its heading to count. Bodies whose
+/// sections carry 0, 1, 2, 3, 19, 20 and 21 characters, at the limits the environment can name.
+fn section_min_cases() -> Vec<Value> {
+    let transcript = "PR #159 had 8 CI checks passing and eval-gate took 2m10s.";
+    let under = |n: usize| "x".repeat(n);
+    let mut cases = Vec::new();
+    for len in [0, 1, 2, 3, 19, 20, 21] {
+        let body = format!(
+            "## Problem\n{0}\n## Decision\n{0}\n## Result\n{0}\n## Next\n{0}",
+            under(len)
+        );
+        let mut note = rich();
+        note["body"] = json!(body);
+        for section_min in [1, 3, 20, 0, -5] {
+            for resolution in ["compact", "standard", "evidence"] {
+                cases.push(case(
+                    "verify",
+                    &json!({"note": note, "transcript": transcript, "resolution": resolution, "section_min": section_min}),
+                ));
+                cases.push(case(
+                    "verified",
+                    &json!({"parsed": note, "transcript": transcript, "resolution": resolution,
+                            "repo": "omb", "section_min": section_min}),
+                ));
+            }
+        }
+    }
+    // prose spread over lines, and blank lines that count for nothing
+    for body in [
+        "## Result\n  \n\nab\n## Decision\nabc",
+        "## Result\nab\ncd\n## Decision\n\n  x  \n",
+        "## 결과\n끝\n## 결정\n세 글자",
+    ] {
+        for section_min in [1, 3, 5, 20] {
+            let mut note = rich();
+            note["body"] = json!(body);
+            cases.push(case(
+                "verify",
+                &json!({"note": note, "transcript": transcript, "resolution": "standard", "section_min": section_min}),
+            ));
+        }
+    }
+    cases
+}
+
+/// What the verifier's 47 title-only forms and its other samples do on each path's judgement, as
+/// Python decides it: the single draft and its repair (`verified`, which holds the storage check),
+/// the preparation every path starts with, and the chunk path (`_as_prose`, `merge`).
+fn heading_cases() -> Vec<Value> {
+    let transcript = "PR #159 had 8 CI checks passing and eval-gate took 2m10s.";
+    let parsed = |body: &str| {
+        let mut note = rich();
+        note["title"] = json!("수집 PR #159");
+        note["body"] = json!(body);
+        note
+    };
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for level in ["compact", "evidence"] {
+        for (name, body) in head_forms::forms(level) {
+            bodies.push((format!("{name}/{level}"), body));
+        }
+    }
+    for (name, body) in head_forms::REAL {
+        bodies.push((name.to_owned(), body.to_owned()));
+    }
+    let mut cases = Vec::new();
+    for (_, body) in &bodies {
+        let note = parsed(body);
+        for resolution in ["compact", "evidence"] {
+            cases.push(case(
+                "verified",
+                &json!({"parsed": note, "transcript": transcript, "resolution": resolution, "repo": "omb"}),
+            ));
+        }
+        cases.push(case("prepare", &json!({"parsed": note})));
+        cases.push(case("as_prose", &json!({"body": body})));
+        cases.push(case("survives", &json!({"body": body})));
+        cases.push(case(
+            "merge",
+            &json!({"total": 3, "parts": [[0, note], [2, parsed(body)]]}),
+        ));
+    }
+    cases
 }
 
 const INPUTS: [(&str, &str, &str); 4] = [
@@ -544,6 +637,7 @@ fn kept_name(kind: KeptKind) -> &'static str {
 
 fn rust_result(c: &Value) -> Result<Value, Crash> {
     let lang = c["lang"].as_str().unwrap_or("auto");
+    let section_min = c["section_min"].as_i64().unwrap_or(1);
     let text = |k: &str| text_of(c, k);
     Ok(match text("op") {
         "draft" => json!(prompts::build_prompt(
@@ -560,6 +654,7 @@ fn rust_result(c: &Value) -> Result<Value, Crash> {
                 &note.to_value(),
                 text("transcript"),
                 Some(text("resolution")),
+                section_min,
             )?;
             json!(prompts::build_repair_prompt(
                 text("text"),
@@ -604,6 +699,7 @@ fn rust_result(c: &Value) -> Result<Value, Crash> {
             &c["note"],
             text("transcript"),
             Some(text("resolution")),
+            section_min,
         )?),
         "unreachable" => json!(resolution::evidence_tokens_unreachable(
             text("transcript"),
@@ -619,6 +715,7 @@ fn rust_result(c: &Value) -> Result<Value, Crash> {
                 text("resolution"),
                 text("repo"),
                 lang,
+                section_min,
             )?;
             json!({"note": note_value(&note), "report": report_value(&report)})
         }
@@ -634,6 +731,7 @@ fn rust_result(c: &Value) -> Result<Value, Crash> {
                 text("transcript"),
                 text("resolution"),
                 lang,
+                section_min,
             )?;
             note_value(&note)
         }

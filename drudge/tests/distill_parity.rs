@@ -35,6 +35,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "distill_parity/flow_scenes.rs"]
 mod flow_scenes;
+#[path = "distill_parity/head_forms.rs"]
+mod head_forms;
 #[path = "distill_parity/one_scenes.rs"]
 mod one_scenes;
 #[path = "distill_parity/pure_scenes.rs"]
@@ -53,6 +55,11 @@ fn flow_scenes_match_the_python_worker() {
 #[test]
 fn a_run_that_spent_tokens_always_leaves_a_row_that_counts() {
     flow_scenes::leak_scenes();
+}
+
+#[test]
+fn a_section_limit_int_cannot_read_stops_the_run_before_it_starts() {
+    flow_scenes::section_min_invalid_scene();
 }
 
 #[test]
@@ -463,6 +470,33 @@ fn model_scenes() -> Vec<ModelScene> {
             // sends nothing — both sides compare the (empty) request list too
             let mut s = claude("claude-empty-key-sends-nothing", vec![ok(&json!({}))]);
             s.key = "";
+            s
+        },
+        // keys of blanks, or ending in one, make a header value the SDK's HTTP layer refuses
+        {
+            let mut s = claude("claude-blank-key-sends-nothing", vec![ok(&json!({}))]);
+            s.key = "   ";
+            s
+        },
+        {
+            let mut s = claude("claude-tab-key-sends-nothing", vec![ok(&json!({}))]);
+            s.key = "\t";
+            s
+        },
+        {
+            let mut s = claude(
+                "claude-key-ending-in-blank-sends-nothing",
+                vec![ok(&json!({}))],
+            );
+            s.key = "sk-test ";
+            s
+        },
+        {
+            let mut s = claude(
+                "claude-key-with-newline-sends-nothing",
+                vec![ok(&json!({}))],
+            );
+            s.key = "sk-\ntest";
             s
         },
         claude(

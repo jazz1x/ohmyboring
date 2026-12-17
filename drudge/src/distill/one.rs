@@ -3,6 +3,7 @@
 
 use super::budget;
 use super::run::{DistillResult, Session, distill_session};
+use super::settings;
 use crate::hook::queue::parse_item;
 use crate::hook::{Env, Outcome};
 use std::path::Path;
@@ -37,11 +38,16 @@ pub async fn run(env: &Env, file: &Path) -> Outcome {
         since: item.since.map(|s| s.secs),
         until: item.until,
     };
-    let result = match budget::drain_reason(env, &mut out).await {
-        // a budget that cannot be read spends no try: the item waits
-        Err(crash) => DistillResult::Deferred(format!("daily budget unmeasured: {}", crash.0)),
-        Ok(Some(reason)) => DistillResult::Deferred(reason),
-        Ok(None) => distill_session(env, session, &mut out).await,
+    // Python's worker cannot start on a value `int()` cannot read, so not even the budget is asked
+    let result = if let Err(crash) = settings::section_min_content_chars(env) {
+        DistillResult::Failed(crash.0)
+    } else {
+        match budget::drain_reason(env, &mut out).await {
+            // a budget that cannot be read spends no try: the item waits
+            Err(crash) => DistillResult::Deferred(format!("daily budget unmeasured: {}", crash.0)),
+            Ok(Some(reason)) => DistillResult::Deferred(reason),
+            Ok(None) => distill_session(env, session, &mut out).await,
+        }
     };
     out.stdout = match result {
         DistillResult::Ok => "ok\n".to_owned(),

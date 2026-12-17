@@ -48,6 +48,23 @@ fn int_env(env: &Env, name: &str) -> Result<Option<i64>, Crash> {
     }
 }
 
+/// `resolution.SECTION_MIN_CONTENT_CHARS = int(os.environ.get("BORING_SECTION_MIN_CONTENT_CHARS", "1"))`:
+/// how many characters of prose a heading needs beneath it to count as a section. Python reads it
+/// once when the module is imported and `int()` raises on an empty or non-numeric value, so a bad
+/// value stops the worker before anything runs; here it is the first thing a run reads and ends
+/// the run the same way. Unset is 1; a set but empty value is an error, not the default.
+pub fn section_min_content_chars(env: &Env) -> Result<i64, Crash> {
+    match env.get("BORING_SECTION_MIN_CONTENT_CHARS") {
+        None => Ok(1),
+        Some(raw) => py_int(raw).ok_or_else(|| {
+            Crash(format!(
+                "ValueError: invalid literal for int() with base 10: {}",
+                py_repr(raw)
+            ))
+        }),
+    }
+}
+
 /// `distill_max_chunks()`.
 pub fn max_chunks(env: &Env) -> Result<usize, Crash> {
     let cap = int_env(env, "BORING_DISTILL_MAX_CHUNKS")?.unwrap_or(MAX_CHUNKS_DEFAULT);

@@ -134,6 +134,8 @@ OPS = {name[3:]: fn for name, fn in globals().items() if name.startswith("op_")}
 
 def run(case):
     settings.NOTE_LANG = case.get("lang", "auto")
+    # read from the environment at import; a case that names its own value sets it the same way
+    res.SECTION_MIN_CONTENT_CHARS = case.get("section_min", 1)
     with contextlib.redirect_stderr(io.StringIO()):
         try:
             return OPS[case["op"]](case)

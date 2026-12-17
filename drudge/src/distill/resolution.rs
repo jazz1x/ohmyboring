@@ -19,10 +19,6 @@ pub const ALLOWED_CLAIM_KINDS: [&str; 8] = [
     "next",
 ];
 
-/// A heading counts as a section only with at least this many characters of prose under it
-/// (`BORING_SECTION_MIN_CONTENT_CHARS`, read when Python imports the module).
-pub const DEFAULT_SECTION_MIN_CONTENT_CHARS: usize = 1;
-
 #[must_use]
 pub fn section_signals(section: &str) -> &'static [&'static str] {
     match section {
@@ -249,11 +245,12 @@ fn kind_of(claim: &serde_json::Map<String, Value>) -> String {
 }
 
 /// `verify_note_resolution(note, transcript, resolution)`; `note` is a JSON object with `title`,
-/// `body`, `claims`.
+/// `body`, `claims`. `min_content` is `SECTION_MIN_CONTENT_CHARS` (1 unless the environment says so).
 pub fn verify_note_resolution(
     note: &Value,
     transcript: &str,
     resolution: Option<&str>,
+    min_content: i64,
 ) -> Result<Report, Crash> {
     if !note.is_object() {
         return Err(Crash(format!(
@@ -270,7 +267,7 @@ pub fn verify_note_resolution(
 
     let mut missing = missing_text(&title, &body);
     for section in rule.sections {
-        if !has_section_signal(&body, section) {
+        if !has_section_signal(&body, section, min_content) {
             missing.push(format!("section:{section}"));
         }
     }
@@ -386,29 +383,30 @@ fn is_atx_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && chars.next().is_some_and(is_py_space)
 }
 
-fn has_section_signal(body: &str, section: &str) -> bool {
-    let lower = prose_only(body).to_lowercase();
+fn has_section_signal(body: &str, section: &str, min_content: i64) -> bool {
+    let lower = prose_only(body, min_content).to_lowercase();
     section_signals(section)
         .iter()
         .any(|signal| lower.contains(&signal.to_lowercase()))
 }
 
-/// `body` without the headings that have no prose beneath them (before the next heading or the end).
-fn prose_only(body: &str) -> String {
+/// `body` without the headings that have fewer than `min_content` characters of prose beneath them
+/// (before the next heading or the end).
+fn prose_only(body: &str, min_content: i64) -> String {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut keep = vec![true; lines.len()];
     for (i, line) in lines.iter().enumerate() {
         if !is_atx_heading(line) {
             continue;
         }
-        let mut content = 0usize;
+        let mut content = 0i64;
         for other in &lines[i + 1..] {
             if is_atx_heading(other) {
                 break;
             }
-            content += strip(other).chars().count();
+            content += i64::try_from(strip(other).chars().count()).unwrap_or(i64::MAX);
         }
-        if content < DEFAULT_SECTION_MIN_CONTENT_CHARS {
+        if content < min_content {
             keep[i] = false;
         }
     }

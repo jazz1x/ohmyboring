@@ -168,8 +168,10 @@ pub fn ensure_required_evidence_tokens(
     transcript: &str,
     resolution: &str,
     note_lang: &str,
+    section_min: i64,
 ) -> Result<(), Crash> {
-    let report = verify_note_resolution(&note.to_value(), transcript, Some(resolution))?;
+    let report =
+        verify_note_resolution(&note.to_value(), transcript, Some(resolution), section_min)?;
     let Some(rule) = report
         .missing
         .iter()
@@ -207,10 +209,11 @@ pub fn verified(
     resolution: &str,
     repo: &str,
     note_lang: &str,
+    section_min: i64,
 ) -> Result<Report, Crash> {
     ensure_required_claim_kinds(note, resolution, repo);
-    ensure_required_evidence_tokens(note, text, resolution, note_lang)?;
-    verify_note_resolution(&note.to_value(), text, Some(resolution))
+    ensure_required_evidence_tokens(note, text, resolution, note_lang, section_min)?;
+    verify_note_resolution(&note.to_value(), text, Some(resolution), section_min)
 }
 
 #[cfg(test)]

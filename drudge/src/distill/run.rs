@@ -79,6 +79,8 @@ struct Run<'a> {
     model: Model,
     lang: String,
     max_chunks: usize,
+    /// `SECTION_MIN_CONTENT_CHARS`, read before anything else as Python reads it at import.
+    section_min: i64,
     /// A row that closes this session's run has been written.
     closed: bool,
     /// Why a run that stops with no verdict stopped; names the row [`resolution_event::log_unfinished`] writes.
@@ -255,7 +257,14 @@ impl Run<'_> {
         };
         let text = self.session.text;
         let (origin, repo) = (self.session.origin, self.session.repo);
-        let mut report = verified(&mut note, text, &resolution, repo, &self.lang)?;
+        let mut report = verified(
+            &mut note,
+            text,
+            &resolution,
+            repo,
+            &self.lang,
+            self.section_min,
+        )?;
         let mut verifier_status = "pass";
         if !report.ok {
             self.say(&format!(
@@ -282,8 +291,14 @@ impl Run<'_> {
             let Some(mut repaired_note) = repaired_note else {
                 return self.give_up(&report).await;
             };
-            let repaired_report =
-                verified(&mut repaired_note, text, &resolution, repo, &self.lang)?;
+            let repaired_report = verified(
+                &mut repaired_note,
+                text,
+                &resolution,
+                repo,
+                &self.lang,
+                self.section_min,
+            )?;
             if !repaired_report.ok {
                 self.say(&format!(
                     "resolution repair failed ({}): {}; claims={}; evidence={}/{}",
@@ -474,6 +489,7 @@ impl Run<'_> {
             &resolution,
             self.session.repo,
             &self.lang,
+            self.section_min,
         )?;
         if report.ok {
             self.remember(&merged, &report, "pass", None).await
@@ -491,9 +507,11 @@ pub async fn distill_and_remember(
     options: Options,
     out: &mut Outcome,
 ) -> Result<bool, Stopped> {
+    let section_min = settings::section_min_content_chars(env)?;
     let max_chunks = settings::max_chunks(env)?;
     let lang = settings::note_lang(env, out);
     let mut run = Run {
+        section_min,
         env,
         out,
         session,
@@ -534,6 +552,10 @@ pub async fn distill_and_remember(
 /// `_attempt`: one try at a queued session, as the drain sees it — chunked by the configured
 /// limit, the daily budget asked before each chunk.
 pub async fn distill_session(env: &Env, session: Session<'_>, out: &mut Outcome) -> DistillResult {
+    // the module-level read comes before every other one
+    if let Err(c) = settings::section_min_content_chars(env) {
+        return DistillResult::Failed(c.0);
+    }
     let chunk_chars = match settings::chunk_chars(env) {
         Ok(n) => n,
         Err(c) => return DistillResult::Failed(c.0),

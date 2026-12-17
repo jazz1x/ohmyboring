@@ -166,6 +166,24 @@ pub fn one_scenes() {
     assert_eq!(exit, 0);
     assert_eq!(rig.model.seen().len(), 0);
 
+    // a section limit `int()` cannot read stops the worker before the budget is even asked
+    let rig = Rig::new(vec![remembered()], &[]);
+    let (stdout, exit) = rig.run(&bytes, &[("BORING_SECTION_MIN_CONTENT_CHARS", "")]);
+    assert!(
+        stdout.starts_with("failed: ValueError: invalid literal for int()"),
+        "{stdout}"
+    );
+    assert_eq!(exit, 1);
+    assert_eq!(
+        (
+            rig.model.seen().len(),
+            rig.door.seen().len(),
+            rig.events.seen().len()
+        ),
+        (0, 0, 0),
+        "nothing asked of anyone"
+    );
+
     // a file that is not UTF-8 is unreadable, not distilled with replaced characters
     let rig = Rig::new(vec![remembered()], &[]);
     let mut bad = item().to_string().into_bytes();

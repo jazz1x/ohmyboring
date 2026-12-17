@@ -223,6 +223,16 @@ pub struct Model {
     settings: Settings,
     usage: Usage,
     http: Option<reqwest::Client>,
+    /// (connect, read) for each provider; the SDKs' own, except where a test shortens them.
+    limits: Limits,
+    /// The limits the client was built with, for the test that holds the production path to them.
+    #[cfg(test)]
+    built_with: Option<(Duration, Duration)>,
+}
+
+struct Limits {
+    anthropic: (Duration, Duration),
+    compat: (Duration, Duration),
 }
 
 impl Model {
@@ -232,6 +242,12 @@ impl Model {
             settings,
             usage: Usage::default(),
             http: None,
+            limits: Limits {
+                anthropic: (ANTHROPIC_CONNECT_TIMEOUT, ANTHROPIC_READ_TIMEOUT),
+                compat: (OPENAI_TIMEOUT, OPENAI_TIMEOUT),
+            },
+            #[cfg(test)]
+            built_with: None,
         }
     }
 
@@ -282,6 +298,10 @@ impl Model {
     fn client(&mut self, connect: Duration, read: Duration) -> Result<reqwest::Client, Crash> {
         if self.http.is_none() {
             self.http = Some(build_client(connect, read)?);
+            #[cfg(test)]
+            {
+                self.built_with = Some((connect, read));
+            }
         }
         self.http
             .clone()
@@ -309,11 +329,12 @@ impl Model {
                 "effort": "low",
             },
         });
-        let client = self.client(ANTHROPIC_CONNECT_TIMEOUT, ANTHROPIC_READ_TIMEOUT)?;
+        let (connect, read) = self.limits.anthropic;
+        let client = self.client(connect, read)?;
         let key = self.settings.api_key.clone();
         // The SDK (2.8.0) builds the header `Bearer ` from an empty key, cannot send it, and reports
         // "Connection error." — nothing goes out, so no request is made here either.
-        if key.is_empty() {
+        if key_cannot_be_sent(&key) {
             out.warn("[distill-session] LLM connection failed: Connection error.");
             return Ok(None);
         }
@@ -408,7 +429,8 @@ impl Model {
             "response_format": {"type": "json_object"},
             "reasoning_effort": "none",
         });
-        let client = self.client(OPENAI_TIMEOUT, OPENAI_TIMEOUT)?;
+        let (connect, read) = self.limits.compat;
+        let client = self.client(connect, read)?;
         let mut req = client
             .post(&url)
             .header("content-type", "application/json")
@@ -438,6 +460,15 @@ impl Model {
             }
         }
     }
+}
+
+/// The SDK carries the key as `Bearer <key>`, and its HTTP layer refuses a header value that ends in
+/// a blank or holds a control character — so a key that is empty, only blanks, or ends in one is
+/// never sent. (A blank at the front is legal and goes out.)
+fn key_cannot_be_sent(key: &str) -> bool {
+    key.is_empty()
+        || key.ends_with([' ', '\t'])
+        || key.chars().any(|c| c.is_ascii_control() && c != '\t')
 }
 
 /// The client every model call goes through: a connect limit, and a read limit that restarts at
@@ -728,9 +759,75 @@ mod tests {
             .unwrap_err();
         assert!(err.is_timeout(), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
-        // and the limits the model calls carry are the SDK's: 600 s to read, 5 s to connect
-        assert_eq!(ANTHROPIC_READ_TIMEOUT, Duration::from_secs(600));
-        assert_eq!(ANTHROPIC_CONNECT_TIMEOUT, Duration::from_secs(5));
+    }
+
+    /// Runs one real call down the production path against a local server and returns the limits the
+    /// client it used was built with (`None` if the path built none).
+    fn limits_of_a_call(provider: &str, reply: &'static str) -> Option<(Duration, Duration)> {
+        let (url, _) = serve(vec![Serve::Answer(reply)]);
+        let base = url.trim_end_matches("/v1/messages").to_owned();
+        let env = Env::from_pairs(&[
+            ("BORING_DISTILL_PROVIDER", provider),
+            ("BORING_DISTILL_BASE_URL", &base),
+            ("BORING_DISTILL_API_KEY", "sk-test"),
+        ]);
+        let mut model = Model::new(Settings::from_env(&env));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(model.call_llm("prompt", &mut Outcome::default()))
+            .unwrap();
+        model.built_with
+    }
+
+    #[test]
+    fn the_production_call_waits_no_longer_than_its_read_limit_for_a_silent_server() {
+        // the server holds each connection for 3 s; the limit here is 100 ms, so three tries and
+        // their back-off end well inside 4 s — a client with no limit (or the 5 s connect limit
+        // standing in for the read one) would sit through 3 s per try
+        let (url, _) = serve(vec![Serve::Hang]);
+        let base = url.trim_end_matches("/v1/messages").to_owned();
+        let env = Env::from_pairs(&[
+            ("BORING_DISTILL_PROVIDER", "anthropic"),
+            ("BORING_DISTILL_BASE_URL", &base),
+            ("BORING_DISTILL_API_KEY", "sk-test"),
+        ]);
+        let mut model = Model::new(Settings::from_env(&env));
+        model.limits.anthropic = (Duration::from_secs(5), Duration::from_millis(100));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let answer = rt
+            .block_on(model.call_llm("prompt", &mut Outcome::default()))
+            .unwrap();
+        assert_eq!(answer, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_production_call_builds_its_client_with_the_sdk_limits() {
+        // the Anthropic SDK: 600 s to read, 5 s to connect
+        let anthropic = limits_of_a_call(
+            "anthropic",
+            r#"{"content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        );
+        assert_eq!(
+            anthropic,
+            Some((Duration::from_secs(5), Duration::from_secs(600)))
+        );
+        // the OpenAI-compatible path: 120 s both ways
+        let compat = limits_of_a_call("", r#"{"choices":[{"message":{"content":"{}"}}]}"#);
+        assert_eq!(
+            compat,
+            Some((Duration::from_secs(120), Duration::from_secs(120)))
+        );
     }
 
     #[test]
