@@ -314,12 +314,19 @@ thread_local! {
 /// file that was locked: a name can be given to another file between the open and the lock, and
 /// an inode number is reused at once on some file systems, so the check is on the name, after.
 pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(create)
-        .truncate(false)
-        .open(path)?;
+    let open = |append: bool| {
+        OpenOptions::new()
+            .read(true)
+            .append(append)
+            .create(create && append)
+            .truncate(false)
+            .open(path)
+    };
+    // a file nobody may write to (read-only) is still locked and read: only appending is lost
+    let file = match open(true) {
+        Err(e) if !create && e.kind() == std::io::ErrorKind::PermissionDenied => open(false)?,
+        other => other?,
+    };
     #[cfg(test)]
     AFTER_OPEN.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
