@@ -4,12 +4,14 @@
 //!
 //! Each scene compares what the model was asked (path and body), what the door was asked (the
 //! request's bytes), what the event sink was sent and what the spool holds (clocks masked), the
-//! budget read's query, and how the try ended. Scenes where Rust is meant to differ (the two Python
-//! faults) are in `leak_scenes` and `heading_scene`, each stating the difference it expects.
+//! budget read's query, and how the try ended. The one scene family where Rust is meant to differ (the
+//! budget leak) is `leak_scenes`, stating the difference it expects. A note body is judged exactly
+//! as Python judges it, on every path: the `heads-*` groups run the verifier's 47 title-only forms
+//! and its other samples through the single draft, the repair and the chunks.
 
 use super::{
-    Answer, Command, Fake, NO_ONE, Seen, Stdio, fixtures, message, ok, python, python_ready, raw,
-    root, status,
+    Answer, Command, Fake, Seen, Stdio, fixtures, message, ok, python, python_ready, raw, root,
+    status,
 };
 use drudge::distill::budget;
 use drudge::distill::run::{DistillResult, Session, distill_session};
@@ -486,7 +488,7 @@ fn flows() -> Vec<Flow> {
             model(&["{}".to_owned()]),
             door(remembered()),
         ),
-        // ───────── headings with nothing under them are not a note
+        // ───────── headings with nothing under them: Python's judgement, no correction
         flow(
             "headings-only-several",
             "headings",
@@ -535,7 +537,7 @@ fn flows() -> Vec<Flow> {
             ]),
             door(remembered()),
         ),
-        // one line of nothing but titles: the line is not content, whatever its length
+        // one line of nothing but titles
         flow(
             "title-bare-repair-fixes",
             "headings",
@@ -768,6 +770,268 @@ fn flows() -> Vec<Flow> {
     ];
     out.extend(chunk_flows());
     out.extend(budget_flows());
+    out.extend(head_flows());
+    out
+}
+
+// ───────────────────────── the verifier's 47 heading forms ─────────────────────────
+
+const KO: [&str; 7] = [
+    "배경 / 문제",
+    "현재 상태",
+    "목표 상태",
+    "결정",
+    "근거 / 검증",
+    "결과",
+    "남은 일",
+];
+const JA: [&str; 7] = [
+    "背景 / 問題",
+    "現状",
+    "あるべき姿",
+    "決定",
+    "根拠 / 検証",
+    "結果",
+    "残件",
+];
+const EN: [&str; 7] = [
+    "Background / Problem",
+    "As-Is",
+    "To-Be",
+    "Decision",
+    "Evidence",
+    "Result",
+    "Next",
+];
+/// The prompt's own description of each section, copied into a heading by some models.
+const DESC: [&str; 7] = [
+    "what was being solved and why it mattered",
+    "the previous or current state before the change",
+    "the intended target state after the change",
+    "what was decided, with the reason",
+    "commands, PRs, ids, counts",
+    "what changed and what was verified",
+    "unfinished work or next action",
+];
+const KO_NFD: [&str; 7] = [
+    "\u{1107}\u{1162}\u{1100}\u{1167}\u{11bc}\u{20}\u{2f}\u{20}\u{1106}\u{116e}\u{11ab}\u{110c}\u{1166}",
+    "\u{1112}\u{1167}\u{11ab}\u{110c}\u{1162}\u{20}\u{1109}\u{1161}\u{11bc}\u{1110}\u{1162}",
+    "\u{1106}\u{1169}\u{11a8}\u{1111}\u{116d}\u{20}\u{1109}\u{1161}\u{11bc}\u{1110}\u{1162}",
+    "\u{1100}\u{1167}\u{11af}\u{110c}\u{1165}\u{11bc}",
+    "\u{1100}\u{1173}\u{11ab}\u{1100}\u{1165}\u{20}\u{2f}\u{20}\u{1100}\u{1165}\u{11b7}\u{110c}\u{1173}\u{11bc}",
+    "\u{1100}\u{1167}\u{11af}\u{1100}\u{116a}",
+    "\u{1102}\u{1161}\u{11b7}\u{110b}\u{1173}\u{11ab}\u{20}\u{110b}\u{1175}\u{11af}",
+];
+
+/// The verifier's 47 forms of "a note that is only section titles", at one resolution level: the
+/// sections the level asks for, each titled as the model might write it, joined as given.
+fn head_forms(level: &str) -> Vec<(&'static str, String)> {
+    let idx: Vec<usize> = match level {
+        "compact" => vec![0, 5],
+        "standard" => vec![0, 3, 5],
+        _ => (0..7).collect(),
+    };
+    let mk = |titles: &[String], f: &dyn Fn(usize, &str) -> String, sep: &str| {
+        idx.iter()
+            .map(|&i| f(i, &titles[i]))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    let own = |t: &[&str; 7]| t.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let (ko, ja, en) = (own(&KO), own(&JA), own(&EN));
+    let h = |_: usize, t: &str| format!("## {t}");
+    let with =
+        |pre: &'static str, post: &'static str| move |_: usize, t: &str| format!("{pre}{t}{post}");
+    let tail = |f: String| f;
+    let slash = |to: &str| ko.iter().map(|t| t.replace(" / ", to)).collect::<Vec<_>>();
+    let words: Vec<String> = [
+        "문제점",
+        "현재 상황",
+        "목표",
+        "결정사항",
+        "근거",
+        "결과 요약",
+        "다음 할 일",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let plural: Vec<String> = [
+        "Problems",
+        "As-Is",
+        "To-Be",
+        "Decisions",
+        "Evidence",
+        "Results",
+        "Next",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let spaced: Vec<String> = [
+        "Background",
+        "As Is",
+        "To Be",
+        "Decision",
+        "Evidence",
+        "Result",
+        "Next Steps",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let lower: Vec<String> = en.iter().map(|t| t.to_lowercase()).collect();
+    let upper: Vec<String> = en.iter().map(|t| t.to_uppercase()).collect();
+    let nfd = own(&KO_NFD);
+    vec![
+        ("ko-bare-one-line", mk(&ko, &h, " ")),
+        ("ko-colon", mk(&ko, &with("## ", ":"), " ")),
+        ("ko-fullwidth-colon", mk(&ko, &with("## ", "："), " ")),
+        ("ko-bold", mk(&ko, &with("## **", "**"), " ")),
+        ("ko-paren", mk(&ko, &with("## ", " (요약)"), " ")),
+        (
+            "ko-number-dot",
+            mk(&ko, &|i, t| format!("## {}. {t}", i + 1), " "),
+        ),
+        (
+            "ko-number-paren",
+            mk(&ko, &|i, t| format!("## {}) {t}", i + 1), " "),
+        ),
+        ("ko-dash", mk(&ko, &with("## ", " —"), " ")),
+        ("ko-period", mk(&ko, &with("## ", "."), " ")),
+        ("ko-bracket", mk(&ko, &with("## [", "]"), " ")),
+        ("ko-none", mk(&ko, &with("## ", " 없음"), " ")),
+        ("ko-hyphen", mk(&ko, &with("## ", " -"), " ")),
+        ("ko-na", mk(&ko, &with("## ", " N/A"), " ")),
+        ("ko-dots", mk(&ko, &with("## ", " ..."), " ")),
+        ("ko-level-1", mk(&ko, &with("# ", ""), " ")),
+        ("ko-level-3", mk(&ko, &with("### ", ""), " ")),
+        ("ko-closing-marks", mk(&ko, &with("## ", " ##"), " ")),
+        ("ko-emoji", mk(&ko, &with("## ✅ ", ""), " ")),
+        ("ko-slash-tight", mk(&slash("/"), &h, " ")),
+        ("ko-slash-fullwidth", mk(&slash("／"), &h, " ")),
+        ("ko-middle-dot", mk(&slash("·"), &h, " ")),
+        ("ko-variant-words", mk(&words, &h, " ")),
+        ("en-bare", mk(&en, &h, " ")),
+        ("en-lower", mk(&lower, &h, " ")),
+        ("en-upper", mk(&upper, &h, " ")),
+        ("en-plural", mk(&plural, &h, " ")),
+        ("en-as-is-next-steps", mk(&spaced, &h, " ")),
+        ("en-colon", mk(&en, &with("## ", ":"), " ")),
+        ("ja-bare", mk(&ja, &h, " ")),
+        ("ja-fullwidth-colon", mk(&ja, &with("## ", "："), " ")),
+        ("ko-nfd", mk(&nfd, &h, " ")),
+        (
+            "prompt-description-copied",
+            mk(&en, &|i, t| format!("## {t} — {}", DESC[i]), " "),
+        ),
+        ("fullwidth-hash", mk(&ko, &with("＃＃ ", ""), " ")),
+        ("bold-only-one-line", mk(&ko, &with("**", "**"), " ")),
+        ("multi-line-bare", mk(&ko, &h, "\n")),
+        ("multi-line-colon", mk(&ko, &with("## ", ":"), "\n\n")),
+        ("multi-line-bold", mk(&ko, &with("**", "**"), "\n")),
+        (
+            "multi-line-empty-bullet",
+            mk(&ko, &|_, t| format!("## {t}\n-"), "\n"),
+        ),
+        (
+            "multi-line-none-under",
+            mk(&ko, &|_, t| format!("## {t}\n없음"), "\n"),
+        ),
+        (
+            "multi-line-zero-width-under",
+            mk(&ko, &|_, t| format!("## {t}\n\u{200b}"), "\n"),
+        ),
+        ("joined-by-literal-backslash-n", mk(&ko, &h, "\\n")),
+        ("joined-by-cr", mk(&ko, &h, "\r")),
+        ("joined-by-u2028", mk(&ko, &h, "\u{2028}")),
+        ("joined-by-form-feed", mk(&ko, &h, "\u{c}")),
+        ("tab-after-marks", mk(&ko, &with("##\t", ""), " ")),
+        ("nbsp-after-marks", mk(&ko, &with("##\u{a0}", ""), " ")),
+        (
+            "titles-then-one-colon",
+            tail(format!("{}:", mk(&ko, &h, " "))),
+        ),
+    ]
+}
+
+/// What the verifier's other samples looked like: a sentence after the title, prose, a title with
+/// one line under it.
+const HEAD_REAL: [(&str, &str); 6] = [
+    (
+        "real-lines-with-sentences",
+        "## 배경 / 문제 CI 가 2m10s 걸려 실패\n## 현재 상태 재시도 없음\n## 목표 상태 초록\n## 결정 재시도 2번으로 정함\n## 근거 / 검증 PR #159 8 checks 통과\n## 결과 모두 통과\n## 남은 일 문서 고침",
+    ),
+    (
+        "real-one-line-with-sentences",
+        "## 배경 / 문제 CI 가 2m10s 걸려 실패 ## 현재 상태 재시도 없음 ## 목표 상태 초록 ## 결정 재시도 2번으로 정함 ## 근거 / 검증 PR #159 8 checks 통과 ## 결과 모두 통과 ## 남은 일 문서 고침",
+    ),
+    (
+        "real-title-then-title-with-sentence",
+        "## 결과\n## PR #159 병합, 8 checks 통과",
+    ),
+    ("real-short-prose-line", "PR #159 병합함. 8 checks 통과."),
+    ("real-title-then-prose", "## 결과\nPR #159 병합함."),
+    ("real-prose-then-empty-title", "PR #159 병합함.\n## 남은 일"),
+];
+
+fn head_note(body: &str) -> String {
+    json!({"title": "수집 PR #159", "body": body, "tags": ["x"], "tools": [], "concepts": [], "claims": claims()})
+        .to_string()
+}
+
+/// The 47 forms (two levels) on three paths, and the other samples on the single, repair and chunk
+/// paths, each against the real Python: a draft that is the form (then a sound repair), a repair
+/// that is the form (after a draft too short to pass), and chunks that are the form.
+fn head_flows() -> Vec<Flow> {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let reply_all = |texts: &[String]| texts.iter().map(|t| reply(t)).collect::<Vec<_>>();
+    let text6 = turns(6);
+    let first_good = note("first", &rich_body(EVIDENCE));
+    let mut out = Vec::new();
+    let mut add = |name: &str, level: &str, body: &str| {
+        let single = flow(
+            leak(format!("{name}/{level}/single")),
+            "heads-single",
+            reply_all(&[head_note(body), good()]),
+            vec![remembered()],
+        )
+        .env("BORING_DISTILL_RESOLUTION", level);
+        let repair = flow(
+            leak(format!("{name}/{level}/repair")),
+            "heads-repair",
+            reply_all(&[head_note("짧은 글"), head_note(body), "{}".to_owned()]),
+            vec![remembered()],
+        )
+        .env("BORING_DISTILL_RESOLUTION", level);
+        let chunk = flow(
+            leak(format!("{name}/{level}/chunk")),
+            "heads-chunk",
+            reply_all(&[head_note(body), head_note(body), head_note(body)]),
+            vec![remembered()],
+        )
+        .text(&text6)
+        .env("DISTILL_CLAMP", "260")
+        .env("BORING_DISTILL_RESOLUTION", level);
+        let chunk_after_good = flow(
+            leak(format!("{name}/{level}/chunk-after-good")),
+            "heads-chunk",
+            reply_all(&[first_good.clone(), head_note(body), head_note(body)]),
+            vec![remembered()],
+        )
+        .text(&text6)
+        .env("DISTILL_CLAMP", "260")
+        .env("BORING_DISTILL_RESOLUTION", level);
+        out.extend([single, repair, chunk, chunk_after_good]);
+    };
+    for level in ["compact", "evidence"] {
+        for (name, body) in head_forms(level) {
+            add(name, level, &body);
+        }
+    }
+    for (name, body) in HEAD_REAL {
+        add(name, "evidence", body);
+    }
     out
 }
 
@@ -1277,6 +1541,7 @@ pub fn compare_all() {
     let ran = run_all(&flows);
     // (group, scenes, equal, equal but for the one extra row Rust writes)
     let mut by_group: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut heads_accepted: Vec<(&str, usize)> = Vec::new();
     for (f, (py, rs)) in flows.iter().zip(&ran) {
         if std::env::var("DISTILL_SCENES_SHOW").is_ok() {
             eprintln!("SCENE {} => {}", f.name, signature(py));
@@ -1294,6 +1559,14 @@ pub fn compare_all() {
         }
         let g = by_group.iter_mut().find(|g| g.0 == f.group).unwrap();
         g.1 += 1;
+        if f.group.starts_with("heads-") {
+            // how often Python accepted the form: the other way is `failed`
+            let accepted = signature(py).starts_with("ok");
+            match heads_accepted.iter_mut().find(|h| h.0 == f.group) {
+                Some(h) => h.1 += usize::from(accepted),
+                None => heads_accepted.push((f.group, usize::from(accepted))),
+            }
+        }
         if is_known_difference(f, py, rs) {
             g.3 += 1;
         } else {
@@ -1306,6 +1579,10 @@ pub fn compare_all() {
             "flow scenes, {group}: {} of {total} equal ({extra} of them with the extra row)",
             equal + extra
         );
+    }
+    for (group, accepted) in &heads_accepted {
+        let total = by_group.iter().find(|g| g.0 == *group).map_or(0, |g| g.1);
+        eprintln!("  {group}: python took {accepted} of {total} as a finished note");
     }
     let (total, equal, extra) = by_group
         .iter()
@@ -1525,106 +1802,4 @@ pub fn no_usage_scene() {
     let extra = rs.spool.last().expect("rust leaves a row");
     assert_eq!(extra["reason"], "run_crashed");
     assert_eq!(extra["llm_calls"], 1);
-}
-
-fn remembered_body(r: &Ran) -> String {
-    r.door[0].body["params"]["arguments"]["body"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-/// Python fault 3: a chunk whose body is only headings (one title, a line of titles, several
-/// headings, in any language). `merge` turns it into prose and the note reads as covering that chunk;
-/// Rust counts the chunk as unanswered and says so. A title with text after it stays covered in both.
-pub fn chunk_heading_scene() {
-    python_ready();
-    let n = |t: &str| note(t, &rich_body(EVIDENCE));
-    // (body, what python's merge makes of it, is the chunk empty of content)
-    let cases = [
-        (
-            "## 배경 / 문제\n## 결정\n## 근거\n## 결과\n## 남은 일",
-            "배경 / 문제",
-            true,
-        ),
-        ("## 결과", "결과", true),
-        ("## 배경 / 문제 ## 결정 ## 결과", "배경 / 문제", true),
-        ("## 結果", "結果", true),
-        ("## Background / Problem", "Background / Problem", true),
-        ("## 결과 모두 통과", "결과 모두 통과", false),
-    ];
-    for (body, prose, empty) in cases {
-        let answers = vec![
-            reply(&headings_note_of(body)),
-            reply(&n("second")),
-            reply(&n("third")),
-        ];
-        let f = flow("chunk-headings-only", "faults", answers, vec![remembered()])
-            .text(&turns(6))
-            .env("DISTILL_CLAMP", "260");
-        let tmp = tempfile::tempdir().unwrap();
-        let py = run_python(&f, &tmp.path().join("py"));
-        let rs = run_rust(&f, &tmp.path().join("rs"));
-        let (py_body, rs_body) = (remembered_body(&py), remembered_body(&rs));
-        assert!(
-            py_body.contains(&format!("**[조각 1/3] 수집 정리**\n\n{prose}")),
-            "python takes {body:?} as chunk 1: {py_body}"
-        );
-        assert!(
-            !py_body.contains("만 증류함"),
-            "python says nothing is missing for {body:?}"
-        );
-        if empty {
-            assert!(
-                rs_body.contains("조각 2/3 만 증류함 — 모델 답 없음(조각 1)"),
-                "rust {body:?}: {rs_body}"
-            );
-            assert!(!rs_body.contains(prose), "rust leaves {body:?} out");
-        } else {
-            assert!(
-                !rs_body.contains("만 증류함") && rs_body.contains(prose),
-                "rust keeps {body:?}: {rs_body}"
-            );
-        }
-    }
-    eprintln!(
-        "chunk heading scene: {} of {} bodies: python covers chunk 1 with them; rust reports the empty ones unanswered",
-        cases.len(),
-        cases.len()
-    );
-}
-
-/// Python fault 2: `body:storage-normalize-empty`. A body that is one heading line is flagged by the
-/// verifier and sent to repair as an empty-at-storage note; Rust rewrites it as prose first, as the
-/// chunk path always did, so neither the verdict nor the repair prompt carries the flag.
-pub fn heading_scene() {
-    python_ready();
-    let heading =
-        json!({"title": "t", "body": "## 결과 모두 통과", "claims": claims()}).to_string();
-    let f = flow(
-        "heading-only-body",
-        "faults",
-        vec![reply(&heading), reply(&heading)],
-        vec![remembered()],
-    );
-    let tmp = tempfile::tempdir().unwrap();
-    let py = run_python(&f, &tmp.path().join("py"));
-    let rs = run_rust(&f, &tmp.path().join("rs"));
-    let flag = "body:storage-normalize-empty";
-    let missing = |r: &Ran| r.spool.last().unwrap()["missing_fields"].to_string();
-    assert!(
-        missing(&py).contains(flag),
-        "python flags it: {}",
-        missing(&py)
-    );
-    assert!(
-        !missing(&rs).contains(flag),
-        "rust does not: {}",
-        missing(&rs)
-    );
-    let asked = |r: &Ran| r.model[1].body.to_string();
-    assert!(asked(&py).contains(flag), "python asks the repair about it");
-    assert!(!asked(&rs).contains(flag), "rust does not");
-    eprintln!("heading scene: python flags {flag} and sends it to repair; rust does not");
-    let _ = NO_ONE;
 }

@@ -281,12 +281,7 @@ impl Model {
 
     fn client(&mut self, connect: Duration, read: Duration) -> Result<reqwest::Client, Crash> {
         if self.http.is_none() {
-            let built = reqwest::Client::builder()
-                .connect_timeout(connect)
-                .read_timeout(read)
-                .build()
-                .map_err(|e| Crash(format!("RuntimeError: http client: {e}")))?;
-            self.http = Some(built);
+            self.http = Some(build_client(connect, read)?);
         }
         self.http
             .clone()
@@ -316,13 +311,15 @@ impl Model {
         });
         let client = self.client(ANTHROPIC_CONNECT_TIMEOUT, ANTHROPIC_READ_TIMEOUT)?;
         let key = self.settings.api_key.clone();
+        // The SDK (2.8.0) builds the header `Bearer ` from an empty key, cannot send it, and reports
+        // "Connection error." — nothing goes out, so no request is made here either.
+        if key.is_empty() {
+            out.warn("[distill-session] LLM connection failed: Connection error.");
+            return Ok(None);
+        }
         let reply = send_with_retries(&client, &url, &body, |req| {
-            let req = req.header("anthropic-version", ANTHROPIC_VERSION);
-            if key.is_empty() {
-                req
-            } else {
-                req.header("x-api-key", key.as_str())
-            }
+            req.header("anthropic-version", ANTHROPIC_VERSION)
+                .header("x-api-key", key.as_str())
         })
         .await;
         let resp = match reply {
@@ -354,8 +351,10 @@ impl Model {
                 .and_then(Value::as_u64)
         };
         self.usage.calls += 1;
-        // Python reads `resp.usage.input_tokens` and raises when it is not there. A reply that
-        // names no tokens must not be booked as free, so the run fails where everyone can see it.
+        // Python reads `resp.usage.input_tokens` and raises when it is not there, and so does this:
+        // the run fails where everyone can see it. The run's row still says `llm_calls` 1 and 0
+        // tokens, so the budget books this call as $0; what bounds that is the retry count of the
+        // queue item, not the budget.
         let (Some(input), Some(output)) = (count("input_tokens"), count("output_tokens")) else {
             return Err(Crash(
                 "AttributeError: the reply carries no usage.input_tokens / usage.output_tokens"
@@ -439,6 +438,16 @@ impl Model {
             }
         }
     }
+}
+
+/// The client every model call goes through: a connect limit, and a read limit that restarts at
+/// every chunk of the reply (the SDK's `httpx.Timeout(read=...)`).
+fn build_client(connect: Duration, read: Duration) -> Result<reqwest::Client, Crash> {
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(read)
+        .build()
+        .map_err(|e| Crash(format!("RuntimeError: http client: {e}")))
 }
 
 /// One request, any non-2xx or transport failure as the text Python's `except Exception` prints.
@@ -582,6 +591,8 @@ mod tests {
         Hang,
         /// a complete 200 with this body
         Answer(&'static str),
+        /// a 429 that asks to be tried again after 150 ms
+        Busy,
     }
 
     /// A server on 127.0.0.1 (random port) that plays `script` one connection at a time and
@@ -630,6 +641,11 @@ mod tests {
                             drop(stream);
                         });
                     }
+                    Serve::Busy => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nretry-after-ms: 150\r\ncontent-length: 0\r\n\r\n",
+                        );
+                    }
                     Serve::Answer(body) => {
                         let _ = write!(
                             stream,
@@ -646,10 +662,7 @@ mod tests {
     /// `send_with_retries` against a script, with the client waiting 300 ms for a read.
     fn tries(script: Vec<Serve>) -> (Reply, usize) {
         let (url, taken) = serve(script);
-        let client = reqwest::Client::builder()
-            .read_timeout(Duration::from_millis(300))
-            .build()
-            .unwrap();
+        let client = build_client(Duration::from_secs(5), Duration::from_millis(300)).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -686,6 +699,38 @@ mod tests {
             "{reply:?}"
         );
         assert_eq!(taken, 2);
+    }
+
+    #[test]
+    fn the_wait_a_server_asks_for_is_the_wait_taken() {
+        // the backoff for a first retry is 375-500 ms; the server asked for 150
+        let started = std::time::Instant::now();
+        let (reply, taken) = tries(vec![Serve::Busy, Serve::Answer("{\"ok\": 4}")]);
+        let waited = started.elapsed();
+        assert!(matches!(&reply, Reply::Body(_)), "{reply:?}");
+        assert_eq!(taken, 2);
+        assert!(waited >= Duration::from_millis(140), "{waited:?}");
+        assert!(waited < Duration::from_millis(350), "{waited:?}");
+    }
+
+    #[test]
+    fn the_client_gives_up_on_a_silent_server_after_its_read_limit() {
+        // `Hang` holds the connection 3 s; a client with no read limit would sit that long
+        let (url, _) = serve(vec![Serve::Hang]);
+        let client = build_client(Duration::from_secs(5), Duration::from_millis(200)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = rt
+            .block_on(async { client.post(&url).body("x").send().await })
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // and the limits the model calls carry are the SDK's: 600 s to read, 5 s to connect
+        assert_eq!(ANTHROPIC_READ_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(ANTHROPIC_CONNECT_TIMEOUT, Duration::from_secs(5));
     }
 
     #[test]
