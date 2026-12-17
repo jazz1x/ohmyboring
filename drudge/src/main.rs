@@ -230,6 +230,37 @@ enum CardCmd {
     /// and leaves its ledger; with `--render-only` it draws the card from live reads and prints one
     /// JSON line, writing and posting nothing. The dry run (`CARD_DRY_RUN`) is not ported
     Morning(MorningArgs),
+    /// The hermes cron entry for one card (replaces agents/hermes/card_runner.py): under the card's
+    /// lock and DOOR_RUN_CARD_TIMEOUT, with SLACK_BOT_TOKEN read from $HERMES_HOME/.env, run this
+    /// binary's `card <name>` and say one line. Cards: morning-card, weekly-card, repair-judge,
+    /// advice-write. Exits 0 only when the card did
+    Run(RunArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// morning-card, weekly-card, repair-judge or advice-write (another name is the 404 line)
+    name: String,
+    /// What the line starts with (default `[run-<name>]`)
+    #[arg(long)]
+    label: Option<String>,
+    /// Run this program (first value, then its arguments) as the card, so a test can use a fake
+    #[cfg(feature = "test-knobs")]
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    child_arg: Vec<String>,
+}
+
+impl RunArgs {
+    #[cfg(feature = "test-knobs")]
+    fn child(&self) -> Option<&[String]> {
+        (!self.child_arg.is_empty()).then_some(self.child_arg.as_slice())
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn child(&self) -> Option<&[String]> {
+        None
+    }
 }
 
 /// `CARD_RENDER_ONLY=1 card.py`, as a flag.
@@ -521,6 +552,9 @@ async fn main() -> Result<()> {
     if let Cmd::Card { sub } = &cli.cmd {
         let env = drudge::hook::Env::from_process();
         let outcome = match sub {
+            CardCmd::Run(args) => {
+                drudge::card_run::run(&env, &args.name, args.label.as_deref(), args.child())
+            }
             CardCmd::Weekly(args) => drudge::weekly::run(&env, args.clock(), args.budget()).await,
             CardCmd::RepairJudge(args) => drudge::repair_judge::run(&env, args.clock()).await,
             CardCmd::AdviceWrite(args) => drudge::advice_write::run(&env, args.clock()).await,
