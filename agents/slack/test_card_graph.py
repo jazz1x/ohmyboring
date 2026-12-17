@@ -889,6 +889,38 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(stubs.repairs_calls, [card_live.REPAIRS_SCAN_LIMIT])
             self.assertEqual([r.subject for r in out["repairs"]], shown)
 
+    def test_a_hold_on_a_group_matches_by_fold_when_its_name_moves(self):
+        # C-CARD-POLISH1 W7: the group is named by its most-used spelling, so a hold written
+        # under the folded name (or the other way round) must still rest the group.
+        groups = [
+            {
+                "subject": "Foodspring_Front",
+                "variants": ["Foodspring_Front", "foodspring front"],
+                "rows": 9,
+                "notes": 2,
+            }
+        ]
+        judgments = {
+            ("Foodspring_Front", ("Foodspring_Front", "foodspring front")): cc.RepairJudgment(
+                subject="Foodspring_Front",
+                variants=["Foodspring_Front", "foodspring front"],
+                verdict="same_name",
+                reason="같은 서비스",
+            )
+        }
+        for held, shown in (
+            (set(), ["Foodspring_Front"]),
+            ({"foodspring-front"}, []),
+            ({"Foodspring_Front"}, []),
+        ):
+            stubs = Stubs(
+                repairs_payload={"groups": groups, "total_groups": 1},
+                held_repair_subjects=held,
+                repair_judgment_items=judgments,
+            )
+            out = self._build(stubs).invoke({}, {"configurable": {"thread_id": f"test-fold-{sorted(held)}"}})
+            self.assertEqual([r.subject for r in out["repairs"]], shown, held)
+
     def test_the_judgment_rides_the_row_it_belongs_to(self):
         stubs = Stubs(
             repairs_payload={"groups": REPAIR_GROUPS, "total_groups": 5},
@@ -3045,6 +3077,57 @@ class WorkAtFallbackTests(unittest.TestCase):
             (9999, "2026-11-01", "work 9999"),
         ]
         self.assertEqual(card_live._work_at(notes, "2026-10-01"), "work 9999")
+
+
+class HeldRepairSubjectsTests(unittest.TestCase):
+    """C-CARD-POLISH1 W7: a hold, a drop or an owner's comment rests the group for the 이레 window."""
+
+    @staticmethod
+    def _events(held: list[dict], comments: list[dict]):
+        def read(name: str, since_hours: int) -> list[dict]:
+            self_calls.append((name, since_hours))
+            return {"repair_reviewed": held, "card_comment": comments}.get(name, [])
+
+        self_calls: list[tuple[str, int]] = []
+        return read, self_calls
+
+    def test_an_owner_comment_on_a_repair_row_rests_the_group(self):
+        comment = {
+            "attributes": {"judge": "owner", "lane": "repair", "subject": "next-step", "text": "합치지 마"}
+        }
+        read, calls = self._events([], [comment])
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), {"next-step"})
+        self.assertIn(("card_comment", 168), calls)
+
+    def test_a_hold_and_a_comment_both_count(self):
+        held = [{"attributes": {"subject": "a-b"}}]
+        comment = {"attributes": {"judge": "owner", "lane": "repair", "subject": "c-d", "text": "x"}}
+        read, _ = self._events(held, [comment])
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), {"a-b", "c-d"})
+
+    def test_comments_that_are_not_the_owners_or_not_on_a_repair_row_do_not_rest_it(self):
+        others = [
+            {"attributes": {"judge": "agent:x", "lane": "repair", "subject": "s1", "text": "x"}},
+            {"attributes": {"judge": "owner", "lane": "review", "note": "n", "text": "x"}},
+        ]
+        read, _ = self._events([], others)
+        with mock.patch.object(card_live, "_live_events", side_effect=read):
+            self.assertEqual(card_live._held_repair_subjects(), set())
+
+    def test_a_repair_comment_without_a_subject_is_refused(self):
+        bad = {"attributes": {"judge": "owner", "lane": "repair", "text": "x"}}
+        read, _ = self._events([], [bad])
+        with mock.patch.object(card_live, "_live_events", side_effect=read), self.assertRaises(ValueError):
+            card_live._held_repair_subjects()
+
+
+class FoldSubjectTests(unittest.TestCase):
+    def test_it_folds_like_the_engines_canon(self):
+        self.assertEqual(cc.fold_subject("  OH-my  Boring  DB "), "oh-my-boring-db")
+        self.assertEqual(cc.fold_subject("a_b--c"), "a-b-c")
+        self.assertEqual(cc.fold_subject("Claude.MD"), "claude.md")
 
 
 class WorkLineTests(unittest.TestCase):

@@ -501,6 +501,23 @@ class PostedCard(BaseModel):
 REPAIR_JUDGE_VERDICTS: tuple[str, ...] = ("same_name", "generic", "unsure")
 
 
+def fold_subject(subject: str) -> str:
+    """The engine's `ingest::canon`: lowercase, whitespace/`_`/`-` runs folded into one `-`.
+    An 이름 맞추기 group is named by its most-used raw spelling, which can move as rows come and
+    go, so a hold or a comment on the group is matched by this fold, not by the spelling."""
+    out: list[str] = []
+    prev_sep = False
+    for ch in subject.lower():
+        if ch.isspace() or ch in "_-":
+            prev_sep = True
+            continue
+        if prev_sep and out:
+            out.append("-")
+        prev_sep = False
+        out.append(ch)
+    return "".join(out)
+
+
 class RepairJudgment(BaseModel):
     """One 이름 맞추기 group's agent judgment — the verdict the repair-judge run left on a
     repair_judged 사건 and the card rides on its row (이유 한 줄 + 철자 목록 전부). `judge`

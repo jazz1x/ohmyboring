@@ -116,10 +116,13 @@ pub fn parse_subject(body: &serde_json::Value) -> Subject {
 }
 
 /// The group `subject` names and the notes whose claims carry one of its spellings (sorted).
+/// `subject` is the group's representative spelling or its folded (`canon`) name: a button value
+/// posted before the representative moved still finds its group.
 pub fn find_group(rows: &[(String, String)], subject: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let folded = canon(subject);
     let group = group_split_subjects(rows)
         .into_iter()
-        .find(|g| g.subject == subject)?;
+        .find(|g| g.subject == subject || canon(&g.subject) == folded)?;
     let notes: BTreeSet<&str> = rows
         .iter()
         .filter(|(spelling, _)| group.variants.contains(spelling))
@@ -141,9 +144,22 @@ pub enum Variants {
     Nul,
 }
 
-/// Buckets by `ingest::canon`; a bucket with 2+ distinct raw spellings is a repair candidate.
-/// Most rows first; a tie goes to the smaller canon in code point order (Rust `str` order is the
-/// UTF-8 byte order, which is code point order).
+/// The spelling the group is named by: the raw spelling with the most rows. A tie keeps the
+/// folded name (`canon`) as the name, as before; with no spelling ahead of the rest the folded
+/// name stands in even if it is not itself one of the spellings.
+fn representative(folded: &str, spellings: &BTreeMap<&str, i64>) -> String {
+    let top = spellings.values().copied().max().unwrap_or(0);
+    let mut leaders = spellings.iter().filter(|(_, rows)| **rows == top);
+    match (leaders.next(), leaders.next()) {
+        (Some((only, _)), None) => (*only).to_owned(),
+        _ => folded.to_owned(),
+    }
+}
+
+/// Buckets by `ingest::canon`; a bucket with 2+ distinct raw spellings is a repair candidate,
+/// named by its most-used raw spelling (a tie: the folded name). Most rows first; a tie goes to
+/// the smaller canon in code point order (Rust `str` order is the UTF-8 byte order, which is
+/// code point order).
 pub fn group_split_subjects(rows: &[(String, String)]) -> Vec<Group> {
     type Bucket<'a> = (BTreeMap<&'a str, i64>, BTreeSet<&'a str>);
     let mut buckets: BTreeMap<String, Bucket<'_>> = BTreeMap::new();
@@ -152,17 +168,18 @@ pub fn group_split_subjects(rows: &[(String, String)]) -> Vec<Group> {
         *spellings.entry(subject).or_insert(0) += 1;
         notes.insert(source_path);
     }
+    // `buckets` iterates in canon order, so the stable sort below keeps the canon tie-break.
     let mut groups: Vec<Group> = buckets
         .into_iter()
         .filter(|(_, (spellings, _))| spellings.len() >= 2)
-        .map(|(subject, (spellings, notes))| Group {
-            subject,
+        .map(|(folded, (spellings, notes))| Group {
+            subject: representative(&folded, &spellings),
             rows: spellings.values().sum(),
             notes: notes.len(),
             variants: spellings.into_keys().map(str::to_owned).collect(),
         })
         .collect();
-    groups.sort_by(|a, b| b.rows.cmp(&a.rows).then_with(|| a.subject.cmp(&b.subject)));
+    groups.sort_by_key(|g| std::cmp::Reverse(g.rows));
     groups
 }
 
@@ -228,6 +245,42 @@ mod tests {
             .map(|g| g.subject)
             .collect();
         assert_eq!(order, ["big", "mid", "zeta", "éclair"]);
+    }
+
+    // C-CARD-POLISH1 W7: the group is named by the spelling most rows use, not by the folded name.
+    #[test]
+    fn a_group_is_named_by_its_most_used_spelling() {
+        let rows = vec![
+            row("Claude_MD", "a"),
+            row("Claude_MD", "b"),
+            row("Claude_MD", "c"),
+            row("claude md", "d"),
+        ];
+        let groups = group_split_subjects(&rows);
+        assert_eq!(groups[0].subject, "Claude_MD");
+        assert_eq!(groups[0].variants, ["Claude_MD", "claude md"]);
+    }
+
+    #[test]
+    fn a_tie_between_spellings_keeps_the_folded_name() {
+        let rows = vec![row("Claude_MD", "a"), row("claude md", "b")];
+        assert_eq!(group_split_subjects(&rows)[0].subject, "claude-md");
+    }
+
+    #[test]
+    fn a_group_is_found_by_its_representative_or_its_folded_name() {
+        let rows = vec![
+            row("Claude_MD", "a"),
+            row("Claude_MD", "b"),
+            row("claude md", "c"),
+        ];
+        let by_representative = find_group(&rows, "Claude_MD");
+        assert_eq!(by_representative, find_group(&rows, "claude-md"));
+        assert_eq!(
+            by_representative.map(|(_, notes)| notes),
+            Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
+        );
+        assert!(find_group(&rows, "other").is_none());
     }
 
     // Python int() on the limit edge inputs, measured on the door (fixture split_subjects_python.json).

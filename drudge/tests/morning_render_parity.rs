@@ -745,6 +745,99 @@ fn repair_scenes() -> Vec<Case> {
                 );
             },
         ),
+        // C-CARD-POLISH1 W7: the owner's comment on a repair row rests the group too.
+        with(
+            "polish-an-owner-comment-rests-the-group",
+            vec![Expect::Lacks("배포점검")],
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"judge": "owner", "lane": "repair", "subject": "배포 점검",
+                            "text": "합치지 마세요"}),
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-comment-from-another-hand-or-lane-does-not-rest-the-group",
+            vec![Expect::Has("배포점검")],
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![
+                        ev(
+                            TODAY_AT,
+                            &json!({"judge": "agent:x", "lane": "repair", "subject": "배포 점검",
+                                "text": "x"}),
+                        ),
+                        ev(
+                            TODAY_AT,
+                            &json!({"judge": "owner", "lane": "review", "subject": "배포 점검",
+                                "text": "x"}),
+                        ),
+                    ],
+                );
+            },
+        ),
+        dies(
+            "polish-a-repair-comment-without-a-subject",
+            Crash::Same,
+            |c| {
+                put(
+                    c,
+                    "card_comment",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"judge": "owner", "lane": "repair", "text": "x"}),
+                    )],
+                );
+            },
+        ),
+        // the group is named by its most-used spelling; a hold written under the folded name
+        // still rests it, and without a hold the row is named by that spelling.
+        with(
+            "polish-a-group-named-by-its-spelling-shows-that-spelling",
+            vec![Expect::Has("`Deploy_Check`")],
+            |c| {
+                c.split = json!({"groups": [group("Deploy_Check", &["Deploy_Check", "deploy check"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Deploy_Check",
+                        &["Deploy_Check", "deploy check"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-hold-under-the-folded-name-rests-the-group",
+            vec![Expect::Lacks("Deploy_Check")],
+            |c| {
+                c.split = json!({"groups": [group("Deploy_Check", &["Deploy_Check", "deploy check"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Deploy_Check",
+                        &["Deploy_Check", "deploy check"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "deploy-check"}))],
+                );
+            },
+        ),
         with(
             "held-concept-is-skipped",
             vec![Expect::Lacks("deploying")],

@@ -1986,6 +1986,17 @@ class SplitSubjectsGroupOrderTests(unittest.TestCase):
         subjects = [g["subject"] for g in door._group_split_subjects(rows)]
         self.assertEqual(subjects, ["mid", "zeta", "éclair"])
 
+    def test_a_group_is_named_by_its_most_used_spelling(self):
+        # C-CARD-POLISH1 W7: the most-used raw spelling, not the folded name; a tie keeps the folded name.
+        rows = [("Claude_MD", "a"), ("Claude_MD", "b"), ("Claude_MD", "c"), ("claude md", "d")]
+        self.assertEqual(door._group_split_subjects(rows)[0]["subject"], "Claude_MD")
+        tied = [("Claude_MD", "a"), ("claude md", "b")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude-md")
+
+    def test_the_remaining_count_folds_the_groups_name(self):
+        rows = [("Claude_MD", "a"), ("claude md", "b"), ("other", "c")]
+        self.assertEqual(door._count_variants(rows, "Claude_MD"), 2)
+
 
 class SplitSubjectsGetRouteTests(unittest.TestCase):
     """GET /repairs/split-subjects through the real door app — stub rows, no DB (AC2).

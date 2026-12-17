@@ -1697,28 +1697,35 @@ def _canon_py(s: str) -> str:
 
 def _group_split_subjects(rows: list[tuple[str, str]]) -> list[dict[str, Any]]:
     """rows: every (subject, source_path) in `claim`. A canon bucket is a repair candidate only
-    when it still holds 2+ distinct raw spellings — a single spelling is not split."""
+    when it still holds 2+ distinct raw spellings — a single spelling is not split. The group is
+    named by the raw spelling with the most rows (C-CARD-POLISH1 W7); a tie keeps the folded
+    name, as before."""
     buckets: dict[str, dict[str, Any]] = {}
     for subject, source_path in rows:
         bucket = buckets.setdefault(_canon_py(subject), {"variant_rows": {}, "notes": set()})
         bucket["variant_rows"][subject] = bucket["variant_rows"].get(subject, 0) + 1
         bucket["notes"].add(source_path)
-    groups = [
-        {
-            "subject": norm,
-            "variants": sorted(bucket["variant_rows"]),
-            "rows": sum(bucket["variant_rows"].values()),
-            "notes": len(bucket["notes"]),
-        }
-        for norm, bucket in buckets.items()
-        if len(bucket["variant_rows"]) >= 2
-    ]
-    groups.sort(key=lambda g: (-g["rows"], g["subject"]))
+    groups = []
+    for norm, bucket in sorted(buckets.items()):
+        if len(bucket["variant_rows"]) < 2:
+            continue
+        top = max(bucket["variant_rows"].values())
+        leaders = [s for s, n in bucket["variant_rows"].items() if n == top]
+        groups.append(
+            {
+                "subject": leaders[0] if len(leaders) == 1 else norm,
+                "variants": sorted(bucket["variant_rows"]),
+                "rows": sum(bucket["variant_rows"].values()),
+                "notes": len(bucket["notes"]),
+            }
+        )
+    groups.sort(key=lambda g: -g["rows"])  # stable: buckets came in folded-name order
     return groups
 
 
 def _count_variants(rows: list[tuple[str, str]], target: str) -> int:
-    return len({subject for subject, _ in rows if _canon_py(subject) == target})
+    folded = _canon_py(target)  # the group's name may be its most-used raw spelling
+    return len({subject for subject, _ in rows if _canon_py(subject) == folded})
 
 
 def _split_subjects_connect() -> psycopg.Connection:
@@ -2043,7 +2050,8 @@ def _merge_split_subject(
     `None` means `subject` names no live 2+-variant group — the door's 404."""
     rows = _fetch_split_subject_rows()
     groups = _group_split_subjects(rows)
-    match = next((g for g in groups if g["subject"] == subject), None)
+    folded = _canon_py(subject)  # a press posted before the group's name moved still finds it
+    match = next((g for g in groups if g["subject"] == subject or _canon_py(g["subject"]) == folded), None)
     if match is None:
         return None
     variants = match["variants"]

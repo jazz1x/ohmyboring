@@ -266,6 +266,7 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         안 그려지는 기존 동작 그대로다. A 5xx/unreachable door raises (same principle as
         /approved): a card that cannot read its own repair queue is the wrong card to send."""
         held = collabs.held_repairs()
+        held_folded = {card_types.fold_subject(s) for s in held}
         payload = collabs.repairs(card_live.REPAIRS_SCAN_LIMIT)
         judged = collabs.repair_judgments()
         # One slot of the lane is kept for the biggest concept-name group (suffix variants of one
@@ -280,7 +281,8 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         for group in payload["groups"]:
             if len(repairs) >= card_live.REPAIRS_LIMIT - len(concept_rows):
                 break
-            if group["subject"] in held:
+            # the group's name is its most-used spelling, which moves: hold/comment match by fold
+            if group["subject"] in held or card_types.fold_subject(group["subject"]) in held_folded:
                 continue
             judgment = judged.get((group["subject"], tuple(sorted(group["variants"]))))
             if judgment is None or judgment.verdict == "generic":
