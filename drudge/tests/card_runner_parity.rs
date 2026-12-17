@@ -412,17 +412,70 @@ fn an_ok_line_never_carries_the_card_output() {
     both_say(&case(LEAK_OK), 0, "[x] ok exit=0 posted_ts=5.5");
 }
 
+fn no_piece_of_the_token(run: &Run) {
+    let chars: Vec<char> = TOKEN.chars().collect();
+    for part in chars.windows(8) {
+        let piece: String = part.iter().collect();
+        assert!(
+            !run.stdout.contains(&piece) && !run.stderr.contains(&piece),
+            "a piece of the token reached the output: {run:?}"
+        );
+    }
+}
+
+/// Rust-only on purpose: card_runner.py masks the tail AFTER cutting it, so a token the
+/// 1000-character cut lands inside keeps its second half in the line (and in the cron output and
+/// the failure DM). Rust masks both streams before the cut. The Python half is asserted too, so
+/// the day Python is fixed this scene says the deviation is gone.
 #[test]
-fn the_token_is_hidden_after_the_tail_is_cut_so_a_cut_token_shows() {
-    // the mask is applied to the already-cut tail (card_runner.py:_run_locked), so a token
-    // straddling the 1000-character cut keeps its second half: both sides do the same
+fn a_token_straddling_the_thousand_character_cut_leaks_nothing_in_rust() {
     let straddle = "import os, sys\nt = os.environ['SLACK_BOT_TOKEN']\nsys.stdout.write('A' * 40 + t + 'B' * (1000 - 12))\nsys.exit(2)\n";
-    let (py, rs) = both(&case(straddle));
-    assert_eq!(rs, py);
+    let tmp = tempfile::tempdir().unwrap();
+    let c = case(straddle);
+    let py = run_side(Side::Python, &world(tmp.path(), "py", &c), &c);
     assert!(
-        !py.stderr.contains(TOKEN) && py.stderr.contains(&TOKEN[10..]),
-        "{py:?}"
+        py.stderr.contains(&TOKEN[10..]),
+        "python no longer leaks: {py:?}"
     );
+    let rs = run_side(Side::Rust, &world(tmp.path(), "rs", &c), &c);
+    no_piece_of_the_token(&rs);
+    assert_eq!(
+        rs.stderr,
+        format!("[x] FAILED: exit=2 tail=AAAAAAAAA***{}\n", "B".repeat(188))
+    );
+}
+
+/// The 1000-character cut lands at every offset inside the token, on stdout and on stderr.
+#[test]
+fn a_token_cut_at_every_offset_leaks_nothing_in_rust() {
+    for stream in ["stdout", "stderr"] {
+        for inside in 1..TOKEN.len() {
+            // 1030 characters, the cut at 30, the token starting `inside` characters before it
+            let card = format!(
+                "import os, sys\nt = os.environ['SLACK_BOT_TOKEN']\nsys.{stream}.write('A' * {} + t + 'B' * {})\nsys.exit(2)\n",
+                30 - inside,
+                1030 - (30 - inside) - TOKEN.len()
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let c = case(Box::leak(card.into_boxed_str()));
+            let rs = run_side(Side::Rust, &world(tmp.path(), "rs", &c), &c);
+            assert_eq!(rs.code, 1, "{stream} {inside}: {rs:?}");
+            assert!(rs.stderr.contains("tail="), "{stream} {inside}: {rs:?}");
+            no_piece_of_the_token(&rs);
+        }
+    }
+}
+
+#[test]
+fn a_token_on_the_line_the_tail_drops_or_keeps_is_the_same_on_both_sides() {
+    let kept = "import os, sys\nt = os.environ['SLACK_BOT_TOKEN']\nprint('first ' + t)\nfor i in range(4):\n    print('l%d' % i)\nsys.exit(1)\n";
+    both_say(
+        &case(kept),
+        1,
+        "[x] FAILED: exit=1 tail=first *** l0 l1 l2 l3",
+    );
+    let dropped = "import os, sys\nt = os.environ['SLACK_BOT_TOKEN']\nprint('first ' + t)\nfor i in range(5):\n    print('l%d' % i)\nsys.exit(1)\n";
+    both_say(&case(dropped), 1, "[x] FAILED: exit=1 tail=l0 l1 l2 l3 l4");
 }
 
 #[test]

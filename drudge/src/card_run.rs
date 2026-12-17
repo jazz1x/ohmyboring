@@ -39,6 +39,9 @@ pub const CARDS: [(&str, &str); 4] = [
 ];
 
 const TOKEN_NAME: &str = "SLACK_BOT_TOKEN";
+/// The token is hidden in both streams before the tail is cut. Python hides it after the cut, so a
+/// token the cut lands inside keeps its other half; here no part of it can reach the line.
+const MASK: &str = "***";
 const DEFAULT_TIMEOUT_S: f64 = 900.0;
 const TAIL_LINES: usize = 5;
 const TAIL_CHARS: usize = 1000;
@@ -386,7 +389,8 @@ pub fn execute(
     Ok(Answer::Ran(Ran {
         exit: finished.exit,
         error: None,
-        tail: tail_of(stdout, stderr).replace(&token, "***"),
+        tail: tail_of(&stdout.replace(&token, MASK), &stderr.replace(&token, MASK))
+            .replace(&token, MASK),
         posted_ts: posted_ts(stdout),
     }))
 }
