@@ -99,6 +99,25 @@ CANNED_PROBES='case "${1:-} ${2:-}" in
     esac ;;
 esac'
 
+# The Codex ingestion status (`drudge collect codex --status`) asks launchd (macOS) or the user
+# crontab (Linux) whether the host worker is there, and records a `collector_status` event. A
+# fixture must answer both the same on every machine: the worker is loaded unless
+# DOCTOR_HOST_WORKER_RC is non-zero, and the event goes to a log of its own, not to the spool the
+# spool checks count. Only the `collect` subcommand gets this; every other call is untouched.
+write_fake_host_worker() { # <dir>
+    mkdir -p "$1"
+    cat >"$1/launchctl" <<'SH'
+#!/bin/sh
+exit "${DOCTOR_HOST_WORKER_RC:-0}"
+SH
+    cat >"$1/crontab" <<'SH'
+#!/bin/sh
+[ "${DOCTOR_HOST_WORKER_RC:-0}" = 0 ] || exit 1
+printf '*/20 * * * * run # com.ohmyboring.codex-ingest\n'
+SH
+    chmod +x "$1/launchctl" "$1/crontab"
+}
+
 # write_host_cli <dest> <head-script-body>
 write_host_cli() {
     dest="$1"
@@ -106,10 +125,20 @@ write_host_cli() {
     real="$(real_drudge)"
     mkdir -p "$(dirname "$dest")"
     write_fake_gh "$(dirname "$dest")/ghbin/gh"
+    write_fake_host_worker "$(dirname "$dest")/workerbin"
     {
         printf '#!/bin/sh\n'
         printf 'PATH="%s/ghbin:$PATH"; export PATH\n' "$(cd "$(dirname "$dest")" && pwd)"
         printf '%s\n' "$head_body"
+        printf '%s\n' 'if [ "${1:-}" = collect ]; then'
+        printf '    here="%s"\n' "$(cd "$(dirname "$dest")" && pwd)"
+        printf '%s\n' '    PATH="$here/workerbin:$PATH"; export PATH'
+        printf '%s\n' '    BORING_EVENT_LOG="$here/collect-events.ndjson"; export BORING_EVENT_LOG'
+        printf '%s\n' '    if [ "${DOCTOR_HOST_WORKER_RC:-0}" = 0 ]; then'
+        printf '%s\n' '        mkdir -p "$HOME/Library/LaunchAgents"'
+        printf '%s\n' '        : >"$HOME/Library/LaunchAgents/com.ohmyboring.codex-ingest.plist"'
+        printf '%s\n' '    fi'
+        printf '%s\n' 'fi'
         printf '%s\n' "$CANNED_PROBES"
         printf '%s\n' ': "${BORING_EVENT_SINK_URL:=http://127.0.0.1:1/events}"'
         printf '%s\n' 'export BORING_EVENT_SINK_URL'

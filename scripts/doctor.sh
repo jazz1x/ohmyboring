@@ -794,19 +794,31 @@ fi
 
 # (d3) Codex worker/queue status — Codex has no SessionEnd hook, so the write-door
 # is a hermes cron worker scanning ~/.codex/sessions. Keep the collector status as
-# an internal read-only probe and expose it here with the rest of doctor.
-codex_status="$BORING_HOME/agents/codex/collect-sessions.py"
-if [ -f "$codex_status" ]; then
-    ok "Codex session ingestion status:"
-    codex_args="--status"
-    [ "$STRICT" -eq 1 ] && codex_args="--status --strict"
-    if BORING_HOME="$BORING_HOME" BORING_VAULT_DIR="${BORING_VAULT_DIR:-$BORING_HOME/vault}" uv run --locked --project "$BORING_HOME" python "$codex_status" $codex_args; then
-        :
-    else
-        bad "Codex session ingestion status failed"; failed_codex=1
-    fi
+# an internal read-only probe and expose it here with the rest of doctor. The host CLI
+# answers it (`drudge collect codex --status`); no binary, or one that predates `collect`,
+# is "cannot measure", never a silent skip.
+codex_args="--status"
+[ "$STRICT" -eq 1 ] && codex_args="--status --strict"
+if [ -n "$drudge_why" ]; then
+    note_no_drudge; failed_codex=1
 else
-    bad "Codex collector not found at $codex_status"; failed_codex=1
+    # Say what failed: "too old" is only the one answer a CLI that does not know `collect` gives.
+    codex_help="$("$DRUDGE_BIN" collect codex --help 2>&1)"; codex_help_rc=$?
+    codex_help_line="$(printf '%s' "$codex_help" | head -n 1)"
+    if [ "$codex_help_rc" -eq 0 ]; then
+        ok "Codex session ingestion status:"
+        if BORING_HOME="$BORING_HOME" BORING_VAULT_DIR="${BORING_VAULT_DIR:-$BORING_HOME/vault}" "$DRUDGE_BIN" collect codex $codex_args; then
+            :
+        else
+            bad "Codex session ingestion status failed"; failed_codex=1
+        fi
+    elif printf '%s' "$codex_help" | grep -qiE 'unrecognized subcommand|unknown subcommand|invalid subcommand'; then
+        bad "cannot measure Codex session ingestion — host CLI too old: $DRUDGE_BIN has no collect subcommand — cargo build --release --manifest-path $BORING_HOME/drudge/Cargo.toml"; failed_codex=1
+    elif [ ! -x "$DRUDGE_BIN" ]; then
+        bad "cannot measure Codex session ingestion — $DRUDGE_BIN is not executable (collect codex --help exited $codex_help_rc)"; failed_codex=1
+    else
+        bad "cannot measure Codex session ingestion — '$DRUDGE_BIN collect codex --help' exited $codex_help_rc: ${codex_help_line:-no output}"; failed_codex=1
+    fi
 fi
 
 # (d4) Recent resolution quality failures — these mean the write-door is reachable but
