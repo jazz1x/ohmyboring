@@ -10,6 +10,9 @@
 //! (repo rules for the repo table) is the loose one the Python `boring_config.load()` does.
 
 pub mod codex_distill;
+pub mod collect;
+pub mod collect_claude;
+pub mod collect_codex;
 pub mod distill;
 pub mod engine;
 pub mod events;

@@ -327,6 +327,35 @@ fn scenes() -> Vec<Scene> {
     ]
 }
 
+/// The one place the hook says more than Python: a row it cannot read is left out and counted on
+/// stderr (C-PORT-S8-1 W4), where Python skips it in silence. The queued text is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_lines_are_counted_in_rust() {
+    let (engine, door, dead) = super::fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let mut only_garbage = long_rows();
+    only_garbage.insert(1, "{not json".to_owned());
+    let (py_one, rs_one) = super::both(
+        &hook("garbage_line_python_skips", &only_garbage),
+        &engine,
+        &door,
+        &dead,
+        work.path(),
+    )
+    .await;
+    assert_eq!(py_one.code, 0);
+    assert!(!py_one.stderr.contains("unreadable"), "{:?}", py_one.stderr);
+    assert!(
+        rs_one.stderr.contains("skipped 1 unreadable"),
+        "{:?}",
+        rs_one.stderr
+    );
+    assert_eq!(
+        super::masked_files(&py_one.files),
+        super::masked_files(&rs_one.files)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_codex_hook_answers_like_the_python_hook() {
     let all = scenes();
