@@ -56,18 +56,8 @@ fn a_run_that_spent_tokens_always_leaves_a_row_that_counts() {
 }
 
 #[test]
-fn a_one_line_heading_body_is_not_sent_to_repair_as_empty() {
-    flow_scenes::heading_scene();
-}
-
-#[test]
 fn a_reply_with_no_usage_fails_the_run_in_both() {
     flow_scenes::no_usage_scene();
-}
-
-#[test]
-fn a_chunk_of_headings_only_is_not_counted_as_covered() {
-    flow_scenes::chunk_heading_scene();
 }
 
 #[test]
@@ -468,6 +458,13 @@ fn model_scenes() -> Vec<ModelScene> {
             "claude-401-is-not-retried",
             vec![status(401, &json!({"error": {"message": "key"}}))],
         ),
+        {
+            // no key at all: the SDK cannot build its header, reports a connection error and
+            // sends nothing — both sides compare the (empty) request list too
+            let mut s = claude("claude-empty-key-sends-nothing", vec![ok(&json!({}))]);
+            s.key = "";
+            s
+        },
         claude(
             "claude-404-is-not-retried",
             vec![status(404, &json!({"error": {"message": "model"}}))],

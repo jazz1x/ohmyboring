@@ -5,15 +5,15 @@
 //! in this module writes a done marker or deletes a queue file; whoever drains the queue does,
 //! from [`DistillResult`].
 //!
-//! Two things differ from Python on purpose, each pinned by a scene in `tests/distill_parity.rs`:
-//! a run that called the model and ended with no row now writes one (the budget no longer leaks
-//! tokens), and a one-line heading body is rewritten as prose on every path (not only for chunks).
+//! One thing differs from Python on purpose, pinned by scenes in `tests/distill_parity.rs`: a run
+//! that called the model and ended with no row now writes one (the budget no longer leaks tokens).
+//! Every judgement of a note body — single draft, repair, chunk — is Python's, weak cases included.
 
 use super::budget;
-use super::chunks::{self, body_has_content, coverage_line};
+use super::chunks::{self, coverage_line};
 use super::door::{self, SessionRef};
 use super::model::{Model, Settings};
-use super::note::{Note, has_hangul, prepare_note, without_collapsing_heading};
+use super::note::{Note, has_hangul, prepare_note};
 use super::polish::{self, PolishResult};
 use super::prompts::{LANGUAGE_CORRECTION, build_prompt, build_repair_prompt};
 use super::resolution::{Report, evidence_tokens_unreachable};
@@ -204,10 +204,7 @@ impl Run<'_> {
     }
 
     fn prepared(&mut self, parsed: &Value) -> Result<Option<Note>, Crash> {
-        match prepare_note(parsed, &self.lang, self.out)? {
-            Some(note) => Ok(Some(without_collapsing_heading(note)?)),
-            None => Ok(None),
-        }
+        prepare_note(parsed, &self.lang, self.out)
     }
 
     async fn flow(&mut self) -> Result<bool, Stopped> {
@@ -436,9 +433,7 @@ impl Run<'_> {
                         skipped += 1;
                         continue;
                     }
-                    // Headings with nothing under them are no answer: Python's `merge` turned
-                    // them into prose and counted the chunk as covered.
-                    prepare_note(p, &self.lang, self.out)?.filter(|n| body_has_content(&n.body))
+                    prepare_note(p, &self.lang, self.out)?
                 }
                 _ => None,
             };
