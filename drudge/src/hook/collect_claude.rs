@@ -192,7 +192,7 @@ fn expand_user(env: &Env, raw: &str) -> String {
 
 /// `boring_config.source_dirs(adapter="session-end")` — enabled agents' folders, `~` expanded,
 /// each once.
-fn source_dirs(env: &Env, stderr: &mut String) -> Result<Vec<String>, Crash> {
+pub(crate) fn source_dirs(env: &Env, stderr: &mut String) -> Result<Vec<String>, Crash> {
     let cfg = match super::repo_table::load_doc(env, stderr) {
         None => serde_json::Map::new(),
         Some(Value::Object(m)) => m,

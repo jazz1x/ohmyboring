@@ -58,4 +58,5 @@ pub mod vector;
 pub mod verdict_window;
 pub mod weekly;
 pub mod wiki_recall;
+pub mod worker;
 pub mod workflow;

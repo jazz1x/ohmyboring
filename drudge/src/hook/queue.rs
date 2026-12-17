@@ -65,11 +65,11 @@ impl QueueItem {
     }
 }
 
-fn queue_dir(env: &Env) -> PathBuf {
+pub(crate) fn queue_dir(env: &Env) -> PathBuf {
     mark_dir(env).join("queue")
 }
 
-fn item_path(env: &Env, session_id: &str) -> PathBuf {
+pub(crate) fn item_path(env: &Env, session_id: &str) -> PathBuf {
     queue_dir(env).join(format!("{}.json", safe_id(session_id)))
 }
 
@@ -104,6 +104,55 @@ fn parsed_since(env: &Env, session_id: &str) -> Result<Queued, Crash> {
             "TypeError: queued `since` is not a number".to_owned(),
         )),
     }
+}
+
+/// `distill_queue._parse` for the text of one queue file: the item, or `None` for anything
+/// `QueueItem(**json.load(f))` refuses (a missing or unknown key) or whose values are not the
+/// strings and numbers the queue writes.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn parse_item(text: &str) -> Option<QueueItem> {
+    let Some(Value::Object(map)) = parse_line(text) else {
+        return None;
+    };
+    let required = ["session_id", "agent", "origin", "repo", "text"];
+    let optional = ["enqueued_at", "since", "until"];
+    if required.iter().any(|k| !map.contains_key(*k))
+        || map
+            .keys()
+            .any(|k| !required.contains(&k.as_str()) && !optional.contains(&k.as_str()))
+    {
+        return None;
+    }
+    let field = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_owned);
+    let since = match map.get("since") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(Since {
+            secs: n.as_f64()?,
+            whole: n.as_i64(),
+        }),
+        Some(_) => return None,
+    };
+    let enqueued_at = match map.get("enqueued_at") {
+        None => chrono::Utc::now().timestamp_micros() as f64 / 1e6,
+        Some(Value::Number(n)) => n.as_f64()?,
+        Some(_) => return None,
+    };
+    let until = match map.get("until") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_f64()?),
+        Some(_) => return None,
+    };
+    Some(QueueItem {
+        session_id: field("session_id")?,
+        agent: field("agent")?,
+        origin: field("origin")?,
+        repo: field("repo")?,
+        text: field("text")?,
+        enqueued_at,
+        since,
+        until,
+    })
 }
 
 /// What the queue file of a session says: nothing usable, or an item and where it starts.
