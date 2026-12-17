@@ -325,18 +325,18 @@ impl PressArgs {
     }
 
     #[cfg(feature = "test-knobs")]
-    fn seat(&self) -> drudge::card::press::delegate::Seat {
-        self.model
-            .as_deref()
-            .map_or_else(drudge::card::press::delegate::Seat::missing, |spec| {
-                drudge::card::press::delegate::Seat::canned(spec, self.model_prompt_out.clone())
-            })
+    fn seat(&self, env: &drudge::hook::Env) -> drudge::card::press::delegate::Seat {
+        let seat = drudge::card::press::delegate::Seat::from_env(env);
+        match self.model.as_deref() {
+            Some(spec) => seat.with_canned(spec, self.model_prompt_out.clone()),
+            None => seat,
+        }
     }
 
     #[cfg(not(feature = "test-knobs"))]
     #[allow(clippy::unused_self)]
-    fn seat(&self) -> drudge::card::press::delegate::Seat {
-        drudge::card::press::delegate::Seat::missing()
+    fn seat(&self, env: &drudge::hook::Env) -> drudge::card::press::delegate::Seat {
+        drudge::card::press::delegate::Seat::from_env(env)
     }
 }
 
@@ -619,7 +619,8 @@ async fn main() -> Result<()> {
             }
             CardCmd::Morning(args) => drudge::card::post::run(&env, args.clock()).await,
             CardCmd::Press(args) => {
-                drudge::card::press::flow::run(&env, &args.file, args.clock(), &args.seat()).await
+                drudge::card::press::flow::run(&env, &args.file, args.clock(), &args.seat(&env))
+                    .await
             }
         };
         finish(&outcome);

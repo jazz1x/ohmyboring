@@ -25,6 +25,7 @@
     clippy::panic,
     clippy::too_many_lines,
     clippy::struct_excessive_bools,
+    clippy::type_complexity,
     clippy::vec_init_then_push,
     clippy::needless_pass_by_value
 )]
@@ -140,6 +141,12 @@ struct Scene {
     deliberate: bool,
     /// The press is on a card this old, seconds before the pinned clock.
     age: Option<u64>,
+    /// A fake Ollama on the same fake: (status, body, delay in ms) for `/api/chat`. Rust side only.
+    ollama: Option<(u16, Value, u64)>,
+    /// `CARD_DELEGATE_TIMEOUT` for the Rust side.
+    timeout: Option<&'static str>,
+    /// The Rust side's `OLLAMA_HOST` points nowhere that listens.
+    ollama_dead: bool,
 }
 
 fn block_action(
@@ -197,6 +204,9 @@ fn scenes(card: &Card) -> Vec<Scene> {
         failed_row: false,
         deliberate: false,
         age: None,
+        ollama: None,
+        timeout: None,
+        ollama_dead: false,
     };
     let press =
         |action: &str, value: Option<Value>| block_action(card, Which::Plain, action, value, OWNER);
@@ -618,10 +628,6 @@ fn scenes(card: &Card) -> Vec<Scene> {
     );
     s.failed_row = true;
     v.push(s);
-    let mut s = delegate("delegate, no model seat", None, true, "✕ 실패");
-    s.failed_row = true;
-    s.deliberate = true;
-    v.push(s);
     v
 }
 
@@ -673,6 +679,10 @@ impl World {
                 Resp::Json(200, json!({"entries": entries}))
             }
             ("POST", "/events" | "/handover" | "/consumption") => Resp::Json(200, json!({})),
+            ("POST", "/api/chat") => self.scene.ollama.as_ref().map_or_else(
+                || Resp::Json(404, json!({})),
+                |(status, body, _)| Resp::Json(*status, body.clone()),
+            ),
             ("POST", "/repairs/split-subjects") => Resp::Json(
                 200,
                 json!({"deleted_rows": 3, "reread_notes": 2, "owner_held": []}),
@@ -763,6 +773,11 @@ fn conn(mut stream: TcpStream, world: &Arc<World>) {
             authorization,
             body: body.clone(),
         });
+        if target == "/api/chat"
+            && let Some((_, _, delay)) = &world.scene.ollama
+        {
+            std::thread::sleep(std::time::Duration::from_millis(*delay));
+        }
         let (status, bytes) = match world.respond(&method, &target, &body) {
             Resp::Abort => return,
             Resp::Json(s, v) => (s, v.to_string().into_bytes()),
@@ -871,6 +886,9 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
             c.args(["--model", m]);
         }
         c.arg("--model-prompt-out").arg(&prompt);
+        if let Some(t) = scene.timeout {
+            c.env("CARD_DELEGATE_TIMEOUT", t);
+        }
         c
     };
     cmd.env("HOME", dir)
@@ -881,7 +899,14 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
         .env("BORING_DOOR_URL", &base)
         .env("SLACK_BOT_TOKEN", TOKEN)
         .env("SECRETARY_OWNER_ID", OWNER)
-        .env("OLLAMA_HOST", "127.0.0.1:9")
+        .env(
+            "OLLAMA_HOST",
+            if scene.ollama.is_some() && !python_side && !scene.ollama_dead {
+                base.trim_start_matches("http://").to_owned()
+            } else {
+                "127.0.0.1:9".to_owned()
+            },
+        )
         .env("PRESS_PARITY_PROMPT_OUT", &prompt)
         .current_dir(dir)
         .stdin(Stdio::null());
@@ -1083,6 +1108,133 @@ fn the_card_press_does_what_the_boring_card_plugin_does() {
         all.len(),
         table.join(", ")
     );
+}
+
+/// 맡길게요 asks hermes's main model (`gemma4:12b`, Ollama) through drudge's Ollama client: one
+/// call, one user message, no temperature or context size (the plugin passes none), under
+/// `CARD_DELEGATE_TIMEOUT`. Against a fake Ollama: a good reply, an unparseable one, an error
+/// status, a call that outlives its ceiling, and an Ollama nobody listens on. Whatever the model
+/// does, the judge stays `agent:delegated`, and a call that never answered leaves no edge and the
+/// failure on the row.
+#[test]
+fn a_delegate_press_asks_the_one_ollama_model_and_fails_visibly_when_it_cannot_answer() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let mut base = all
+        .iter()
+        .find(|s| s.name == "delegate, model agrees")
+        .unwrap()
+        .clone();
+    base.model = None;
+    base.failed_row = false;
+    let chat = |text: &str| json!({"model": "gemma4:12b", "message": {"role": "assistant", "content": text}, "done": true});
+    let work = std::env::temp_dir().join(format!("card-press-ollama-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let verdict_rows = |s: &Side| -> Vec<Value> {
+        s.seen
+            .iter()
+            .filter(|r| r.1 == "/events" && r.3.contains("\"verdict_reviewed\""))
+            .map(|r| serde_json::from_str(&r.3).unwrap())
+            .collect()
+    };
+    let consumed = |s: &Side| s.seen.iter().any(|r| r.1 == "/consumption");
+    let shows_failure = |s: &Side| {
+        s.seen
+            .iter()
+            .any(|r| r.1 == "/slack/chat.update" && r.3.contains("\\u2715 \\uc2e4\\ud328"))
+    };
+
+    // a good reply: the plugin's call, edge written, judge is the delegate
+    let mut s = base.clone();
+    s.ollama = Some((
+        200,
+        chat("{\"verdict\": \"right\", \"reason\": \"맞다\"}"),
+        0,
+    ));
+    let ok = run_side(false, &s, &card, &work.join("ok"));
+    let calls: Vec<&(String, String, Option<String>, String)> =
+        ok.seen.iter().filter(|r| r.1 == "/api/chat").collect();
+    assert_eq!(calls.len(), 1, "the model is asked exactly once");
+    let body: Value = serde_json::from_str(&calls[0].3).unwrap();
+    assert_eq!(body["model"], "gemma4:12b");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert!(
+        body.get("options")
+            .is_none_or(|o| o.get("temperature").is_none() && o.get("num_ctx").is_none()),
+        "{body}"
+    );
+    let rows = verdict_rows(&ok);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["judge"], "agent:delegated");
+    assert!(rows[0].get("error").is_none(), "{}", rows[0]);
+    assert!(consumed(&ok));
+
+    // the cases where the model did not give a judgment: no edge, the row says so, the judge stays
+    let cases: [(
+        &str,
+        Option<(u16, Value, u64)>,
+        Option<&'static str>,
+        bool,
+        &str,
+    ); 4] = [
+        (
+            "unparseable",
+            Some((200, chat("not json"), 0)),
+            None,
+            false,
+            "모델 답이 JSON 이 아니다",
+        ),
+        (
+            "error status",
+            Some((500, json!({"error": "model crashed"}), 0)),
+            None,
+            false,
+            "모델 호출 실패",
+        ),
+        (
+            "timeout",
+            Some((200, chat("{}"), 4000)),
+            Some("1"),
+            false,
+            "timed out after 1.0s",
+        ),
+        (
+            "unreachable",
+            Some((200, chat("{}"), 0)),
+            None,
+            true,
+            "모델 호출 실패",
+        ),
+    ];
+    for (name, ollama, timeout, dead, want) in cases {
+        let mut s = base.clone();
+        s.ollama = ollama;
+        s.timeout = timeout;
+        s.ollama_dead = dead;
+        let started = std::time::Instant::now();
+        let side = run_side(false, &s, &card, &work.join(name.replace(' ', "-")));
+        assert_eq!(side.code, 0, "{name}: {}", side.stderr);
+        if name == "timeout" {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(4),
+                "the press outwaited its ceiling"
+            );
+        }
+        assert!(!consumed(&side), "{name}: an edge was written");
+        let rows = verdict_rows(&side);
+        assert_eq!(rows.len(), 1, "{name}");
+        assert_eq!(rows[0]["judge"], "agent:delegated", "{name}");
+        assert!(
+            rows[0]["error"].as_str().unwrap_or("").contains(want),
+            "{name}: {}",
+            rows[0]
+        );
+        assert!(shows_failure(&side), "{name}: the row never said it failed");
+        let failed = side.seen.iter().filter(|r| is_failed_row(&r.3)).count();
+        assert_eq!(failed, 1, "{name}: card_press_failed rows");
+    }
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// The plugin held its claims in memory; a press is a process now, so a claim is a file. The same

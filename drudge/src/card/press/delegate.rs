@@ -1,13 +1,18 @@
 //! 「맡길게요」의 판정 자리 (`agents/slack/card_delegate.py`): one press asks a model once whether
 //! the session's claim holds, and the answer — or the fact that none came — is a value.
 //!
-//! The model seat is the one thing this port does not have. hermes's plugin asked `ctx.llm`,
-//! which is the host's *main* model with the host's credentials (`agent/plugin_llm.py` →
-//! `async_call_llm(task=None)` → the `model.*` of hermes's own config). drudge has no path to
-//! that model and does not make one up: without a seat the press fails where the plugin's
-//! `llm is None` branch failed — one `verdict_reviewed` line naming the reason, no edge, the
-//! failure on the row with its buttons kept. Everything around the call (the reads, the prompt,
-//! the parse, the judge word) is here and waits for a seat.
+//! The model seat. hermes's plugin asked `ctx.llm`, which with no plugin override is hermes's
+//! *main* model (`agent/plugin_llm.py` → `async_call_llm(task=None)` → `_resolve_auto_route` →
+//! `_read_main_model()` = `model.default` of hermes's config, provider `ollama` → the custom
+//! OpenAI-compatible route at `model.base_url`), and passes no temperature and no max_tokens.
+//! hermes's config holds `gemma4:12b` on an Ollama host, and drudge already calls Ollama
+//! (`llm/ollama.rs`, default model `gemma4:12b`), so the seat is that: one user message, no
+//! temperature, no context size, one call under `CARD_DELEGATE_TIMEOUT` (default 120 s). Model
+//! and host come from drudge's own `CARD_MODEL` and `OLLAMA_HOST` — hermes's config is not read,
+//! so the two can disagree, and drudge's keys win here. The wire differs (native `/api/chat`, not
+//! `/v1`); the model does not. A call that cannot be made (unreachable, error, timeout) is a
+//! value: one `verdict_reviewed` line naming the reason, no edge, the failure on the row with
+//! its buttons kept.
 
 use super::live::Live;
 use super::parse::note_path;
@@ -19,6 +24,7 @@ use crate::card::py::{Py, float_repr};
 use crate::card::pyjson::loads;
 use crate::hook::Env;
 use crate::hook::pyfmt::{collapse, strip};
+use crate::llm::ollama::{ChatRequest, Message, OllamaChat};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -29,14 +35,19 @@ const DELEGATE_REASON_MAX: usize = 400;
 /// The one line a judge's prompt carries when the owner pressed 「모르겠음」 on the row.
 pub const UNCLEAR_SIGNAL: &str = "오너가 이 줄의 지난 글을 이해하지 못했다 — 더 쉽게 써라";
 /// Why a press cannot be judged here.
-pub const NO_SEAT: &str =
-    "모델 호출 자리가 없다 (drudge 는 hermes ctx.llm 의 모델을 부를 길이 없다)";
+pub const NO_SEAT: &str = "모델 호출 자리가 없다 (Ollama 주소를 못 쓴다)";
+/// What `CARD_MODEL` falls back to: hermes's `model.default` today, and the repair judge's.
+const DEFAULT_MODEL: &str = "gemma4:12b";
 
 static FENCE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?is)```(?:json)?\s*(.+?)```").ok());
 
 /// Where a delegate press gets its answer from.
 pub struct Seat {
+    /// The Ollama client, the model and the call's ceiling in seconds.
+    ollama: Option<(OllamaChat, String, f64)>,
+    /// Why there is no client (an unusable `OLLAMA_HOST`, a bad timeout).
+    unusable: Option<String>,
     #[cfg(feature = "test-knobs")]
     reply: Option<Result<String, String>>,
     #[cfg(feature = "test-knobs")]
@@ -47,11 +58,43 @@ impl Seat {
     /// No model: the press fails visibly (see the module note).
     pub const fn missing() -> Self {
         Self {
+            ollama: None,
+            unusable: None,
             #[cfg(feature = "test-knobs")]
             reply: None,
             #[cfg(feature = "test-knobs")]
             prompt_out: None,
         }
+    }
+
+    /// The seat the plugin's `ctx.llm` is: drudge's Ollama, `CARD_MODEL` (default `gemma4:12b`),
+    /// `OLLAMA_HOST`, `CARD_DELEGATE_TIMEOUT` (default 120).
+    pub fn from_env(env: &Env) -> Self {
+        let mut seat = Self::missing();
+        let built = crate::card::env_float(env, "CARD_DELEGATE_TIMEOUT", 120.0).and_then(|secs| {
+            OllamaChat::from_host(env.get("OLLAMA_HOST").unwrap_or("")).map(|chat| (chat, secs))
+        });
+        match built {
+            Ok((chat, secs)) => {
+                let model = env
+                    .nonempty("CARD_MODEL")
+                    .unwrap_or(DEFAULT_MODEL)
+                    .to_owned();
+                seat.ollama = Some((chat, model, secs));
+            }
+            Err(why) => seat.unusable = Some(collapse(&why)),
+        }
+        seat
+    }
+
+    /// Test knobs on top of a real seat: a canned reply replaces the Ollama call.
+    #[cfg(feature = "test-knobs")]
+    #[must_use]
+    pub fn with_canned(mut self, spec: &str, prompt_out: Option<std::path::PathBuf>) -> Self {
+        let canned = Self::canned(spec, prompt_out);
+        self.reply = canned.reply;
+        self.prompt_out = canned.prompt_out;
+        self
     }
 
     /// Test knobs: a canned reply (`reply:<text>`) or a dead call (`error:<text>`), and where to
@@ -63,11 +106,14 @@ impl Seat {
             Some(("error", text)) => Some(Err(text.to_owned())),
             _ => None,
         };
-        Self { reply, prompt_out }
+        let mut seat = Self::missing();
+        seat.reply = reply;
+        seat.prompt_out = prompt_out;
+        seat
     }
 
     /// The seat's one call. `Err` is what the press shows: no seat, or a call that died.
-    pub fn ask(&self, prompt: &str) -> Result<String, String> {
+    pub async fn ask(&self, prompt: &str) -> Result<String, String> {
         #[cfg(feature = "test-knobs")]
         if let Some(reply) = &self.reply {
             if let Some(path) = &self.prompt_out {
@@ -75,15 +121,42 @@ impl Seat {
             }
             return reply.clone().map_err(|e| format!("모델 호출 실패: {e}"));
         }
-        let _ = prompt;
-        Err(NO_SEAT.to_owned())
+        let Some((chat, model, secs)) = &self.ollama else {
+            return Err(self.unusable.clone().unwrap_or_else(|| NO_SEAT.to_owned()));
+        };
+        let messages = [Message {
+            role: "user",
+            content: prompt,
+        }];
+        let request = ChatRequest {
+            model,
+            messages: &messages,
+            format: None,
+            temperature: None,
+            num_ctx: None,
+            think: None,
+        };
+        let call = chat.chat(&request);
+        match tokio::time::timeout(std::time::Duration::from_secs_f64(secs.max(0.0)), call).await {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(e)) => Err(format!("모델 호출 실패: {e}")),
+            Err(_) => Err(format!(
+                "모델 호출 실패: timed out after {}s",
+                float_repr(*secs)
+            )),
+        }
     }
 
     fn present(&self) -> bool {
         #[cfg(feature = "test-knobs")]
-        return self.reply.is_some();
-        #[cfg(not(feature = "test-knobs"))]
-        false
+        if self.reply.is_some() {
+            return true;
+        }
+        self.ollama.is_some()
+    }
+
+    fn absent_reason(&self) -> String {
+        self.unusable.clone().unwrap_or_else(|| NO_SEAT.to_owned())
     }
 }
 
@@ -383,7 +456,7 @@ pub async fn judge(press: &Press, live: &Live<'_>, seat: &Seat) -> Delegated {
         return Delegated::Failed("not a review press".to_owned());
     };
     if !seat.present() {
-        return Delegated::Failed(NO_SEAT.to_owned());
+        return Delegated::Failed(seat.absent_reason());
     }
     let path = note_path(note);
     let Some(text) = read_note_text(live.env, &path) else {
@@ -419,7 +492,7 @@ pub async fn judge(press: &Press, live: &Live<'_>, seat: &Seat) -> Delegated {
         }
     };
     let prompt = build_judge_prompt(&path, &text, kind, &evidence, &comments, unclear);
-    match seat.ask(&prompt) {
+    match seat.ask(&prompt).await {
         Ok(reply) => {
             let ids: Vec<i64> = comments.iter().map(|c| c.id).collect();
             parse_judgment(&reply, kind, &ids)
