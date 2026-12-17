@@ -235,7 +235,7 @@ static EN: Strings = Strings {
     row_unread_reason: "could not read this row's details",
     comment_open_failed_reason: "could not open the comment window",
     press_unfinished_reason: "the press stopped half way — it may already have been done, so check before pressing again",
-    more_unrecorded_reason: "the page may already be posted but was not recorded — check the thread",
+    more_unrecorded_reason: "the page may already be posted — look below first; press again to post it once more",
     pressed_line: "✅ {name} · {label} · {time} (KST)",
     more_sent: "↓ Sent the rest below ({n})",
 };
@@ -333,7 +333,7 @@ static KO: Strings = Strings {
     row_unread_reason: "줄 정보를 못 읽었어요",
     comment_open_failed_reason: "코멘트 창을 못 열었어요",
     press_unfinished_reason: "처리하다가 멈췄어요. 이미 처리됐을 수도 있으니 확인한 뒤에 다시 눌러 주세요",
-    more_unrecorded_reason: "더보기 글이 이미 올라갔을 수 있는데 기록이 없어요. 스레드를 확인해 주세요",
+    more_unrecorded_reason: "더보기 글이 이미 올라갔을 수 있어요. 아래를 먼저 확인해 보세요. 다시 누르면 한 번 더 올려요",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 이어서 보냈어요 ({n}건)",
 };
@@ -431,7 +431,7 @@ static JA: Strings = Strings {
     row_unread_reason: "行の情報を読めませんでした",
     comment_open_failed_reason: "コメント画面を開けませんでした",
     press_unfinished_reason: "処理の途中で止まりました。すでに処理済みかもしれないので、確認してからもう一度押してください",
-    more_unrecorded_reason: "「もっと見る」の投稿は済んでいるかもしれませんが記録がありません。スレッドを確認してください",
+    more_unrecorded_reason: "「もっと見る」の投稿はすでに済んでいるかもしれません。まず下を確認してください。もう一度押すと、もう一度投稿します",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 続きを送りました（{n}件）",
 };

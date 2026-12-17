@@ -863,8 +863,15 @@ impl Handler<'_> {
                 ));
                 let reason = self.strings().more_unrecorded_reason.to_owned();
                 self.failed("more_unrecorded", &card, &reason).await;
-                self.settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
+                let shown = self
+                    .settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
                     .await;
+                // With the notice shown the claim is given back in the same step, so the next
+                // press posts the page (once more, knowingly) and records it like any other. A
+                // notice that did not get drawn keeps the claim: no repeat without the notice.
+                if shown {
+                    let _ = std::fs::remove_file(claims.join(format!("{name}{DONE}")));
+                }
                 return;
             }
             Ok(Err(sent)) => {

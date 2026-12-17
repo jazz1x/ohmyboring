@@ -3096,6 +3096,57 @@ fn a_more_press_whose_page_was_never_recorded_tells_the_owner() {
             .contains("확인")
     });
     assert!(told, "the owner was not told on the line");
+    // the claim is given back with the notice
+    assert!(
+        !claims
+            .join(format!("more-{}-advice.done", card.ts))
+            .exists(),
+        "the claim was kept: the button is a dead end"
+    );
+    // the second press posts the page and records it like any other press
+    let again = run_side(false, &find_scene(&card, "more advice"), &card, &work);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(
+        asked(&again, "/slack/chat.postMessage"),
+        1,
+        "{}",
+        again.stderr
+    );
+    assert!(
+        again
+            .seen
+            .iter()
+            .any(|r| r.1 == "/events" && r.3.contains("\"card_more\"")),
+        "the page was not recorded"
+    );
+    assert_eq!(
+        failed_events(&again).len(),
+        0,
+        "{:?}",
+        failed_events(&again)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F5: two presses racing right after the notice post the page once.
+#[test]
+fn two_presses_racing_after_the_unrecorded_notice_post_the_page_once() {
+    let card = load_cards();
+    let work = work_dir("more-unrecorded-race");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    std::fs::write(claims.join(format!("more-{}-advice.done", card.ts)), "").unwrap();
+    let scene = find_scene(&card, "more advice");
+    let _ = run_side(false, &scene, &card, &work);
+    let mut race = scene.clone();
+    race.also = vec![race.payload.clone(); 3];
+    let side = run_side(false, &race, &card, &work);
+    assert_eq!(
+        asked(&side, "/slack/chat.postMessage"),
+        1,
+        "{}",
+        side.stderr
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
 
