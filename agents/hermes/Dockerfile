@@ -17,6 +17,9 @@ ARG HERMES_GID=20
 COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /usr/local/bin/uv
 # hermes cron runs the cards as `drudge card run <name>` (agents/hermes/run-*.sh).
 COPY --from=drudge /usr/local/bin/drudge /usr/local/bin/drudge
+# A drudge image built before `card run` existed would copy fine and fail only when cron fires
+# (clap rc 2): fail the build instead.
+RUN /usr/local/bin/drudge card run --help >/dev/null
 COPY pyproject.toml /tmp/ohmyboring/pyproject.toml
 RUN cd /opt/hermes && uv pip install --python /opt/hermes/.venv/bin/python3 -r /tmp/ohmyboring/pyproject.toml
 # The v0.23 launcher replaces PYTHONPATH with REPO:SITE (scripts/build/launchers.py:66-67), so the

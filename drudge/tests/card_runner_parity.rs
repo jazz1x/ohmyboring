@@ -974,9 +974,10 @@ fn each_card_runs_its_own_drudge_subcommand() {
     }
 }
 
-/// The four `agents/hermes/run-*.sh` entries, run by bash as hermes runs them. `drudge` on the
-/// PATH is a stub that adds the fake card to the test binary, so only what the entries say (the
-/// card name, and with it the default label) is under test.
+/// The four `agents/hermes/run-*.sh` entries, run by bash as hermes runs them. Each must end in
+/// the literal `exec /usr/local/bin/drudge card run <name>`; the copy run here has that path
+/// swapped for a stub that adds the fake card to the test binary, so what is under test is the
+/// card name (and with it the default label).
 #[test]
 fn the_hermes_entry_scripts_call_drudge_card_run_by_name() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1008,18 +1009,26 @@ fn the_hermes_entry_scripts_call_drudge_card_run_by_name() {
         "repair-judge",
         "advice-write",
     ] {
-        let script = repo().join(format!("agents/hermes/run-{name}.sh"));
+        let text =
+            std::fs::read_to_string(repo().join(format!("agents/hermes/run-{name}.sh"))).unwrap();
+        // the container PATH has /opt/data/.local/bin (the ~/.hermes mount) before
+        // /usr/local/bin, so the entry names the binary by its absolute path
+        let exec = format!("exec /usr/local/bin/drudge card run {name}\n");
+        assert!(
+            text.lines().last().is_some_and(|l| l == exec.trim_end()),
+            "{name}: last line is not `{}`",
+            exec.trim_end()
+        );
+        let script = tmp.path().join(format!("run-{name}.sh"));
+        std::fs::write(
+            &script,
+            text.replace("/usr/local/bin/drudge", &stub.to_string_lossy()),
+        )
+        .unwrap();
         let out = Command::new("bash")
             .arg(&script)
             .env_clear()
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    bin.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", tmp.path())
             .env("HERMES_HOME", &hermes)
             .output()
