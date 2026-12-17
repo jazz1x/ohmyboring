@@ -20,6 +20,7 @@ pub mod claim_source;
 pub mod code_index;
 pub mod concept_variants;
 pub mod config;
+pub mod distill;
 pub mod doctor_probe;
 pub mod entity;
 pub mod entity_apply;

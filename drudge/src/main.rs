@@ -197,6 +197,14 @@ enum Cmd {
         #[command(subcommand)]
         sub: HookCmd,
     },
+    /// Session collectors: walk the agents' session folders and queue the sessions that have no
+    /// marker yet (replace agents/codex/collect-sessions.py and
+    /// agents/schedulers/collect-sessions.py). Opens no database and reads no config but
+    /// boring.json's `collect`
+    Collect {
+        #[command(subcommand)]
+        sub: CollectCmd,
+    },
     /// Workflow-event probes doctor runs (replaces adapters/events.py's --record, --sink-mode,
     /// --recent-resolution-failures and --stale-gates). Opens no database
     Events {
@@ -212,6 +220,21 @@ enum Cmd {
     Card {
         #[command(subcommand)]
         sub: CardCmd,
+    },
+    /// Session distillation (replaces src/ohmyboring/distill). Opens no database
+    Distill {
+        #[command(subcommand)]
+        sub: DistillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DistillCmd {
+    /// Distill one queued session into a remembered note. Reads the queue item file; writes no
+    /// marker and removes no file (exit 1 = the try failed; a deferred try exits 0)
+    One {
+        /// a queue item (the JSON file under ~/.cache/boring-distill/queue)
+        file: std::path::PathBuf,
     },
 }
 
@@ -517,6 +540,28 @@ fn finish(outcome: &drudge::hook::Outcome) -> ! {
 }
 
 #[derive(Subcommand)]
+enum CollectCmd {
+    /// Codex sessions under ~/.codex/sessions → the distill queue (COLLECT_LIMIT per run, one lock)
+    Codex {
+        /// queue the NEWEST session now, ignoring done markers and writing none
+        #[arg(long)]
+        now: bool,
+        /// report the queue, markers and workers instead of distilling
+        #[arg(long)]
+        status: bool,
+        /// with --status: exit 1 unless one scheduler owns the ingestion and no marker is stuck
+        #[arg(long, requires = "status")]
+        strict: bool,
+    },
+    /// Claude Code sessions the SessionEnd hook missed → the distill queue (COLLECT_LIMIT per run)
+    Claude {
+        /// queue the NEWEST session now, ignoring done markers and writing none
+        #[arg(long)]
+        now: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum HookCmd {
     /// Recall notes that fit the prompt and inject them (replaces hooks/recall.py)
     Recall,
@@ -525,6 +570,9 @@ enum HookCmd {
     /// SessionEnd / PreCompact: score what the session did with its injections, queue its text
     /// for the ingest worker (replaces agents/claude-code/distill-session.py)
     Distill,
+    /// Codex collector's per-session hook: queue a Codex transcript's head and tail for the
+    /// ingest worker (replaces agents/codex/distill-session.py)
+    CodexDistill,
     /// hermes pre_llm_call shell hook: named notes + recall for Slack turns, as {"context": …}
     /// (replaces the boring-memory plugin)
     HermesMemory,
@@ -574,6 +622,7 @@ async fn main() -> Result<()> {
             HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
             HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
+            HookCmd::CodexDistill => drudge::hook::codex_distill::run(&stdin, &env).await,
             HookCmd::HermesMemory => drudge::hook::hermes_memory::run(&stdin, &env).await,
             HookCmd::HermesCard => drudge::hook::hermes_card::run(&stdin, &env).await,
         };
@@ -581,6 +630,36 @@ async fn main() -> Result<()> {
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());
         let _ = std::io::stdout().flush();
         std::process::exit(outcome.exit);
+    }
+    // The collectors read boring.json's `collect` block, the session folders and the door's
+    // /health; like the hook they must not wait on (or fail with) the engine's own config.
+    if let Cmd::Collect { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        // Each session's line reaches the terminal (or launchd's log) when it happens, so a run
+        // that is killed half way has still said what it finished.
+        drudge::hook::collect::set_live(true);
+        let outcome = match sub {
+            CollectCmd::Codex {
+                now,
+                status,
+                strict,
+            } => {
+                let args = drudge::hook::collect_codex::Args {
+                    now: *now,
+                    status: *status,
+                    strict: *strict,
+                };
+                drudge::hook::collect_codex::run(args, &env).await
+            }
+            CollectCmd::Claude { now } => {
+                drudge::hook::collect_claude::run(
+                    drudge::hook::collect_claude::Args { now: *now },
+                    &env,
+                )
+                .await
+            }
+        };
+        finish(&outcome);
     }
     // Doctor's probes read files, the spool and `gh`; like the hook they must not wait on (or fail
     // with) the engine's own config.
@@ -622,6 +701,13 @@ async fn main() -> Result<()> {
                 drudge::card::press::flow::run(&env, &args.file, args.clock(), &args.seat(&env))
                     .await
             }
+        };
+        finish(&outcome);
+    }
+    if let Cmd::Distill { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            DistillCmd::One { file } => drudge::distill::one::run(&env, file).await,
         };
         finish(&outcome);
     }
@@ -1124,8 +1210,10 @@ async fn main() -> Result<()> {
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }
+        | Cmd::Collect { .. }
         | Cmd::Events { .. }
         | Cmd::Card { .. }
+        | Cmd::Distill { .. }
         | Cmd::DoctorProbe { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {

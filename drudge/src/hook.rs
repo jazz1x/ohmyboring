@@ -9,6 +9,11 @@
 //! it speaks HTTP to the door like every other client, and the one config read it needs
 //! (repo rules for the repo table) is the loose one the Python `boring_config.load()` does.
 
+pub mod codex_distill;
+pub mod collect;
+pub mod collect_claude;
+pub mod collect_codex;
+pub mod collect_status;
 pub mod distill;
 pub mod engine;
 pub mod events;
@@ -65,6 +70,12 @@ pub struct Env {
     /// The checkout this binary sits in (`<root>/drudge/target/<profile>/drudge`), the place
     /// Python's `_repo_root()` names. `None` when the binary is somewhere else.
     checkout_root: Option<std::path::PathBuf>,
+    /// Where the markers live when it is not under `$HOME` — the hermes container mirrors the
+    /// host's cache at `/host/.cache/boring-distill` (`markers.set_mark_dir`).
+    mark_dir: Option<std::path::PathBuf>,
+    /// Set by a caller that gave up on this run (a time limit): from then on the run writes
+    /// nothing to the queue or the markers, whatever it was still in the middle of reading.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// `<root>` of an executable path shaped `<root>/drudge/target/<profile>/drudge`.
@@ -88,7 +99,42 @@ impl Env {
         Self {
             vars: std::env::vars().collect(),
             checkout_root,
+            mark_dir: None,
+            cancel: None,
         }
+    }
+
+    /// This environment tied to `flag`: once the flag is set, [`Env::cancelled`] is true.
+    #[must_use]
+    pub fn with_cancel(&self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let mut next = self.clone();
+        next.cancel = Some(flag);
+        next
+    }
+
+    /// The caller of this run has given up on it: write nothing more.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// This environment with one more variable set — `env = dict(os.environ); env[name] = value`
+    /// for a collector that runs the hook in its own process.
+    #[must_use]
+    pub fn with_var(&self, name: &str, value: &str) -> Self {
+        let mut next = self.clone();
+        next.vars.insert(name.to_owned(), value.to_owned());
+        next
+    }
+
+    /// This environment reading and writing its markers in `dir` (`markers.set_mark_dir`).
+    #[must_use]
+    pub fn with_mark_dir(&self, dir: &str) -> Self {
+        let mut next = self.clone();
+        next.mark_dir = Some(std::path::PathBuf::from(dir));
+        next
     }
 
     /// The checkout root derived from the executable path, if it has that shape.
@@ -105,7 +151,15 @@ impl Env {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             checkout_root: None,
+            mark_dir: None,
+            cancel: None,
         }
+    }
+
+    /// The marker directory set by [`Env::with_mark_dir`], if any.
+    #[must_use]
+    pub fn mark_dir_override(&self) -> Option<&std::path::Path> {
+        self.mark_dir.as_deref()
     }
 
     /// `os.environ.get(name)` — empty is a value here, as in Python.

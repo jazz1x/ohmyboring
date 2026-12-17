@@ -20,7 +20,7 @@ const ALLOWED_RESOLUTIONS: [&str; 4] = ["compact", "standard", "evidence", "fore
 
 /// `distill_settings.distill_resolution` — `BORING_DISTILL_RESOLUTION`, `evidence` when unset or
 /// not one of the four levels (and then saying so).
-fn resolution(env: &Env, out: &mut Outcome) -> String {
+pub(crate) fn resolution(env: &Env, out: &mut Outcome) -> String {
     let raw = env.get("BORING_DISTILL_RESOLUTION");
     let wanted = raw.filter(|r| !r.is_empty()).unwrap_or("evidence");
     let level = strip(wanted).to_lowercase();
@@ -41,7 +41,7 @@ fn resolution(env: &Env, out: &mut Outcome) -> String {
 }
 
 /// `resolution_event.log_skip_event` — a skip named in the ledger instead of dropped in silence.
-async fn log_skip_event(
+pub(super) async fn log_skip_event(
     env: &Env,
     session_id: &str,
     origin: &str,
@@ -78,11 +78,11 @@ async fn log_skip_event(
 }
 
 /// `distill_core._mark` — a done marker, unless the launcher asked for none.
-fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
+pub(super) fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
     if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
         return Ok(());
     }
-    markers::mark_done(env, session_id)
+    markers::mark_done(env, session_id, None)
 }
 
 /// `distill_core.is_automated_run` — the first `[user]` turn opens like a tool driving itself.
@@ -112,10 +112,16 @@ struct Imports {
     format: String,
 }
 
-fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
+/// The two module-level integers every hook that imports `distill_core` and `transcript` reads.
+pub(super) fn import_knobs(env: &Env) -> Result<i64, Crash> {
     let throttle_min = env_int(env, "DISTILL_THROTTLE_MIN", 25)?;
     env_int(env, "CLAUDE_TOOL_ARG_CHARS", 200)?;
     env_int(env, "CODEX_TOOL_ARG_CHARS", 200)?;
+    Ok(throttle_min)
+}
+
+fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
+    let throttle_min = import_knobs(env)?;
     let format = repo_table::import_time_format(env, &mut out.stderr).map_err(Crash)?;
     Ok(Imports {
         throttle_min,
@@ -124,6 +130,7 @@ fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
 }
 
 pub async fn run(stdin: &str, env: &Env) -> Outcome {
+    super::collect::test_panic(stdin, env);
     let mut out = Outcome::default();
     let known = match imports(env, &mut out) {
         Ok(k) => k,
@@ -150,6 +157,23 @@ fn shown(data: &Map<String, Value>, key: &str) -> String {
     data.get(key)
         .filter(|v| truthy(v))
         .map_or_else(|| "?".to_owned(), py_str)
+}
+
+/// A transcript that cannot be read (no permission, a file that vanished) used to end the run with
+/// exit 1 and no marker, so a collector took the same session first on every run and everything
+/// behind it waited for ever. It is a failed attempt like any other: a retry marker, a dead letter
+/// after the fifth (the same as the Codex hook; the collector's `--now` writes no marker).
+fn unreadable(env: &Env, session_id: &str, crash: &Crash, out: &mut Outcome) -> Result<i32, Crash> {
+    out.warn(&format!("[omb-distill] crashed: {crash}; marked for retry"));
+    if env.nonempty("BORING_DISTILL_NO_MARK").is_none() && !session_id.is_empty() {
+        markers::mark_retry(
+            env,
+            session_id,
+            &format!("unreadable transcript: {crash}"),
+            out,
+        )?;
+    }
+    Ok(1)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -184,13 +208,16 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 
     let session_id = text_field(&data, "session_id")?;
     let is_final = data.get("hook_event_name").and_then(Value::as_str) == Some("SessionEnd");
-    if !is_final && throttled(env, known, session_id) {
+    if !is_final && throttled(env, known.throttle_min, session_id) {
         return Ok(0);
     }
 
     let cwd = text_field(&data, "cwd")?;
     let (origin, repo) = repo_table::origin_and_repo(env, cwd, &mut out.stderr).await;
-    let read = transcript::extract(transcript_path, &known.format, env)?;
+    let read = match transcript::extract(transcript_path, &known.format, env) {
+        Ok(read) => read,
+        Err(crash) => return unreadable(env, session_id, &crash, out),
+    };
     if read.skipped_lines > 0 {
         out.warn(&format!(
             "[omb-distill] skipped {} unreadable transcript line(s)",
@@ -241,7 +268,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
         return Ok(0);
     }
 
-    let until = transcript::last_timestamp(transcript_path, since.map(|s| s.secs))?;
+    let until = match transcript::last_timestamp(transcript_path, since.map(|s| s.secs)) {
+        Ok(until) => until,
+        Err(crash) => return unreadable(env, session_id, &crash, out),
+    };
     #[allow(clippy::cast_precision_loss)]
     let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
     let item = QueueItem {
@@ -261,7 +291,7 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 }
 
 /// `distill_core._throttled` — this session was distilled less than `DISTILL_THROTTLE_MIN` minutes ago.
-fn throttled(env: &Env, known: &Imports, session_id: &str) -> bool {
+pub(super) fn throttled(env: &Env, throttle_min: i64, session_id: &str) -> bool {
     if session_id.is_empty() {
         return false;
     }
@@ -273,6 +303,6 @@ fn throttled(env: &Env, known: &Imports, session_id: &str) -> bool {
         .unwrap_or_default()
         .as_secs_f64();
     #[allow(clippy::cast_precision_loss)]
-    let window = (known.throttle_min * 60) as f64;
+    let window = (throttle_min * 60) as f64;
     now - done < window
 }
