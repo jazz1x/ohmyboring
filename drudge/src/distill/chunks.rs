@@ -2,7 +2,8 @@
 //! (`distill/chunks.py`). Every length here is in code points, as Python counts them.
 
 use super::note::{Claim, Note};
-use super::resolution::body_survives_storage_normalize;
+use super::prompts::section_header;
+use super::resolution::{body_survives_storage_normalize, rule_of};
 use super::text::PyRegex;
 use crate::hook::Crash;
 use crate::hook::pyfmt::{splitlines, strip};
@@ -116,17 +117,48 @@ fn union<'a>(
     out
 }
 
+/// Every section title the prompts can ask for, in every language, and the halves of the
+/// "A / B" ones. Longest first, so a whole title goes before its parts.
+fn section_titles() -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    for section in rule_of("forensic").sections {
+        for lang in ["ko", "ja", "en"] {
+            let title = section_header(lang, section).to_lowercase();
+            titles.extend(title.split(" / ").map(str::to_owned));
+            titles.push(title);
+        }
+    }
+    titles.retain(|t| !t.is_empty());
+    titles.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    titles.dedup();
+    titles
+}
+
+/// What stays of a line once its heading marks, the `/` between title halves and every known
+/// section title are taken off.
+fn text_beyond_titles(line: &str) -> String {
+    let mut rest = line.to_lowercase().replace('#', " ");
+    for title in section_titles() {
+        rest = rest.replace(&title, " ");
+    }
+    rest.replace('/', " ")
+}
+
 /// The one boundary for heading text: it counts as the note's content only when the body is a single
-/// line that storage would empty (`## 결과 모두 통과`, where the model put its sentence after the
-/// marks). Several headings with nothing under them are a note with no content, not a sentence.
+/// line that storage would empty and something is left of it after the heading marks and the known
+/// section titles (`## 결과 모두 통과` keeps 「모두 통과」, where the model put its sentence after the
+/// marks). A bare title, or a line of titles, or several headings with nothing under them are a note
+/// with no content, not a sentence.
 #[must_use]
 pub fn heading_text_is_content(body: &str) -> bool {
-    !body_survives_storage_normalize(body)
-        && splitlines(body)
-            .iter()
-            .filter(|l| !strip(l).is_empty())
-            .count()
-            == 1
+    if body_survives_storage_normalize(body) {
+        return false;
+    }
+    let lines: Vec<_> = splitlines(body)
+        .into_iter()
+        .filter(|l| !strip(l).is_empty())
+        .collect();
+    matches!(lines.as_slice(), [line] if !strip(&text_beyond_titles(line)).is_empty())
 }
 
 /// A body storage keeps, or one whose single heading line is the content.
@@ -189,6 +221,14 @@ mod tests {
         // the declared correction: one line, a sentence after the marks
         assert!(heading_text_is_content("## 결과 모두 통과"));
         assert!(heading_text_is_content("\n## 결과 모두 통과\n\n"));
+        // titles alone are no content, in any language, on one line or several
+        assert!(!heading_text_is_content("## 결과"));
+        assert!(!heading_text_is_content("## 배경 / 문제 ## 결정 ## 결과"));
+        assert!(!heading_text_is_content("## 結果"));
+        assert!(!heading_text_is_content("## Background / Problem"));
+        assert!(!heading_text_is_content("## RESULT"));
+        assert!(heading_text_is_content("## 結果 全部通った"));
+        assert!(!body_has_content("## 결과"));
         // several headings, nothing under them: no content
         assert!(!heading_text_is_content("## 배경\n## 결정\n## 결과"));
         assert!(!heading_text_is_content("## 결과\n\n## 남은 일"));
