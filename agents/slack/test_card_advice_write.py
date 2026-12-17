@@ -94,7 +94,7 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
         )
-        out = aw.revise(_proposal(), invoke, "ko")
+        out = aw.revise(_proposal(), invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
         self.assertEqual(out.proposal.bottleneck, "문 응답이 자꾸 늦는데 이유를 모른다")
         self.assertEqual(len(invoke.prompts), 1)
@@ -104,7 +104,7 @@ class ReviseTests(unittest.TestCase):
             _answer("advise_stats 가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
             _answer("조언 집계가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
         )
-        out = aw.revise(_proposal(), invoke, "ko")
+        out = aw.revise(_proposal(), invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
         self.assertEqual(out.proposal.bottleneck, "조언 집계가 자꾸 비는데 이유를 모른다")
         self.assertEqual(len(invoke.prompts), 2)
@@ -114,7 +114,7 @@ class ReviseTests(unittest.TestCase):
         original = _proposal()
         flagged = _answer("advise_stats 가 자꾸 빈다는 걸 알았다", "오늘은 늦은 시각을 30건만 모아 본다")
         invoke = Invoker(flagged, flagged)
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "kept_original")
         self.assertEqual(out.proposal, original)
         self.assertEqual(len(invoke.prompts), 2)
@@ -124,7 +124,7 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 몇 건만 모아 본다")
         )
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "lost_facts")
         self.assertEqual(out.proposal, original)
         self.assertEqual(len(invoke.prompts), 1)
@@ -134,12 +134,12 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 응답 시각을 30건만 모아 본다")
         )
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
 
     def test_an_answer_that_is_not_the_two_sentences_keeps_the_original(self):
         original = _proposal()
-        out = aw.revise(original, Invoker("모르겠다"), "ko")
+        out = aw.revise(original, Invoker("모르겠다"), "ko", [])
         self.assertEqual(out.revise, "unusable")
         self.assertEqual(out.proposal, original)
 
@@ -147,7 +147,7 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
         )
-        aw.revise(_proposal(), invoke, "ko")
+        aw.revise(_proposal(), invoke, "ko", [])
         prompt = invoke.prompts[0]
         self.assertEqual(prompt.count("목표:"), 1)
         self.assertEqual(prompt.count("선:"), 1)
@@ -158,11 +158,35 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
         )
-        aw.revise(_proposal(), invoke, "ko")
+        aw.revise(_proposal(), invoke, "ko", [])
         prompt = invoke.prompts[0]
-        self.assertIn("풀어서 한 문장 안에 쓴다", prompt)
+        self.assertIn("적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다", prompt)
         self.assertIn("「~하십시오」 한 가지로 맺고", prompt)
         self.assertIn("「~하겠습니다」", prompt)
+
+    def test_the_rewrite_reads_the_evidence_quote_and_the_records_the_first_write_read(self):
+        """Card polish 2: a name's meaning comes from the notes' own words, so the rewrite is
+        handed the quote of every evidence and the hits' text; with no records there is no block."""
+        answer = _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        invoke = Invoker(answer)
+        aw.revise(_proposal(), invoke, "ko", ["본문 한 줄\n  - 문 — 지연: 느리다"])
+        lines = invoke.prompts[0].splitlines()
+        self.assertIn("근거: 문 응답 지연이 반복된다", lines)
+        self.assertLess(lines.index("근거: 문 응답 지연이 반복된다"), lines.index("과거 기록:"))
+        self.assertEqual(lines[lines.index("과거 기록:") + 1 :][:2], ["본문 한 줄", "  - 문 — 지연: 느리다"])
+        bare = Invoker(answer)
+        aw.revise(_proposal(), bare, "ko", [])
+        self.assertIn("근거: 문 응답 지연이 반복된다", bare.prompts[0])
+        self.assertNotIn("과거 기록:", bare.prompts[0])
+
+    def test_the_second_pass_prompt_keeps_the_evidence_next_to_what_was_flagged(self):
+        invoke = Invoker(
+            _answer("advise_stats 가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
+            _answer("조언 집계가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
+        )
+        aw.revise(_proposal(), invoke, "ko", ["기록 본문"])
+        self.assertIn("근거: 문 응답 지연이 반복된다", invoke.prompts[1])
+        self.assertIn("기록 본문", invoke.prompts[1])
 
     def test_the_first_write_prompt_has_the_ending_and_the_already_done_rule(self):
         import card_advice as ca

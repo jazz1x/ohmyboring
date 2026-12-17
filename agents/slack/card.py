@@ -178,6 +178,9 @@ class CardState(TypedDict):
     advice_revisions: list[
         str
     ]  # the advice step's store_advice: one card_advice_written `revise` tag per row
+    advice_records: dict[
+        tuple[str, str], list[str]
+    ]  # (project, subject) → what advise's prompt showed of the hits, for the rewrite to read
 
 
 class Collaborators(NamedTuple):
@@ -412,6 +415,7 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         for project, _subject, _register in candidates:
             per_project_candidates[project] = per_project_candidates.get(project, 0) + 1
         proposals: list[card_types.Proposal] = []
+        advice_records: dict[tuple[str, str], list[str]] = {}
         not_worth_reasons: list[str] = []
         ungrounded_reasons: list[str] = []
         resting = card_verdicts.resting_notes(state["past_verdicts"])
@@ -476,6 +480,7 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
             }
             advised = card_advice.parse_advised(collabs.propose(prompt), note_texts, superseded_by)
             if isinstance(advised, card_types.Advice):
+                advice_records[(project, subject)] = card_advice.hit_records(hits)
                 proposals.append(
                     card_types.Proposal(
                         subject=subject,
@@ -492,6 +497,7 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
                 ungrounded_reasons.append(advised.reason)
         return {
             "proposals": proposals,
+            "advice_records": advice_records,
             "per_project_candidates": per_project_candidates,
             "advise_stats": card_types.AdviseStats(
                 calls=calls,
@@ -634,7 +640,8 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         day = card_advice_write.today_kst()
         revisions: list[str] = []
         for rank, proposal in enumerate(state["proposals"]):
-            revised = card_advice_write.revise(proposal, collabs.propose, state["lang"])
+            records = state["advice_records"].get((proposal.project, proposal.subject), [])
+            revised = card_advice_write.revise(proposal, collabs.propose, state["lang"], records)
             revisions.append(revised.revise)
             collabs.record(
                 card_advice_write.EVENT,

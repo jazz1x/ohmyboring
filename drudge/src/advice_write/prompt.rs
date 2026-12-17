@@ -169,9 +169,8 @@ fn decisions_section(lines: &[String]) -> String {
     format!("「과거 결정」\n{}\n\n", rows.join("\n"))
 }
 
-/// One hit as the prompt shows it.
-fn hit_section(hit: &Py) -> Result<String, Exc> {
-    let note = hit.get("source_path")?.map_or_else(String::new, Py::text);
+/// `_snippet_and_claims`: a hit's body (capped) and its claim lines.
+fn snippet_and_claims(hit: &Py) -> Result<(String, String), Exc> {
     let snippet = hit
         .get_truthy("snippet")?
         .map_or_else(String::new, |s| head(&s.text(), 600));
@@ -189,10 +188,28 @@ fn hit_section(hit: &Py) -> Result<String, Exc> {
             ));
         }
     }
+    Ok((snippet, claims.join("\n")))
+}
+
+/// `hit_records`: what the first write read of each hit (the first three), body and claims without
+/// the path line, for the rewrite to read a name's meaning from.
+pub fn hit_records(hits: &[Py]) -> Result<Vec<String>, Exc> {
+    hits.iter()
+        .take(3)
+        .map(|hit| {
+            let (snippet, claims) = snippet_and_claims(hit)?;
+            Ok(strip(&format!("{snippet}\n{claims}")).to_owned())
+        })
+        .collect()
+}
+
+/// One hit as the prompt shows it.
+fn hit_section(hit: &Py) -> Result<String, Exc> {
+    let note = hit.get("source_path")?.map_or_else(String::new, Py::text);
+    let (snippet, claims) = snippet_and_claims(hit)?;
     let section = format!(
-        "노트 경로: {note}{}\n{snippet}\n{}",
-        superseded_line(hit)?,
-        claims.join("\n")
+        "노트 경로: {note}{}\n{snippet}\n{claims}",
+        superseded_line(hit)?
     );
     Ok(rstrip(&section).to_owned())
 }

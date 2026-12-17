@@ -160,6 +160,21 @@ def decisions_section(decision_lines: list[str]) -> str:
     return "「과거 결정」\n" + "\n".join(f"- {line}" for line in decision_lines) + "\n\n"
 
 
+def _snippet_and_claims(hit: dict) -> tuple[str, str]:
+    snippet = str(hit.get("snippet") or "")[:600]
+    claims = "\n".join(
+        f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
+        for c in (hit.get("claims") or [])
+    )
+    return snippet, claims
+
+
+def hit_records(hits: list[dict]) -> list[str]:
+    """What the first write read of each hit — body and claims, without the path line — for
+    the rewrite to read a name's meaning from."""
+    return [f"{snippet}\n{claims}".strip() for snippet, claims in map(_snippet_and_claims, hits[:3])]
+
+
 def build_advice_prompt(
     subject: str, register: RegisterName, hits: list[dict], lang: str, decision_lines: list[str] | None = None
 ) -> str:
@@ -169,11 +184,7 @@ def build_advice_prompt(
     sections = []
     for hit in hits[:3]:
         note = hit.get("source_path", "")
-        snippet = str(hit.get("snippet") or "")[:600]
-        claims = "\n".join(
-            f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
-            for c in (hit.get("claims") or [])
-        )
+        snippet, claims = _snippet_and_claims(hit)
         # No brackets or other punctuation around the path — a candidate that displayed
         # `[note]` had gemma4 copy the brackets into evidence.note, so every quote from that
         # hit failed to verify (the real note path never carries them). The label is its own
