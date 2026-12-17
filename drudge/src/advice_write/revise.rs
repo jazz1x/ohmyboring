@@ -126,14 +126,23 @@ fn facts_to_keep(original: &str) -> Result<BTreeSet<String>, Stop> {
     facts(&plain)
 }
 
-/// One goal, one line. After a flagged pass the same prompt carries what was left.
-pub fn build_prompt(bottleneck: &str, advice: &str, lang: &str, flagged: &[String]) -> String {
+/// One goal, one line. After a flagged pass the same prompt carries what was left, and the notes'
+/// own words the two sentences came from — the only place a name's meaning may come from.
+pub fn build_prompt(
+    bottleneck: &str,
+    advice: &str,
+    lang: &str,
+    flagged: &[String],
+    quotes: &[String],
+    records: &[String],
+) -> String {
     let mut lines = vec![
         REVISE_HEAD.to_owned(),
         "목표: 처음 읽는 사람이 한 번에 이해한다.".to_owned(),
         "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 그대로 쓰지 않는다. \
-         지우고 얼버무리지 말고, 그것이 무엇인지 풀어서 한 문장 안에 쓴다 \
-         (「부품」「구성 요소」 같은 뭉뚱그린 말로 바꾸지 않는다)."
+         이름의 뜻은 아래 근거와 과거 기록에 적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다 \
+         (「부품」「구성 요소」 같은 뭉뚱그린 말로도 바꾸지 않는다). \
+         오늘 할 것도 근거가 말하는 일 밖으로 나가지 않는다."
             .to_owned(),
         "대괄호([ ])는 남기지 않는다.".to_owned(),
     ];
@@ -147,6 +156,14 @@ pub fn build_prompt(bottleneck: &str, advice: &str, lang: &str, flagged: &[Strin
         String::new(),
         format!("병목: {bottleneck}"),
         format!("오늘 할 것: {advice}"),
+    ]);
+    lines.extend(quotes.iter().map(|quote| format!("근거: {quote}")));
+    if !records.is_empty() {
+        lines.push(String::new());
+        lines.push("과거 기록:".to_owned());
+        lines.extend(records.iter().cloned());
+    }
+    lines.extend([
         String::new(),
         r#"아래 JSON 하나만 출력하라: {"bottleneck": "...", "advice": "..."}"#.to_owned(),
         lang_instruction(lang).to_owned(),
@@ -183,8 +200,18 @@ pub fn parse_revision(raw: &str) -> Result<Option<(String, String)>, Stop> {
 /// Rewrite the proposal's two sentences once (twice when the checker still flags the first
 /// rewrite). The original stays when a rewrite loses a number, cannot be parsed, or is still
 /// flagged after the second pass — the model proposes, this function decides.
-pub async fn revise(proposal: &Proposal, model: &Model<'_>, lang: &str) -> Result<Revised, Stop> {
+pub async fn revise(
+    proposal: &Proposal,
+    model: &Model<'_>,
+    lang: &str,
+    records: &[String],
+) -> Result<Revised, Stop> {
     let original = format!("{}\n{}", proposal.bottleneck, proposal.advice);
+    let quotes: Vec<String> = proposal
+        .evidence
+        .iter()
+        .map(|e| collapse(&e.quote))
+        .collect();
     let keep = facts_to_keep(&original)?;
     let mut bottleneck = proposal.bottleneck.clone();
     let mut advice = proposal.advice.clone();
@@ -195,7 +222,14 @@ pub async fn revise(proposal: &Proposal, model: &Model<'_>, lang: &str) -> Resul
     };
     for _ in 0..REWRITE_PASSES {
         let raw = model
-            .invoke(&build_prompt(&bottleneck, &advice, lang, &flagged))
+            .invoke(&build_prompt(
+                &bottleneck,
+                &advice,
+                lang,
+                &flagged,
+                &quotes,
+                records,
+            ))
             .await?;
         let Some((b, a)) = parse_revision(&raw)? else {
             return Ok(kept(Revise::Unusable));
@@ -246,6 +280,23 @@ mod tests {
         assert!(kept.contains("wiki-0900"));
         assert!(!kept.iter().any(|f| f.contains("PLR")));
         assert!(kept.is_empty() || !kept.contains("3"));
+    }
+
+    #[test]
+    fn the_prompt_carries_each_quote_then_the_records_the_first_write_read() {
+        let quotes = vec!["문 응답 지연이 반복된다".to_owned()];
+        let records = vec!["본문 한 줄\n  - 문 — 지연: 느리다".to_owned()];
+        let with = build_prompt("병목", "할 것", "ko", &[], &quotes, &records);
+        let lines: Vec<&str> = with.lines().collect();
+        let quote = lines
+            .iter()
+            .position(|l| *l == "근거: 문 응답 지연이 반복된다");
+        let block = lines.iter().position(|l| *l == "과거 기록:");
+        assert!(quote.is_some() && block.is_some() && quote < block);
+        assert_eq!(lines[block.unwrap_or(0) + 1], "본문 한 줄");
+        assert!(with.contains("적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다"));
+        let bare = build_prompt("병목", "할 것", "ko", &[], &quotes, &[]);
+        assert!(bare.contains("근거: 문 응답 지연이 반복된다") && !bare.contains("과거 기록:"));
     }
 
     #[test]

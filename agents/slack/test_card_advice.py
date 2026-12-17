@@ -228,5 +228,38 @@ class NoteTitleTests(unittest.TestCase):
         self.assertIsNone(ca.note_title("---\nid: x\n---\nbody\n"))
 
 
+class HitRecordsTests(unittest.TestCase):
+    """What the rewrite reads of the hits: what the first write read, minus the path line."""
+
+    def test_a_record_is_body_then_claims_and_carries_no_path_or_wiki_number(self):
+        hit = {
+            "source_path": "/vault/wiki/wiki-0900.md",
+            "snippet": "본문 한 줄",
+            "claims": [{"subject": "문", "predicate": "지연", "value": "느리다"}],
+        }
+        self.assertEqual(ca.hit_records([hit]), ["본문 한 줄\n  - 문 — 지연: 느리다"])
+
+    def test_a_superseded_hit_keeps_its_marker_without_the_replacing_note(self):
+        hit = {
+            "source_path": "/vault/wiki/wiki-0600.md",
+            "snippet": "옛 결정",
+            "claims": [],
+            "superseded_by": ["/vault/wiki/wiki-0602.md"],
+        }
+        (record,) = ca.hit_records([hit])
+        self.assertEqual(record, f"{ca.RECORD_SUPERSEDED}\n옛 결정")
+        self.assertNotIn("wiki-0602", record)
+        self.assertNotIn("wiki-0600", record)
+        (plain,) = ca.hit_records([dict(hit, superseded_by=[])])
+        self.assertEqual(plain, "옛 결정")
+
+    def test_the_body_is_capped_at_600_chars_and_only_three_hits_are_read(self):
+        hits = [
+            {"source_path": f"/vault/wiki/wiki-{i}.md", "snippet": "가" * 700, "claims": []} for i in range(4)
+        ]
+        records = ca.hit_records(hits)
+        self.assertEqual(records, ["가" * 600] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()

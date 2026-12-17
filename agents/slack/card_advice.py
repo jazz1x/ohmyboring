@@ -160,6 +160,31 @@ def decisions_section(decision_lines: list[str]) -> str:
     return "「과거 결정」\n" + "\n".join(f"- {line}" for line in decision_lines) + "\n\n"
 
 
+#: The superseded marker of a record the rewrite reads — the first write's line without the
+#: replacing note's number.
+RECORD_SUPERSEDED = "대체됨: 이 기록은 새 기록으로 대체됐다 — 옛 기록으로만 읽어라"
+
+
+def _snippet_and_claims(hit: dict) -> tuple[str, str]:
+    snippet = str(hit.get("snippet") or "")[:600]
+    claims = "\n".join(
+        f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
+        for c in (hit.get("claims") or [])
+    )
+    return snippet, claims
+
+
+def hit_records(hits: list[dict]) -> list[str]:
+    """What the first write read of each hit — body and claims, without the path line — for
+    the rewrite to read a name's meaning from."""
+    records = []
+    for hit in hits[:3]:
+        snippet, claims = _snippet_and_claims(hit)
+        marker = f"{RECORD_SUPERSEDED}\n" if superseded_names(hit) else ""
+        records.append(f"{marker}{snippet}\n{claims}".strip())
+    return records
+
+
 def build_advice_prompt(
     subject: str, register: RegisterName, hits: list[dict], lang: str, decision_lines: list[str] | None = None
 ) -> str:
@@ -169,11 +194,7 @@ def build_advice_prompt(
     sections = []
     for hit in hits[:3]:
         note = hit.get("source_path", "")
-        snippet = str(hit.get("snippet") or "")[:600]
-        claims = "\n".join(
-            f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
-            for c in (hit.get("claims") or [])
-        )
+        snippet, claims = _snippet_and_claims(hit)
         # No brackets or other punctuation around the path — a candidate that displayed
         # `[note]` had gemma4 copy the brackets into evidence.note, so every quote from that
         # hit failed to verify (the real note path never carries them). The label is its own
