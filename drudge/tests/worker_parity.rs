@@ -2,8 +2,7 @@
 //! replaces. Every scene builds the same HOME twice, runs the Python helper or program on one and
 //! the Rust one on the other, and compares what they said and what they left behind.
 //!
-//! Python is `$HOOK_PARITY_PYTHON` or the first `python3` on the test's PATH, resolved to an
-//! absolute path once. Never the real `~/.cache/boring-distill`: every path is under a scene's HOME.
+//! Python is `$DISTILL_PARITY_PYTHON`, else the checkout's `.venv/bin/python`, else `python3`. Never the real `~/.cache/boring-distill`: every path is under a scene's HOME.
 
 #![allow(
     clippy::expect_used,
@@ -27,19 +26,46 @@ pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// The Python to run, as an absolute path found once with the test process's own PATH.
+/// The Python to run, found once: `$DISTILL_PARITY_PYTHON`, else the checkout's `.venv/bin/python`
+/// (where the distill extras are), else the first `python3` on the test's PATH. A Python that
+/// cannot import what the worker needs fails every scene red, naming the module.
 pub fn python_path() -> &'static PathBuf {
     static PY: OnceLock<PathBuf> = OnceLock::new();
     PY.get_or_init(|| {
-        let wanted = std::env::var("HOOK_PARITY_PYTHON").unwrap_or_else(|_| "python3".to_owned());
-        if wanted.contains('/') {
-            return PathBuf::from(wanted);
-        }
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join(&wanted))
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("no {wanted} on PATH; set HOOK_PARITY_PYTHON"))
+        let found = if let Ok(p) = std::env::var("DISTILL_PARITY_PYTHON") {
+            PathBuf::from(p)
+        } else if repo_root().join(".venv/bin/python").exists() {
+            repo_root().join(".venv/bin/python")
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("python3"))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no python3 on PATH; set DISTILL_PARITY_PYTHON"))
+        };
+        python_ready(&found);
+        found
     })
+}
+
+/// A missing dependency is one clear failure, not a hundred diffs.
+fn python_ready(python: &Path) {
+    let out = Command::new(python)
+        .args([
+            "-c",
+            "import anthropic, httpx, langgraph, ohmyboring.distill.run",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("PYTHONPATH", repo_root().join("src"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot start python ({}): {e}", python.display()));
+    assert!(
+        out.status.success(),
+        "python ({}) cannot import what the worker needs: {}",
+        python.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A file a scene puts under its HOME.

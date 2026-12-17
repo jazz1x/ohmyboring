@@ -6,7 +6,6 @@
 //! is still the file this tick read — `enqueue` may have put a newer tail into it since.
 
 use super::knobs::Knobs;
-use super::lock::Tick;
 use super::log;
 use super::queue_files::{drain, remove_if_unchanged};
 use crate::card_run::py_oserror;
@@ -16,7 +15,9 @@ use crate::distill::run::{DistillResult, Session, distill_session};
 use crate::hook::collect::write_door_closed_with;
 use crate::hook::queue::QueueItem;
 use crate::hook::{Crash, Env, Outcome, markers};
+use futures_util::FutureExt as _;
 use serde_json::json;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 /// How one queued session ended this tick.
@@ -97,30 +98,80 @@ async fn unreachable(env: &Env) -> Result<Option<String>, Crash> {
 }
 
 /// `_attempt`, as the result type says it ended.
-async fn attempt(env: &Env, item: &QueueItem, out: &mut Outcome) -> DistillResult {
-    if let Some(scripted) = knob_scripted(env, &item.session_id) {
-        return scripted;
-    }
+async fn attempt(
+    env: &Env,
+    item: &QueueItem,
+    since: Option<f64>,
+    out: &mut Outcome,
+) -> DistillResult {
     let session = Session {
         text: &item.text,
         origin: &item.origin,
         repo: &item.repo,
         session_id: &item.session_id,
-        since: item.since.map(|s| s.secs),
+        since,
         until: item.until,
     };
-    distill_session(env, session, out).await
+    // A panic in one session's distill is that session's failed try, as Python's `except
+    // Exception` makes it; it must not take the tick and the sessions behind it down.
+    let run = async {
+        if let Some(scripted) = knob_scripted(env, &item.session_id) {
+            return scripted;
+        }
+        distill_session(env, session, out).await
+    };
+    match AssertUnwindSafe(run).catch_unwind().await {
+        Ok(result) => result,
+        Err(panic) => {
+            let said = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            DistillResult::Failed(format!("panic: {said}"))
+        }
+    }
 }
+
+/// A retry marker that cannot be read (not UTF-8) is thrown away and the count starts again, so one
+/// broken file does not end the tick; `Err` only when no marker can be written at all.
+fn mark_retry_anyway(env: &Env, sid: &str, reason: &str, out: &mut Outcome) -> Result<(), Crash> {
+    if markers::mark_retry(env, sid, reason, out).is_ok() {
+        return Ok(());
+    }
+    let broken = markers::mark_dir(env).join(format!("{}.retry", markers::safe_id(sid)));
+    out.warn(&format!(
+        "[ingest-worker] {sid}: retry marker unreadable; counting from one again"
+    ));
+    let _ = std::fs::remove_file(broken);
+    markers::mark_retry(env, sid, reason, out).map(|_| ())
+}
+
+/// A queue file whose item was queued before the session's done time is that note's own: done. One
+/// queued after it is a later turn and not done, whatever marker is there.
+fn already_done(env: &Env, item: &QueueItem) -> bool {
+    markers::done_time(env, &item.session_id).is_some_and(|at| item.enqueued_at <= at + SAME_MOMENT)
+}
+
+/// The done marker holds a time that went through a file's clock: a few hundredths of a second
+/// either way is the same moment.
+const SAME_MOMENT: f64 = 0.01;
 
 /// `_drain_one`.
 async fn drain_one(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<Settled, Crash> {
     let sid = item.session_id.as_str();
-    if markers::is_done(env, sid) {
+    if already_done(env, item) {
         remove_if_unchanged(env, item)?;
         return Ok(settled("skipped", "already_done"));
     }
+    // A later turn of a session whose first part is in memory goes after that part: with no start
+    // the door would take it for the same note again and drop it.
+    let since = item
+        .since
+        .map(|s| s.secs)
+        .or_else(|| markers::done_time(env, sid));
     knob_kill(env, "before_distill");
-    match attempt(env, item, out).await {
+    match attempt(env, item, since, out).await {
         DistillResult::Ok => {
             knob_kill(env, "after_distill");
             knob_requeue(env, item);
@@ -134,7 +185,7 @@ async fn drain_one(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<Set
             reason,
         }),
         DistillResult::Failed(reason) => {
-            markers::mark_retry(env, sid, &reason, out)?;
+            mark_retry_anyway(env, sid, &reason, out)?;
             if markers::is_dead(env, sid) {
                 remove_if_unchanged(env, item)?;
                 return Ok(Settled {
@@ -152,7 +203,7 @@ async fn drain_one(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<Set
 
 /// `_drain_queue`. The budget is asked again before each session: the one before this one may have
 /// spent what was left of the day.
-pub async fn run(env: &Env, knobs: &Knobs, tick: &Tick, out: &mut Outcome) -> Result<(), Crash> {
+pub async fn run(env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result<(), Crash> {
     if knob_no_drain(env) {
         return Ok(());
     }
@@ -200,7 +251,14 @@ pub async fn run(env: &Env, knobs: &Knobs, tick: &Tick, out: &mut Outcome) -> Re
                 return Ok(());
             }
         }
-        let result = drain_one(env, item, out).await?;
+        // One session's trouble is that session's: it stays queued and the others go on.
+        let result = match drain_one(env, item, out).await {
+            Ok(result) => result,
+            Err(crash) => {
+                out.warn(&format!("[ingest-worker] {}: {crash}", item.session_id));
+                settled("failed", &crash.0)
+            }
+        };
         log::queue(
             env,
             result.status,
@@ -212,7 +270,6 @@ pub async fn run(env: &Env, knobs: &Knobs, tick: &Tick, out: &mut Outcome) -> Re
             out,
         )
         .await;
-        tick.touch();
         left = rest;
     }
     Ok(())
@@ -227,6 +284,7 @@ fn knob_scripted(env: &Env, sid: &str) -> Option<DistillResult> {
         .split(';')
         .find_map(|rule| rule.strip_prefix(&format!("{sid}=")))
         .unwrap_or("ok");
+    assert!(line != "panic", "DRUDGE_TEST_DISTILL: {sid} panics");
     Some(match line.split_once(':') {
         Some(("failed", why)) => DistillResult::Failed(why.to_owned()),
         Some(("deferred", why)) => DistillResult::Deferred(why.to_owned()),
@@ -283,21 +341,41 @@ fn knob_kill(env: &Env, point: &str) {
 #[cfg(not(feature = "test-knobs"))]
 fn knob_kill(_env: &Env, _point: &str) {}
 
-/// `DRUDGE_TEST_REQUEUE=<sid>`: a hook queues that session again (a later turn) while the worker
-/// has it, so its queue file is no longer the item the worker read.
+/// `DRUDGE_TEST_REQUEUE=<sid>=<transcript>`: the real end hook runs on that transcript, as one does
+/// when a session gets a later turn, while the worker has the session: its queue file is then no
+/// longer the item the worker read.
 #[cfg(feature = "test-knobs")]
 fn knob_requeue(env: &Env, item: &QueueItem) {
-    if env.nonempty("DRUDGE_TEST_REQUEUE") == Some(item.session_id.as_str()) {
-        let mut later = item.clone();
-        later.enqueued_at = 1000.0;
-        let path = crate::hook::queue::item_path(env, &item.session_id);
-        let body = serde_json::json!({
-            "session_id": later.session_id, "agent": later.agent, "origin": later.origin,
-            "repo": later.repo, "text": later.text, "enqueued_at": later.enqueued_at,
-            "since": null, "until": later.until,
-        });
-        let _ = std::fs::write(path, body.to_string());
+    use std::io::Write as _;
+    let Some(rule) = env.nonempty("DRUDGE_TEST_REQUEUE") else {
+        return;
+    };
+    let Some((sid, transcript)) = rule.split_once('=') else {
+        return;
+    };
+    if sid != item.session_id {
+        return;
     }
+    let payload = serde_json::json!({
+        "transcript_path": transcript, "cwd": "", "session_id": sid,
+        "hook_event_name": "SessionEnd",
+    });
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(mut child) = std::process::Command::new(exe)
+        .args(["hook", "distill"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes());
+    }
+    let _ = child.wait();
 }
 
 #[cfg(not(feature = "test-knobs"))]

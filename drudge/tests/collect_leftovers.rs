@@ -2,10 +2,15 @@
 //! character, and a Codex home that is a broken link. Neither has a Python twin that says the
 //! right thing (Python dies on the half character, and reads a broken link as "no Codex"), so these
 //! scenes run the Rust program alone and pin what it leaves behind.
+//!
+//! A cut last line costs a session nothing: no retry marker, no count, no done marker lost. An end
+//! hook has one chance, so it drops the fragment and goes on; a scanner that sees the file written
+//! to within the stable age leaves it alone this time and writes nothing.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use serde_json::json;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,17 +24,47 @@ fn home() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// A door that says it can write, for the collector's first question; anything else on the machine
+/// is the closed port. Answers every request with the same small JSON and closes.
+fn healthy_door() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"status":"ok","db_healthy":true}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
 fn drudge(home: &Path, args: &[&str], stdin: &str) -> Ran {
+    drudge_at(home, args, stdin, "http://127.0.0.1:9")
+}
+
+fn drudge_at(home: &Path, args: &[&str], stdin: &str, door: &str) -> Ran {
     let mut child = Command::new(env!("CARGO_BIN_EXE_drudge"))
         .args(args)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", home)
         .env("TZ", "Asia/Seoul")
-        // A port nothing listens on: the write door is closed, the event goes to the spool.
-        .env("BORING_DOOR_URL", "http://127.0.0.1:9")
+        .env("COLLECT_LIMIT", "5")
+        // A port nothing listens on, unless a scene hands in a door of its own: the real door,
+        // engine and model are never in reach.
+        .env("BORING_DOOR_URL", door)
         .env("BORING_EVENT_LOG", home.join("events.ndjson"))
         .env("BORING_EVENT_SINK", "spool")
+        .env("BORING_EVENT_SINK_URL", "http://127.0.0.1:9/events")
+        .env("BORING_DISTILL_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("BORING_LLM_BASE_URL", "http://127.0.0.1:9/v1")
         .env("BORING_CONFIG", home.join("none.json"))
         .current_dir(home)
         .stdin(Stdio::piped())
@@ -38,7 +73,6 @@ fn drudge(home: &Path, args: &[&str], stdin: &str) -> Ran {
         .spawn()
         .unwrap();
     {
-        use std::io::Write as _;
         child
             .stdin
             .take()
@@ -69,12 +103,6 @@ fn marks(home: &Path) -> Vec<String> {
 fn queued(home: &Path, sid: &str) -> bool {
     home.join(format!(".cache/boring-distill/queue/{sid}.json"))
         .exists()
-}
-
-fn retry_attempts(home: &Path, sid: &str) -> Option<i64> {
-    let text =
-        std::fs::read_to_string(home.join(format!(".cache/boring-distill/{sid}.retry"))).ok()?;
-    text.lines().nth(1)?.parse().ok()
 }
 
 fn ko(n: usize) -> String {
@@ -154,100 +182,65 @@ fn write(home: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// A claude session still being written: the hook reads what is whole, queues nothing, writes no
-/// done marker, and says it will read again. The control: the same file with its last line whole.
-#[test]
-fn a_claude_session_cut_inside_a_character_is_read_again_and_not_queued() {
-    let tmp = home();
-    let path = write(tmp.path(), "t.jsonl", &with_torn_tail(&claude_rows(400)));
-    let ran = hook(tmp.path(), "distill", &path, "s1");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(
-        !queued(tmp.path(), "s1"),
-        "queued from a half read: {}",
-        ran.stderr
-    );
-    assert_eq!(retry_attempts(tmp.path(), "s1"), Some(1), "{}", ran.stderr);
-    assert!(ran.stderr.contains("read again"), "{}", ran.stderr);
-
-    let whole = write(tmp.path(), "w.jsonl", claude_rows(400).as_bytes());
-    let ran = hook(tmp.path(), "distill", &whole, "s2");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(queued(tmp.path(), "s2"), "{}", ran.stderr);
+fn aged(path: &Path, secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
 }
 
-/// The lost case: the half read is under 500 characters, so the hook used to call the session too
-/// short, write its done marker, and never look at it again.
-#[test]
-fn a_short_read_of_a_session_still_being_written_is_not_done() {
-    let tmp = home();
-    let path = write(tmp.path(), "t.jsonl", &with_torn_tail(&claude_rows(100)));
-    let ran = hook(tmp.path(), "distill", &path, "s1");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn no_retry_marker(home: &Path, sid: &str) {
+    let names = marks(home);
     assert!(
-        !marks(tmp.path()).contains(&"s1.ts".to_owned()),
-        "done after a half read: {:?} {}",
-        marks(tmp.path()),
-        ran.stderr
+        !names
+            .iter()
+            .any(|n| n.starts_with(sid) && (n.ends_with(".retry") || n.ends_with(".dead"))),
+        "a cut line spent a try: {names:?}"
     );
-    assert_eq!(retry_attempts(tmp.path(), "s1"), Some(1));
 }
 
-/// A tail that stays cut is not read again for ever: four deferrals later the next read takes the
-/// tail as final, counts the line as unreadable, and goes on as it always did.
+/// An end hook has one chance: it drops the cut fragment, counts it as an unreadable line, queues
+/// what is whole, and spends no try. Run five times, it still has none to spend.
 #[test]
-fn a_tail_that_stays_cut_is_taken_as_final_on_the_fifth_read() {
+fn a_claude_end_hook_drops_only_the_cut_fragment_and_costs_no_try() {
     let tmp = home();
     let path = write(tmp.path(), "t.jsonl", &with_torn_tail(&claude_rows(400)));
-    for _ in 0..4 {
-        hook(tmp.path(), "distill", &path, "s1");
+    for round in 0..5 {
+        let ran = hook(tmp.path(), "distill", &path, "s1");
+        assert_eq!(ran.code, 0, "round {round}: {}", ran.stderr);
+        assert!(queued(tmp.path(), "s1"), "round {round}: {}", ran.stderr);
+        assert!(
+            ran.stderr.contains("skipped 1 unreadable"),
+            "the fragment is counted: {}",
+            ran.stderr
+        );
+        no_retry_marker(tmp.path(), "s1");
     }
-    assert_eq!(retry_attempts(tmp.path(), "s1"), Some(4));
-    assert!(!queued(tmp.path(), "s1"));
-    let ran = hook(tmp.path(), "distill", &path, "s1");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(queued(tmp.path(), "s1"), "{}", ran.stderr);
-    assert!(
-        ran.stderr.contains("skipped 1 unreadable"),
-        "the cut line is counted: {}",
-        ran.stderr
-    );
 }
 
-/// A launcher that asked for no markers (`--now`) gets the deferral and no marker.
+/// The same for Codex.
 #[test]
-fn a_run_that_writes_no_markers_defers_without_one() {
+fn a_codex_end_hook_drops_only_the_cut_fragment_and_costs_no_try() {
     let tmp = home();
-    let path = write(tmp.path(), "t.jsonl", &with_torn_tail(&claude_rows(400)));
-    let stdin = json!({"transcript_path": path, "cwd": "", "session_id": "s1",
-                       "hook_event_name": "SessionEnd"})
-    .to_string();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_drudge"));
-    cmd.args(["hook", "distill"])
-        .env_clear()
-        .env("HOME", tmp.path())
-        .env("BORING_DOOR_URL", "http://127.0.0.1:9")
-        .env("BORING_EVENT_LOG", tmp.path().join("events.ndjson"))
-        .env("BORING_EVENT_SINK", "spool")
-        .env("BORING_CONFIG", tmp.path().join("none.json"))
-        .env("BORING_DISTILL_NO_MARK", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    {
-        use std::io::Write as _;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+    let mut bytes = codex_rows(400).into_bytes();
+    bytes.extend_from_slice(r#"{"type": "response_item", "payload": {"text": "다"#.as_bytes());
+    bytes.extend_from_slice(&half_a_character());
+    let path = write(tmp.path(), ".codex/sessions/c.jsonl", &bytes);
+    for round in 0..5 {
+        let ran = hook(tmp.path(), "codex-distill", &path, "c1");
+        assert_eq!(ran.code, 0, "round {round}: {}", ran.stderr);
+        assert!(queued(tmp.path(), "codex-c1"), "{}", ran.stderr);
+        assert!(
+            ran.stderr.contains("skipped 1 unreadable"),
+            "{}",
+            ran.stderr
+        );
+        no_retry_marker(tmp.path(), "codex-c1");
     }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(!queued(tmp.path(), "s1"));
-    assert_eq!(marks(tmp.path()), Vec::<String>::new());
 }
 
 /// A cut in the middle of the file is one unreadable line, as before: counted, and the rest is read.
@@ -270,40 +263,53 @@ fn a_cut_line_in_the_middle_is_still_counted_and_stepped_over() {
         "{}",
         ran.stderr
     );
-    assert_eq!(retry_attempts(tmp.path(), "s1"), None);
+    no_retry_marker(tmp.path(), "s1");
 }
 
+/// The Claude collector with a cut last line: written to a moment ago, it is a session still being
+/// written and is left alone without a trace; older than the stable age, the cut is final and only
+/// the fragment goes. In neither case is a try spent or a done marker touched.
 #[test]
-fn a_codex_session_cut_inside_a_character_is_read_again_and_not_queued() {
+fn the_claude_collector_waits_for_a_file_being_written_and_never_spends_a_try() {
+    let door = healthy_door();
     let tmp = home();
-    let mut bytes = codex_rows(100).into_bytes();
-    bytes.extend_from_slice(r#"{"type": "response_item", "payload": {"text": "다"#.as_bytes());
-    bytes.extend_from_slice(&half_a_character());
-    let path = write(tmp.path(), ".codex/sessions/c.jsonl", &bytes);
-    let ran = hook(tmp.path(), "codex-distill", &path, "c1");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(
-        !marks(tmp.path()).contains(&"codex-c1.ts".to_owned()),
-        "{:?}",
-        marks(tmp.path())
+    let fresh = write(
+        tmp.path(),
+        ".claude/projects/-a/fresh.jsonl",
+        &with_torn_tail(&claude_rows(4000)),
     );
-    assert!(!queued(tmp.path(), "codex-c1"));
-    assert_eq!(
-        retry_attempts(tmp.path(), "codex-c1"),
-        Some(1),
+    aged(&fresh, 5);
+    let old = write(
+        tmp.path(),
+        ".claude/projects/-a/old.jsonl",
+        &with_torn_tail(&claude_rows(4000)),
+    );
+    aged(&old, 7200);
+    // A session already done keeps its marker whatever the scan finds in the other files.
+    let done = write(
+        tmp.path(),
+        ".cache/boring-distill/finished.ts",
+        b"1700000000.0",
+    );
+    let ran = drudge_at(tmp.path(), &["collect", "claude"], "", &door);
+    assert_eq!(ran.code, 0, "{} {}", ran.stdout, ran.stderr);
+    assert!(
+        !queued(tmp.path(), "fresh"),
+        "a file being written was queued: {} {}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert!(ran.stdout.contains("waiting"), "{}", ran.stdout);
+    assert!(queued(tmp.path(), "old"), "{} {}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stderr.contains("skipped 1 unreadable"),
         "{}",
         ran.stderr
     );
-
-    // The control: whole, and long enough, it is queued.
-    let whole = write(
-        tmp.path(),
-        ".codex/sessions/w.jsonl",
-        codex_rows(400).as_bytes(),
-    );
-    let ran = hook(tmp.path(), "codex-distill", &whole, "c2");
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(queued(tmp.path(), "codex-c2"), "{}", ran.stderr);
+    no_retry_marker(tmp.path(), "fresh");
+    no_retry_marker(tmp.path(), "old");
+    assert!(done.exists());
+    assert!(!marks(tmp.path()).iter().any(|n| n.starts_with("fresh")));
 }
 
 /// `~/.codex` is a link to nowhere: Codex is there and cannot be read, which is red under

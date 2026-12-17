@@ -8,7 +8,7 @@ use super::mirror::{agent_for_dir, source_dirs};
 use super::queue_files::{drain, is_queued};
 use crate::hook::collect::{glob_jsonl_one_down, mtime_of, now, session_id_of, size_of};
 use crate::hook::queue::{self, QueueItem};
-use crate::hook::{Crash, Env, Outcome, collect_claude, distill, markers, repo_table, transcript};
+use crate::hook::{Crash, Env, Outcome, collect_claude, markers, repo_table, transcript};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -167,10 +167,14 @@ fn prepare(
 ) -> Result<Option<Prepared>, Crash> {
     let path_text = path.to_string_lossy();
     let read = transcript::extract(&path_text, &knobs.format, env)?;
-    let tag = format!("ingest-worker {sid}");
-    let Some(read) = distill::settle_torn_tail(env, sid, &tag, read, out)? else {
+    // Asked after the read, so a write that landed during it is seen: this time it is left alone
+    // and leaves no trace. A cut that has stayed is final and is counted below as one bad line.
+    if transcript::still_being_written(path, knobs.collect.stable_age_seconds) {
+        out.warn(&format!(
+            "[ingest-worker] {sid}: still being written (ends inside a character); left for a later tick"
+        ));
         return Ok(None);
-    };
+    }
     if read.skipped_lines > 0 {
         out.warn(&format!(
             "[ingest-worker] {sid}: skipped {} unreadable transcript line(s)",
@@ -292,5 +296,62 @@ pub async fn log_idle(env: &Env, scan: Scan, out: &mut Outcome) {
             out,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn knobs(home: &Path) -> Knobs {
+        let env = Env::from_pairs(&[("HOME", home.to_str().unwrap())]);
+        let mut k = Knobs::load(&env, &mut String::new()).unwrap();
+        k.collect.stable_age_seconds = 100.0;
+        k
+    }
+
+    fn cut_transcript(home: &Path, age_secs: u64) -> std::path::PathBuf {
+        let path = home.join("t.jsonl");
+        let mut bytes = br#"{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"hello"}}"#.to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"a":""#);
+        bytes.extend_from_slice(&"나".as_bytes()[..2]);
+        std::fs::write(&path, bytes).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        path
+    }
+
+    /// A cut last line in a file written to a moment ago is a write still in flight: skipped this
+    /// time with one line and no trace. Once the file has been quiet for the stable age the cut is
+    /// final: only the fragment is dropped and counted, and the session is read.
+    #[test]
+    fn a_cut_last_line_waits_while_it_is_fresh_and_costs_one_line_when_it_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = Env::from_pairs(&[("HOME", home.to_str().unwrap())]);
+        let k = knobs(home);
+
+        let fresh = cut_transcript(home, 5);
+        let mut out = Outcome::default();
+        assert!(prepare(&env, &k, "s", &fresh, &mut out).unwrap().is_none());
+        assert!(out.stderr.contains("still being written"), "{}", out.stderr);
+        assert!(!home.join(".cache").exists(), "no trace: nothing written");
+
+        let old = cut_transcript(home, 7200);
+        let mut out = Outcome::default();
+        let prepared = prepare(&env, &k, "s", &old, &mut out).unwrap().unwrap();
+        assert!(prepared.text.contains("hello"));
+        assert!(
+            out.stderr.contains("skipped 1 unreadable transcript line"),
+            "{}",
+            out.stderr
+        );
     }
 }

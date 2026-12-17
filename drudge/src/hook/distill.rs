@@ -85,29 +85,6 @@ pub(super) fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
     markers::mark_done(env, session_id, None)
 }
 
-/// A read whose last line stops inside a character is a session still being written: it is read
-/// again later (`None`, nothing queued, no done marker) until the cut has stayed for four tries,
-/// then it is taken as final and counted as an unreadable line.
-pub(crate) fn settle_torn_tail(
-    env: &Env,
-    session_id: &str,
-    tag: &str,
-    mut read: transcript::Read,
-    out: &mut Outcome,
-) -> Result<Option<transcript::Read>, Crash> {
-    if !read.torn_tail {
-        return Ok(Some(read));
-    }
-    if markers::defer_torn_tail(env, session_id, out)? {
-        out.warn(&format!(
-            "[{tag}] transcript ends inside a character (still being written); read again later"
-        ));
-        return Ok(None);
-    }
-    read.skipped_lines += 1;
-    Ok(Some(read))
-}
-
 /// `distill_core.is_automated_run` — the first `[user]` turn opens like a tool driving itself.
 fn is_automated_run(text: &str) -> bool {
     for line in super::pyfmt::splitlines(text) {
@@ -252,9 +229,6 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
     let read = match transcript::extract(transcript_path, &known.format, env) {
         Ok(read) => read,
         Err(crash) => return unreadable(env, session_id, &crash, out),
-    };
-    let Some(read) = settle_torn_tail(env, session_id, "omb-distill", read, out)? else {
-        return Ok(0);
     };
     if read.skipped_lines > 0 {
         out.warn(&format!(

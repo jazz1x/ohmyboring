@@ -13,9 +13,30 @@ pub fn is_queued(env: &Env, session_id: &str) -> bool {
 
 /// `distill_queue._parse` on a file: `None` for a file that cannot be read, is not UTF-8, or is not
 /// an item.
+/// An item with no `enqueued_at` is not one either: Python stamps it with the time of each read, so
+/// it would sort last for ever, never equal itself, and fill the room of every tick.
 fn read_item(path: &Path) -> Option<QueueItem> {
     let bytes = std::fs::read(path).ok()?;
-    parse_item(&String::from_utf8(bytes).ok()?)
+    let text = String::from_utf8(bytes).ok()?;
+    let has_time = serde_json::from_str::<serde_json::Value>(&text)
+        .is_ok_and(|v| v.get("enqueued_at").is_some_and(|t| !t.is_null()));
+    if !has_time {
+        return None;
+    }
+    parse_item(&text)
+}
+
+/// `<name>.bad`, or the first `<name>.bad.<n>` nobody has taken: a file set aside never overwrites
+/// one set aside before.
+fn bad_name(dir: &Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("{name}.bad"));
+    if !first.exists() {
+        return first;
+    }
+    (1..1_000_000)
+        .map(|n| dir.join(format!("{name}.bad.{n}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
 }
 
 /// `distill_queue.drain(limit)` — the queued sessions, oldest first. A file nothing can read is set
@@ -42,9 +63,11 @@ pub fn drain(env: &Env, limit: Option<usize>, out: &mut Outcome) -> Result<Vec<Q
             items.push(item);
             continue;
         }
-        match std::fs::rename(&path, dir.join(format!("{name}.bad"))) {
+        let aside = bad_name(&dir, &name);
+        match std::fs::rename(&path, &aside) {
             Ok(()) => out.warn(&format!(
-                "[distill-queue] unreadable queue file set aside: {name}.bad"
+                "[distill-queue] unreadable queue file set aside: {}",
+                aside.file_name().unwrap_or_default().to_string_lossy()
             )),
             Err(e) => out.warn(&format!(
                 "[distill-queue] unreadable queue file {name} could not be set aside: {e}"

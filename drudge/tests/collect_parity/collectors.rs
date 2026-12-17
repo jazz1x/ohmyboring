@@ -1279,7 +1279,7 @@ async fn a_session_that_cannot_be_read_steps_aside() {
 /// the end of it. Only a file that cannot be read at all is a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_character_costs_one_line_not_the_session() {
-    let scene = codex("cut_character").file(session_bytes("cut", 4000.0, &[0xEA, 0xB0, b'\n']));
+    let scene = codex("cut_character").file(session_bytes("cut", 4000.0, &[0xEA, 0xB0]));
     let (py, rs) = pair(scene).await;
     assert_eq!(py.code, 1, "{:?}", py.stderr);
     assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
@@ -1294,30 +1294,6 @@ async fn a_cut_character_costs_one_line_not_the_session() {
         rs.stderr
     );
     assert!(!rs.files.contains_key("codex-cut.retry") && !rs.files.contains_key("codex-cut.dead"));
-}
-
-/// The same cut at the very end, with no line end after it, is a write that has not finished (C-PORT-S8-2b
-/// B5): the session is not queued and not done, it is retried, and the batch goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_character_cut_at_the_very_end_is_read_again() {
-    let scene = codex("cut_character_end").file(session_bytes("cut", 4000.0, &[0xEA, 0xB0]));
-    let (py, rs) = pair(scene).await;
-    assert_eq!(py.code, 1, "{:?}", py.stderr);
-    assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
-    assert!(
-        !queued(&rs, "codex-cut") && !rs.files.contains_key("codex-cut.ts"),
-        "{:?}",
-        rs.files.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        rs.files["codex-cut.retry"]
-            .as_str()
-            .unwrap()
-            .ends_with("\n1"),
-        "{:?}",
-        rs.files
-    );
-    assert!(rs.stderr.contains("read again later"), "{:?}", rs.stderr);
 }
 
 /// The same for a Claude session: no permission is a retry mark and the next session goes on;

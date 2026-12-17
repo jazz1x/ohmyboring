@@ -116,10 +116,21 @@ fn lay_out(work: &Path, name: &str, side: &str, files: &[Entry]) -> PathBuf {
     home
 }
 
+/// The closed port: nothing listens there, so a scene that forgets to say where its door, events
+/// or model are can never reach the real 7700, 7710 or 11434.
+const CLOSED: &str = "http://127.0.0.1:9";
+
 fn base_env(home: &Path) -> Vec<(String, String)> {
     vec![
         ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
         ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
+        ("BORING_DOOR_URL".to_owned(), CLOSED.to_owned()),
+        (
+            "BORING_EVENT_SINK_URL".to_owned(),
+            format!("{CLOSED}/events"),
+        ),
+        ("BORING_DISTILL_BASE_URL".to_owned(), format!("{CLOSED}/v1")),
+        ("BORING_LLM_BASE_URL".to_owned(), format!("{CLOSED}/v1")),
         ("BORING_EVENT_SINK".to_owned(), "spool".to_owned()),
         (
             "BORING_EVENT_LOG".to_owned(),
@@ -176,6 +187,10 @@ fn left(home: &Path) -> Value {
                 continue;
             }
             let rel = p.strip_prefix(&dir).unwrap().to_str().unwrap().to_owned();
+            // Python has no tick lock; the file the flock lives on stays after the tick, empty.
+            if rel == "ingest-worker.lock" {
+                continue;
+            }
             let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
             let shown = if rel.starts_with("queue/") {
                 let mut item: Value = serde_json::from_str(&text).unwrap();
@@ -722,6 +737,7 @@ pub async fn run_faults() {
     })
     .await;
     assert_ne!(py.code, 0, "{:?}", py.stderr);
+    died_of(&py, "FileNotFoundError");
     assert_eq!(rs.code, 0, "{:?}", rs.stderr);
     let files = rs.left["files"].as_object().unwrap();
     assert!(files.contains_key("queue/before.json") && files.contains_key("queue/after.json"));
@@ -747,6 +763,7 @@ pub async fn run_faults() {
         .mode = Some(0o000);
     let (py, rs) = both(work.path(), &locked, |_| {}).await;
     assert_ne!(py.code, 0, "{:?}", py.stderr);
+    died_of(&py, "PermissionError");
     assert_eq!(rs.code, 0, "{:?}", rs.stderr);
     let files = rs.left["files"].as_object().unwrap();
     assert!(files.contains_key("locked.retry"), "{files:?}");
@@ -779,7 +796,8 @@ pub async fn run_faults() {
             .any(|e| e["status"] == "dead")
     );
 
-    // A session still being written, cut inside a character: not done, not queued, read again.
+    // A session cut inside a character at its very end, no longer being written to: only the
+    // fragment goes. It is queued, counted as one unreadable line, and spends no try.
     let mut cut = transcript(2, 200, "/nowhere/app", true);
     let tail = &"나".as_bytes()[..2];
     cut.extend_from_slice(b"{\"a\": \"");
@@ -788,15 +806,39 @@ pub async fn run_faults() {
         "a_session_cut_inside_a_character",
         vec![at(".claude/projects/-a/cut.jsonl", &cut, fresh)],
     );
-    let (_, rs) = both(work.path(), &torn, |_| {}).await;
+    let (py, rs) = both(work.path(), &torn, |_| {}).await;
     assert_eq!(rs.code, 0, "{:?}", rs.stderr);
     let files = rs.left["files"].as_object().unwrap();
     assert!(
-        files.contains_key("cut.retry") && !files.contains_key("cut.ts"),
+        files.contains_key("queue/cut.json")
+            && !files.contains_key("cut.retry")
+            && !files.contains_key("cut.ts"),
         "{files:?}"
     );
-    assert!(!files.contains_key("queue/cut.json"), "{files:?}");
+    assert!(
+        rs.stderr
+            .iter()
+            .any(|l| l.contains("skipped 1 unreadable transcript line")),
+        "{:?}",
+        rs.stderr
+    );
+    // Python died of the half character, not of a missing module.
+    died_of(&py, "UnicodeDecodeError");
     eprintln!("PASS 4 fault scenes: Python dies or loses the session, the worker does not");
+}
+
+/// Python's run ended in `error` and in nothing else: a missing module would also be a non-zero
+/// exit, and then the scene would prove nothing about the worker.
+fn died_of(py: &Ran, error: &str) {
+    let said = py.stderr.join("\n");
+    assert!(
+        !said.contains("ModuleNotFoundError") && !said.contains("ImportError"),
+        "python could not even start: {said}"
+    );
+    assert!(
+        said.contains(error),
+        "python did not die of {error}: {said}"
+    );
 }
 
 async fn both(work: &Path, s: &Scene, prepare: impl Fn(&Path)) -> (Ran, Ran) {

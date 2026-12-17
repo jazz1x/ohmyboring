@@ -165,7 +165,7 @@ fn lock_path(view: &Env) -> PathBuf {
 }
 
 /// `platform.node()`.
-pub(crate) fn node_name() -> String {
+fn node_name() -> String {
     std::process::Command::new("uname")
         .arg("-n")
         .output()
@@ -174,7 +174,7 @@ pub(crate) fn node_name() -> String {
 }
 
 /// `_pid_alive` — `kill(pid, 0)`: a process that is there but not ours still counts.
-pub(crate) fn pid_alive(pid: i64) -> bool {
+fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return true;
     }

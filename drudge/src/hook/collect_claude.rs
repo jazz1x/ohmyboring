@@ -12,7 +12,7 @@ use super::collect::{
     Settings, event, first_lines, flush_live, glob_jsonl_one_down, head, limit, mtime_of,
     new_run_id, now, run_fields, say, session_id_of, size_of, write_door_closed,
 };
-use super::{Crash, Env, Outcome, distill, markers, pyfmt};
+use super::{Crash, Env, Outcome, distill, markers, pyfmt, transcript};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -419,6 +419,7 @@ async fn main(
         env.clone()
     };
     let (mut done, mut failed, mut timed_out) = (0usize, 0usize, 0usize);
+    let mut waiting = 0usize;
     for tp in batch {
         // The encoded folder name is for the log label only.
         let proj = tp
@@ -427,6 +428,14 @@ async fn main(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let sid = session_id_of(tp);
+        if transcript::still_being_written(tp, settings.stable_age_seconds) {
+            waiting += 1;
+            say(
+                out,
+                &format!("[{label}] waiting (still being written)  {proj}"),
+            );
+            continue;
+        }
         // The real cwd from the transcript, not the mangled folder name, so a backfilled note
         // gets the right repo and origin.
         let payload = json!({
@@ -473,7 +482,11 @@ async fn main(
             todo.len() - done
         ),
     );
-    let status = if done == batch.len() { "ok" } else { "failed" };
+    let status = if done + waiting == batch.len() {
+        "ok"
+    } else {
+        "failed"
+    };
     let fields = vec![
         ("run_id", json!(run_id)),
         ("agent", json!("claude-code")),

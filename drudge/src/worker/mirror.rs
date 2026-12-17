@@ -5,29 +5,27 @@
 use crate::hook::collect_claude;
 use crate::hook::{Crash, Env};
 
-/// Where the markers, the queue and the repo table live inside the container.
-const CONTAINER_MARK_DIR: &str = "/host/.cache/boring-distill";
-
-/// The environment the worker reads and writes its markers through (`markers.set_mark_dir`, which
-/// Python calls only inside the container).
+/// The environment the worker reads and writes its markers, queue and repo table through
+/// (`markers.set_mark_dir`, which Python calls only inside the container): under the host mount,
+/// where the host's hooks keep them.
 #[must_use]
 pub fn view_of(env: &Env) -> Env {
     if env.in_container() {
-        env.with_mark_dir(CONTAINER_MARK_DIR)
+        env.with_mark_dir(&format!("{}/.cache/boring-distill", env.host_mount()))
     } else {
         env.clone()
     }
 }
 
-/// `_source_dirs()`'s rewrite: a path under the home becomes the same path under `/host`, the home
-/// itself becomes `/host`, anything else stays.
+/// `_source_dirs()`'s rewrite: a path under the home becomes the same path under the host mount,
+/// the home itself becomes the mount, anything else stays.
 #[must_use]
-pub fn mirrored(home: &str, dir: &str) -> String {
+pub fn mirrored(mount: &str, home: &str, dir: &str) -> String {
     if let Some(rest) = dir.strip_prefix(&format!("{home}/")) {
-        return format!("/host/{rest}");
+        return format!("{mount}/{rest}");
     }
     if dir == home {
-        return "/host".to_owned();
+        return mount.to_owned();
     }
     dir.to_owned()
 }
@@ -42,8 +40,8 @@ pub fn source_dirs(env: &Env, stderr: &mut String) -> Result<Vec<String>, Crash>
     if !env.in_container() {
         return Ok(dirs);
     }
-    let home = env.home();
-    Ok(dirs.iter().map(|d| mirrored(&home, d)).collect())
+    let (mount, home) = (env.host_mount(), env.home());
+    Ok(dirs.iter().map(|d| mirrored(&mount, &home, d)).collect())
 }
 
 /// `_agent_for_dir` — the agent id a session folder says by its path. A session file carries no
@@ -66,14 +64,12 @@ mod tests {
 
     #[test]
     fn a_path_under_the_home_moves_to_the_host_mirror() {
-        assert_eq!(
-            mirrored("/root", "/root/.claude/projects"),
-            "/host/.claude/projects"
-        );
-        assert_eq!(mirrored("/root", "/root"), "/host");
+        let m = |dir| mirrored("/host", "/root", dir);
+        assert_eq!(m("/root/.claude/projects"), "/host/.claude/projects");
+        assert_eq!(m("/root"), "/host");
         // `/root` is not a parent of `/rootfs`.
-        assert_eq!(mirrored("/root", "/rootfs/x"), "/rootfs/x");
-        assert_eq!(mirrored("/root", "/data/sessions"), "/data/sessions");
+        assert_eq!(m("/rootfs/x"), "/rootfs/x");
+        assert_eq!(m("/data/sessions"), "/data/sessions");
     }
 
     #[test]

@@ -29,7 +29,8 @@ pub async fn tick(env: &Env, drain_only: bool, out: &mut Outcome) -> i32 {
         out.warn(&format!("[ingest-worker] crashed: {e}"));
         return 1;
     }
-    let held = match lock::acquire(env, out) {
+    // Held until the function returns; the kernel lets go of it when the process ends.
+    let _held = match lock::acquire(env) {
         Ok(Ok(held)) => held,
         Ok(Err(reason)) => {
             out.warn(&format!("[ingest-worker] {reason}; nothing done this tick"));
@@ -48,18 +49,10 @@ pub async fn tick(env: &Env, drain_only: bool, out: &mut Outcome) -> i32 {
             return 1;
         }
     };
-    let code = locked_tick(env, &knobs, &held, drain_only, out).await;
-    held.release();
-    code
+    locked_tick(env, &knobs, drain_only, out).await
 }
 
-async fn locked_tick(
-    env: &Env,
-    knobs: &knobs::Knobs,
-    held: &lock::Tick,
-    drain_only: bool,
-    out: &mut Outcome,
-) -> i32 {
+async fn locked_tick(env: &Env, knobs: &knobs::Knobs, drain_only: bool, out: &mut Outcome) -> i32 {
     let scan = if drain_only {
         None
     } else {
@@ -71,7 +64,7 @@ async fn locked_tick(
             }
         }
     };
-    if let Err(crash) = drain::run(env, knobs, held, out).await {
+    if let Err(crash) = drain::run(env, knobs, out).await {
         out.warn(&format!("[ingest-worker] crashed: {crash}"));
         return 1;
     }

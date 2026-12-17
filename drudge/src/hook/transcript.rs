@@ -22,10 +22,6 @@ use std::sync::LazyLock;
 pub struct Read {
     pub text: String,
     pub skipped_lines: usize,
-    /// The file ends inside a character: a line still being written. It is left out of `text` and
-    /// not in `skipped_lines`; a caller that marks the session finished must read it again later
-    /// instead (see `distill::settle_torn_tail`).
-    pub torn_tail: bool,
 }
 
 /// `datetime.fromisoformat(text).timestamp()` — a stamp without an offset is local time, as in
@@ -275,16 +271,52 @@ pub(crate) fn read_lines(path: &str) -> Result<Lines, Crash> {
     Ok(Lines {
         reader: std::io::BufReader::new(file),
         pending: std::collections::VecDeque::new(),
-        torn_tail: false,
     })
+}
+
+/// The file stops inside a character — its last bytes are the start of a multi-byte one — and was
+/// written to within the last `stable_age` seconds: a line still being written. A scanner that sees
+/// it leaves the session alone this time and writes nothing; a cut that has stayed longer than the
+/// stable age is final, and is only one unreadable line. Asked after the read, so a write that
+/// landed during it is seen.
+#[must_use]
+pub fn still_being_written(path: &std::path::Path, stable_age: f64) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let recent = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|t| t.as_secs_f64() > crate::hook::collect::now() - stable_age)
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    let take = len.min(4);
+    let mut tail = vec![0u8; usize::try_from(take).unwrap_or(0)];
+    if file.seek(SeekFrom::Start(len - take)).is_err() || file.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    // The last byte that starts a character, and how many bytes that character needs.
+    let Some(from) = tail.iter().rposition(|b| b & 0xC0 != 0x80) else {
+        return false;
+    };
+    let need = match tail[from] {
+        b if b >= 0xF0 => 4,
+        b if b >= 0xE0 => 3,
+        b if b >= 0xC0 => 2,
+        _ => 1,
+    };
+    tail.len() - from < need && recent(path)
 }
 
 /// The lines of a transcript, one read at a time; see [`read_lines`].
 pub(crate) struct Lines {
     reader: std::io::BufReader<std::fs::File>,
     pending: std::collections::VecDeque<String>,
-    /// The last line of the file stopped inside a character. Known once the iterator has ended.
-    pub(crate) torn_tail: bool,
 }
 
 impl Iterator for Lines {
@@ -303,14 +335,8 @@ impl Iterator for Lines {
                 Err(e) => return Some(Err(Crash(format!("OSError: {e}")))),
             }
             // A chunk ends at `\n`, which is ASCII, so no character is ever cut in two.
-            let ended = matches!(chunk.last(), Some(b'\n' | b'\r'));
             match String::from_utf8(chunk) {
                 Ok(text) => self.pending.extend(crate::ledger_probe::file_lines(&text)),
-                // The end of the file, inside a character and with nothing wrong before it: a
-                // write that has not finished. Not a line yet, and not an unreadable one.
-                Err(e) if !ended && e.utf8_error().error_len().is_none() => {
-                    self.torn_tail = true;
-                }
                 // One line that is not UTF-8 (a character cut by a crash, a half-written tail) is
                 // one unreadable line: it reads as a row that is not JSON, so it is skipped and
                 // counted like any other. Python's text mode raises on it and loses the whole
@@ -521,8 +547,7 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     let cap = tool_arg_chars(env, "CLAUDE_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
-    let mut lines = read_lines(path)?;
-    for line in lines.by_ref() {
+    for line in read_lines(path)? {
         let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
@@ -556,7 +581,6 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     Ok(Read {
         text: out.join("\n"),
         skipped_lines,
-        torn_tail: lines.torn_tail,
     })
 }
 
@@ -768,8 +792,7 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     let cap = tool_arg_chars(env, "CODEX_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
-    let mut lines = read_lines(path)?;
-    for line in lines.by_ref() {
+    for line in read_lines(path)? {
         let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
@@ -851,7 +874,6 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     Ok(Read {
         text: out.join("\n"),
         skipped_lines,
-        torn_tail: lines.torn_tail,
     })
 }
 
@@ -943,40 +965,40 @@ mod tests {
         }
     }
 
-    /// A last line that stops inside a character is a write that has not finished: not a row, not
-    /// an unreadable line, and the reader says so. A bad byte anywhere else is an unreadable line.
+    /// A file that stops inside a character and was written to a moment ago is still being written;
+    /// the same bytes older than the stable age, or a whole file, are not.
     #[test]
-    fn a_last_line_cut_inside_a_character_is_flagged_and_not_counted() {
-        let user = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
+    fn a_file_cut_inside_a_character_a_moment_ago_is_still_being_written() {
         let half = &"나".as_bytes()[..2];
         let dir = tempfile::tempdir().unwrap();
-        let env = Env::from_pairs(&[]);
-        let read = |name: &str, bytes: Vec<u8>| {
+        let put = |name: &str, bytes: &[u8], age: u64| {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            extract_claude(path.to_str().unwrap(), None, &env).unwrap()
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
         };
-        let tail = [format!("{user}\n").as_bytes(), b"{\"a\": \"", half].concat();
-        let cut = read("cut.jsonl", tail);
-        assert!(cut.torn_tail);
-        assert_eq!((cut.text.as_str(), cut.skipped_lines), ("[user] hello", 0));
-        // The same bytes in the middle of the file are one unreadable line, as before.
-        let middle = read(
-            "middle.jsonl",
-            [format!("{user}\n").as_bytes(), half, b"\n", user.as_bytes()].concat(),
-        );
-        assert!(!middle.torn_tail);
-        assert_eq!(middle.skipped_lines, 1);
-        // A last line with a bad byte before the cut is not a cut line: it is unreadable.
-        let bad = read(
-            "bad.jsonl",
-            [format!("{user}\n").as_bytes(), b"\xff{", half].concat(),
-        );
-        assert!(!bad.torn_tail);
-        assert_eq!(bad.skipped_lines, 1);
-        // A whole file, with or without its last line end, is not cut.
-        assert!(!read("whole.jsonl", user.as_bytes().to_vec()).torn_tail);
-        assert!(!read("whole_nl.jsonl", format!("{user}\n").into_bytes()).torn_tail);
+        let cut = [b"{\"a\": \"".as_slice(), half].concat();
+        assert!(still_being_written(&put("cut", &cut, 5), 1800.0));
+        assert!(!still_being_written(&put("old", &cut, 5000), 1800.0));
+        assert!(!still_being_written(
+            &put("whole", "{\"a\": \"나\"}".as_bytes(), 5),
+            1800.0
+        ));
+        assert!(!still_being_written(
+            &put("ends", &[cut.as_slice(), b"\n"].concat(), 5),
+            1800.0
+        ));
+        assert!(!still_being_written(&put("empty", b"", 5), 1800.0));
+        let one = [b"x".as_slice(), &"나".as_bytes()[..1]].concat();
+        assert!(still_being_written(&put("one", &one, 5), 1800.0));
+        let three = [b"x".as_slice(), &"😀".as_bytes()[..3]].concat();
+        assert!(still_being_written(&put("three", &three, 5), 1800.0));
     }
 
     #[test]
