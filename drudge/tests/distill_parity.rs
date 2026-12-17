@@ -33,6 +33,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "distill_parity/pure_scenes.rs"]
+mod pure_scenes;
+
+#[test]
+fn pure_scenes_match_the_python_modules() {
+    pure_scenes::compare_all();
+}
+
 /// Where the real door, engine and Ollama live; no fake may sit on one of these.
 const REAL_PORTS: [u16; 3] = [7700, 7710, 11434];
 /// The discard port: nothing listens there, so a connection to it is refused.

@@ -20,7 +20,7 @@ const ALLOWED_RESOLUTIONS: [&str; 4] = ["compact", "standard", "evidence", "fore
 
 /// `distill_settings.distill_resolution` — `BORING_DISTILL_RESOLUTION`, `evidence` when unset or
 /// not one of the four levels (and then saying so).
-fn resolution(env: &Env, out: &mut Outcome) -> String {
+pub(crate) fn resolution(env: &Env, out: &mut Outcome) -> String {
     let raw = env.get("BORING_DISTILL_RESOLUTION");
     let wanted = raw.filter(|r| !r.is_empty()).unwrap_or("evidence");
     let level = strip(wanted).to_lowercase();
