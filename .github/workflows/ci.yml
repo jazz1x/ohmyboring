@@ -155,7 +155,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: install the declared Python dependency (parity suites)
         run: |
-          uv sync --locked --extra memory
+          uv sync --locked --extra memory --extra distill
           uv pip install --quiet -r requirements.txt -r requirements-dev.txt
       - name: DB suites (guard-db.sh)
         env:
