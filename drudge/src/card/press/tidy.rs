@@ -192,12 +192,9 @@ fn old_files(dir: &Path, ours: fn(&str) -> bool, age: Duration, now: SystemTime)
 
 /// Remove `path` unless a press holds its lock right now.
 fn remove_unheld(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+    let Ok(Locked::Got(file)) = lock_path(path, false) else {
         return false;
     };
-    if file.try_lock().is_err() {
-        return false;
-    }
     let removed = std::fs::remove_file(path).is_ok();
     drop(file);
     removed
@@ -293,6 +290,52 @@ fn is_same_file(path: &Path, file: &File) -> bool {
     })
 }
 
+/// What [`lock_path`] found.
+pub enum Locked {
+    /// The file, locked, and still the one `path` names.
+    Got(File),
+    /// Another process holds it.
+    Held,
+    /// `path` names another file than the one that was opened (renamed or replaced meanwhile).
+    Moved,
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: what happens between the open and the lock (a file is swapped in).
+    pub static AFTER_OPEN: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Open `path` (made when `create`), lock it, and only then check that the path still names the
+/// file that was locked: a name can be given to another file between the open and the lock, and
+/// an inode number is reused at once on some file systems, so the check is on the name, after.
+pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(create)
+        .truncate(false)
+        .open(path)?;
+    #[cfg(test)]
+    AFTER_OPEN.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(path);
+        }
+    });
+    if file.try_lock().is_err() {
+        return Ok(Locked::Held);
+    }
+    Ok(if is_same_file(path, &file) {
+        Locked::Got(file)
+    } else {
+        Locked::Moved
+    })
+}
+
 /// Event files that no press holds and that are old enough to be a press that never ended: the
 /// press took the file's lock at its start and held it to its end, so a free lock on an old file
 /// is a press that was killed. Each comes back with its text and with the file still locked: the
@@ -302,11 +345,9 @@ pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String,
     old_files(&state.join("events"), is_event, UNFINISHED_AFTER, now)
         .into_iter()
         .filter_map(|path| {
-            let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-            file.try_lock().ok()?;
-            if !is_same_file(&path, &file) {
+            let Ok(Locked::Got(mut file)) = lock_path(&path, false) else {
                 return None;
-            }
+            };
             let mut text = String::new();
             let _ = file.read_to_string(&mut text);
             Some((path, text, file))
@@ -349,6 +390,38 @@ mod tests {
         assert!(unfinished_events(tmp.path(), now()).is_empty());
         drop(first);
         assert_eq!(unfinished_events(tmp.path(), now()).len(), 1);
+    }
+
+    /// Swap `path` for a new file the first time the hook is reached.
+    fn swap_once() {
+        let done = std::cell::Cell::new(false);
+        AFTER_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if !done.replace(true) {
+                    std::fs::remove_file(p).unwrap();
+                    std::fs::write(p, "other").unwrap();
+                }
+            }));
+        });
+    }
+
+    #[test]
+    fn a_path_that_changed_hands_between_the_open_and_the_lock_is_not_handed_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(&tmp.path().join("events"), &event_file(4242, 1), DAY);
+        swap_once();
+        let found = unfinished_events(tmp.path(), now());
+        assert!(
+            found.is_empty(),
+            "a file that was swapped out was handed out"
+        );
+        AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+        // and a claim being tidied: the new file is not removed under the old one's lock
+        let claim = put(&tmp.path().join("claims"), &press_claim("1.2", 0), DAY * 20);
+        swap_once();
+        assert_eq!(tidy(tmp.path(), now(), claim_keep(23.0)).removed, 0);
+        AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+        assert_eq!(std::fs::read_to_string(&claim).unwrap(), "other");
     }
 
     #[test]

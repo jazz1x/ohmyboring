@@ -16,7 +16,7 @@ use super::parse::{
     parse_comment_open, parse_comment_submit, parse_more, parse_press, parse_unclear,
     row_from_entries, sent_from_entries, session_name, unclear_fields,
 };
-use super::tidy::{DONE, OWN_DIR, SETTLED};
+use super::tidy::{DONE, Locked, OWN_DIR, SETTLED, lock_path};
 use super::types::{
     Delegated, Effect, Key, Lane, MorePress, Outcome as Mark, Press, Record, RepairResult, RowRef,
     fields,
@@ -35,7 +35,7 @@ use crate::slack;
 use crate::weekly::Clock;
 use futures_util::FutureExt as _;
 use std::fs::File;
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const TAG: &str = "boring-card";
@@ -84,27 +84,49 @@ fn identity(file: &File) -> Option<(u64, u64)> {
     file.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// What a claim file saved for the next press: the row as it was (pressable again) and the row as
-/// the press settles it.
+/// What a claim file says: the row to heal to, the row as settled, and whether the effects ran.
 #[derive(Default)]
 struct Saved {
     heal: Vec<J>,
     settled: Vec<J>,
+    /// A settled line is there: the effects ran, whatever the file is called.
+    ran: bool,
 }
 
+/// The one reading of a claim file. It is only ever appended to, a line at a time: each complete
+/// (newline-ended) line is `{"heal":[..]}` or `{"settled":[..]}`; the last of each kind counts and
+/// a half-written last line is not there.
 fn saved_of(path: &Path) -> Saved {
-    let list = |doc: &Py, key: &str| match doc.get(key) {
-        Ok(Some(Py::List(items))) => items.iter().map(Py::to_j).collect(),
-        _ => Vec::new(),
+    let mut saved = Saved::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return saved;
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| loads(&text).ok())
-        .map_or_else(Saved::default, |doc| Saved {
-            heal: list(&doc, "heal"),
-            settled: list(&doc, "settled"),
-        })
+    for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+        let Ok(doc) = loads(line) else { continue };
+        let list = |key: &str| match doc.get(key) {
+            Ok(Some(Py::List(items))) => Some(items.iter().map(Py::to_j).collect::<Vec<_>>()),
+            _ => None,
+        };
+        if let Some(rows) = list("heal") {
+            saved.heal = rows;
+        }
+        if let Some(rows) = list("settled") {
+            saved.settled = rows;
+            saved.ran = true;
+        }
+    }
+    saved
 }
+
+/// Test only: die like a kill at the named step of a claim's writes.
+#[cfg(feature = "test-knobs")]
+fn kill_at(step: &str) {
+    if std::env::var("PRESS_TEST_KILL_AT").is_ok_and(|s| s == step) {
+        std::process::abort();
+    }
+}
+#[cfg(not(feature = "test-knobs"))]
+fn kill_at(_step: &str) {}
 
 /// What `Claim::take` found.
 enum Taken {
@@ -115,47 +137,43 @@ enum Taken {
     Done {
         settled: bool,
         saved: Saved,
-        /// The device and inode of the `.done` file that was found: the claim this press saw.
+        /// The claim file that was found, and its device and inode: the claim this press saw.
+        at: PathBuf,
         seen: Option<(u64, u64)>,
     },
 }
 
-/// One claimed press: the lock stays held until the process ends, so a crash releases it. Where
-/// the press stands is the claim file's name — `X` (running or free), `X.done` (the effects ran),
-/// `X.settled` (and the row shows it). A rename needs no space on the disk, so a press that ran its
-/// effects is never run again whatever the disk says; the file's text (the rows to draw) is only a
-/// help for the next press.
+/// One claimed press, its lock held to the process's end. The file is only appended to, never cut:
+/// 1 heal line (start), 2 settled line (after the effects: it alone means "ran", whatever the
+/// name), 3 rename to `.done` (the net for a full disk), 4 rename to `.settled` (row drawn).
+/// No settled line is "not run"; a press that ends without its effects writes nothing more.
 struct Claim {
     file: File,
     path: PathBuf,
-    /// The effects ran (`done` was called).
-    finished: bool,
 }
 
 impl Claim {
     fn take(dir: &Path, name: &str) -> std::io::Result<Taken> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(name);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        if file.try_lock().is_err() {
-            return Ok(Taken::Busy);
-        }
+        // locked first, then the name is checked: a rename can slip in between
+        let mut tries = 0;
+        let file = loop {
+            match lock_path(&path, true)? {
+                Locked::Got(file) => break file,
+                Locked::Moved if tries < 3 => tries += 1,
+                Locked::Held | Locked::Moved => return Ok(Taken::Busy),
+            }
+        };
         // `.done` first: a row whose effects ran and that is not yet drawn settled still has a
         // line to draw, whatever else is lying beside it
         for (suffix, settled) in [(DONE, false), (SETTLED, true)] {
             let at = dir.join(format!("{name}{suffix}"));
             if at.exists() {
                 // a press still running holds the lock of the file it renamed
-                let opened = std::fs::OpenOptions::new().read(true).write(true).open(&at);
-                if opened.as_ref().is_ok_and(|f| f.try_lock().is_err()) {
+                let Ok(Locked::Got(found)) = lock_path(&at, false) else {
                     return Ok(Taken::Busy);
-                }
-                let seen = opened.ok().and_then(|f| identity(&f));
+                };
                 let saved = saved_of(&at);
                 if file.metadata().is_ok_and(|m| m.len() == 0) {
                     let _ = std::fs::remove_file(&path);
@@ -163,88 +181,107 @@ impl Claim {
                 return Ok(Taken::Done {
                     settled,
                     saved,
-                    seen,
+                    at,
+                    seen: identity(&found),
                 });
             }
         }
-        Ok(Taken::Fresh(Self {
-            file,
-            path,
-            finished: false,
-        }))
+        // a settled line in the file itself: the effects ran, the rename was never made
+        let saved = saved_of(&path);
+        if saved.ran {
+            return Ok(Taken::Done {
+                settled: false,
+                saved,
+                at: path,
+                seen: identity(&file),
+            });
+        }
+        Ok(Taken::Fresh(Self { file, path }))
     }
 
-    /// Keep the two rows where the next press can find them. Best effort: a full disk costs the
-    /// next press its help, never the once-only of the effects.
-    fn save(&mut self, heal: &[J], settled: &[J]) {
-        let text = dumps(
-            &J::obj([
-                ("heal", J::Arr(heal.to_vec())),
-                ("settled", J::Arr(settled.to_vec())),
-            ]),
-            false,
-            false,
-        );
-        let mut write = || -> std::io::Result<()> {
-            #[cfg(feature = "test-knobs")]
-            if std::env::var_os("PRESS_TEST_CLAIM_WRITE_FAILS").is_some() {
-                return Err(std::io::Error::other("no space left on device"));
-            }
-            self.file.set_len(0)?;
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(text.as_bytes())?;
-            self.file.sync_all()
-        };
-        let _ = write();
+    /// Add one line. Best effort for the heal line (a full disk costs the next press its help,
+    /// never the once-only of the effects); `done` answers for the settled one.
+    fn append(&mut self, key: &str, rows: &[J]) -> std::io::Result<()> {
+        let mut line = dumps(&J::obj([(key, J::Arr(rows.to_vec()))]), false, false);
+        line.push('\n');
+        #[cfg(feature = "test-knobs")]
+        if std::env::var_os("PRESS_TEST_CLAIM_WRITE_FAILS").is_some() {
+            return Err(std::io::Error::other("no space left on device"));
+        }
+        #[cfg(feature = "test-knobs")]
+        if key == "settled" && std::env::var("PRESS_TEST_KILL_AT").is_ok_and(|s| s == "torn") {
+            let half = line.len() / 2;
+            let _ = self.file.write_all(&line.as_bytes()[..half]);
+            std::process::abort();
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.file.sync_all()
     }
 
-    /// The effects ran: from now on the press is never run again, even if the card cannot be
-    /// edited.
-    fn done(&mut self) -> std::io::Result<()> {
+    /// The press starts: the row to heal to is written before anything else is done.
+    fn begin(&mut self, heal: &[J]) {
+        let _ = self.append("heal", heal);
+        kill_at("heal");
+    }
+
+    /// The effects ran: the settled line, then the rename. Either one is enough to say so; from
+    /// now on the press is never run again, even if the card cannot be edited.
+    fn done(&mut self, settled: &[J]) -> std::io::Result<()> {
+        kill_at("effect");
+        let wrote = self.append("settled", settled);
+        kill_at("line");
         let at = PathBuf::from(format!("{}{DONE}", self.path.display()));
-        self.finished = true;
-        std::fs::rename(&self.path, &at)?;
-        self.path = at;
-        Ok(())
+        let renamed = std::fs::rename(&self.path, &at);
+        if renamed.is_ok() {
+            self.path = at;
+        }
+        kill_at("rename");
+        match (wrote, renamed) {
+            (Err(_), Err(e)) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// The row was drawn settled.
     fn settled(&mut self) {
-        if let Some(name) = self.path.to_str().and_then(|p| p.strip_suffix(DONE)) {
-            let at = PathBuf::from(format!("{name}{SETTLED}"));
-            if std::fs::rename(&self.path, &at).is_ok() {
-                self.path = at;
-            }
+        if let Some(at) = settled_name(&self.path)
+            && std::fs::rename(&self.path, &at).is_ok()
+        {
+            self.path = at;
         }
     }
 
-    /// Take away the `.done` claim this press saw, and only that one: a file that has changed
-    /// hands since (another press took its place) or that is locked by a live press stays.
-    fn give_back_seen(dir: &Path, name: &str, seen: Option<(u64, u64)>) {
-        let at = dir.join(format!("{name}{DONE}"));
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&at) else {
+    /// Take away the claim file this press saw, and only that one: a file that has changed hands
+    /// since (another press took its place) or that is locked by a live press stays.
+    fn give_back_seen(at: &Path, seen: Option<(u64, u64)>) {
+        let Ok(Locked::Got(file)) = lock_path(at, false) else {
             return;
         };
-        if seen.is_none() || identity(&file) != seen || file.try_lock().is_err() {
+        if seen.is_none() || identity(&file) != seen {
             return;
         }
         // the lock is held while the name goes: nobody can take the file over in between
-        let _ = std::fs::remove_file(&at);
+        let _ = std::fs::remove_file(at);
     }
 
-    /// A claim another run left at `.done` is drawn: it is `.settled` now.
-    fn settle_named(dir: &Path, name: &str) {
-        let _ = std::fs::rename(
-            dir.join(format!("{name}{DONE}")),
-            dir.join(format!("{name}{SETTLED}")),
-        );
+    /// A claim another run left with its effects run is drawn: it is `.settled` now.
+    fn settle_path(at: &Path) {
+        if let Some(to) = settled_name(at) {
+            let _ = std::fs::rename(at, to);
+        }
     }
+}
 
-    /// Given back before the effects ran to the end: the press can be pressed again.
-    fn release(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        self.file.sync_all()
+/// `X`, `X.done` -> `X.settled`.
+fn settled_name(path: &Path) -> Option<PathBuf> {
+    let p = path.to_str()?;
+    if p.ends_with(SETTLED) {
+        return None;
     }
+    Some(PathBuf::from(format!(
+        "{}{SETTLED}",
+        p.strip_suffix(DONE).unwrap_or(p)
+    )))
 }
 
 fn text_of<'a>(py: &'a Py, key: &str) -> Option<&'a str> {
@@ -852,9 +889,10 @@ impl Handler<'_> {
             Ok(Taken::Done {
                 settled: false,
                 seen,
+                at,
                 ..
             }) => {
-                seen_done = seen;
+                seen_done = Some((at, seen));
                 None
             }
             Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
@@ -907,8 +945,8 @@ impl Handler<'_> {
                 // With the notice shown the claim is given back in the same step, so the next
                 // press posts the page (once more, knowingly) and records it like any other. A
                 // notice that did not get drawn keeps the claim: no repeat without the notice.
-                if shown {
-                    Claim::give_back_seen(&claims, &name, seen_done);
+                if shown && let Some((at, seen)) = &seen_done {
+                    Claim::give_back_seen(at, *seen);
                 }
                 return;
             }
@@ -919,7 +957,11 @@ impl Handler<'_> {
                 if drawn {
                     match claim.as_mut() {
                         Some(claim) => claim.settled(),
-                        None => Claim::settle_named(&claims, &name),
+                        None => {
+                            if let Some((at, _)) = &seen_done {
+                                Claim::settle_path(at);
+                            }
+                        }
                     }
                 }
                 return;
@@ -987,7 +1029,7 @@ impl Handler<'_> {
                 return;
             }
         };
-        if let Some(Err(e)) = claim.as_mut().map(Claim::done) {
+        if let Some(Err(e)) = claim.as_mut().map(|c| c.done(&[])) {
             self.log(&format!("more claim not kept — {e}"));
         }
         self.effect_done = true;
@@ -1094,8 +1136,9 @@ impl Handler<'_> {
             Ok(Taken::Done {
                 settled: false,
                 saved,
+                at,
                 ..
-            }) => return self.resettle(&press, snapshot, saved, &name).await,
+            }) => return self.resettle(&press, snapshot, saved, &at).await,
             Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
                 return self.log(&format!(
                     "press card_ts={} idx={} refused — already pressed",
@@ -1128,17 +1171,15 @@ impl Handler<'_> {
             row_progress(snapshot, press.key.idx, &unfinished, &self.lang).unwrap_or_default();
         let settled =
             row_pressed(snapshot, &press, &self.lang, None, self.live.now).unwrap_or_default();
-        claim.save(&heal, &settled);
-        self.run_press(&press, snapshot, &mut claim).await;
-        if !claim.finished {
-            // ended without its effects (a refusal, a failure shown on the row): nothing to heal
-            let _ = claim.release();
-        }
+        claim.begin(&heal);
+        self.run_press(&press, snapshot, &mut claim, &settled).await;
+        // A press that ended without its effects (a refusal, a failure shown on the row) writes
+        // nothing: a file with no settled line is "not run", and its row is no longer in progress.
     }
 
     /// A press whose effects ran and whose row was never drawn settled — the redraw was refused,
     /// or the process was killed before it. The effects are not run again; the row is drawn.
-    async fn resettle(&mut self, press: &Press, snapshot: &[J], saved: Saved, name: &str) {
+    async fn resettle(&mut self, press: &Press, snapshot: &[J], saved: Saved, at: &Path) {
         let key = &press.key;
         self.log(&format!(
             "press card_ts={} idx={} already pressed — drawing its row settled",
@@ -1155,12 +1196,18 @@ impl Handler<'_> {
             Ok(saved.settled)
         };
         if self.push(&card, snapshot, row).await {
-            Claim::settle_named(&self.state.join("claims"), name);
+            Claim::settle_path(at);
         }
     }
 
     #[allow(clippy::too_many_lines)] // the effect, then the row, in the one order
-    async fn run_press(&mut self, press: &Press, snapshot: &[J], claim: &mut Claim) {
+    async fn run_press(
+        &mut self,
+        press: &Press,
+        snapshot: &[J],
+        claim: &mut Claim,
+        settled_row: &[J],
+    ) {
         let key: &Key = &press.key;
         let card = Card {
             channel: &key.channel,
@@ -1220,10 +1267,9 @@ impl Handler<'_> {
         let repair = results.first();
         let shown_final = row_pressed(snapshot, press, &self.lang, repair, self.live.now);
         if !matches!(delegated, Some(Delegated::Failed(_))) {
-            if let Ok(row) = &shown_final {
-                claim.save(&[], row);
-            }
-            if let Err(e) = claim.done() {
+            // (the row as the effect's own answer settles it, else the one made at the start)
+            let row = shown_final.as_ref().map_or(settled_row, Vec::as_slice);
+            if let Err(e) = claim.done(row) {
                 self.log(&format!("press claim not kept — {e}"));
             }
             self.effect_done = true;
@@ -1259,11 +1305,8 @@ impl Handler<'_> {
             return;
         }
         if let Some(Delegated::Failed(reason)) = &delegated {
-            // The model could not answer: the 사건 line is out and no edge was written. The claim
-            // is let go so the owner can press again.
-            if let Err(e) = claim.release() {
-                self.log(&format!("press claim not released — {e}"));
-            }
+            // The model could not answer: the 사건 line is out and no edge was written. No settled
+            // line was written, so the owner can press again.
             let shown = row_progress(snapshot, key.idx, &Mark::Failed(reason.clone()), &self.lang);
             self.push(&card, snapshot, shown).await;
             self.failed("delegation", &card, reason).await;
@@ -1747,18 +1790,11 @@ impl Handler<'_> {
             if idx == own_idx || name.ends_with(SETTLED) {
                 continue;
             }
-            let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            else {
+            let Ok(Locked::Got(_held)) = lock_path(&path, false) else {
                 continue;
             };
-            if file.try_lock().is_err() {
-                continue;
-            }
             let saved = saved_of(&path);
-            let done = name.ends_with(DONE);
+            let done = name.ends_with(DONE) || saved.ran;
             let row = if done { saved.settled } else { saved.heal };
             if row.is_empty() {
                 continue;
@@ -1796,13 +1832,153 @@ impl Handler<'_> {
                 },
                 if done { "settled" } else { "pressable again" }
             ));
-            if self.push(&card, &[], Ok(row)).await {
-                if done {
-                    Claim::settle_named(&dir, &name[..name.len() - DONE.len()]);
-                } else {
-                    let _ = file.set_len(0);
-                }
+            if self.push(&card, &[], Ok(row)).await && done {
+                Claim::settle_path(&path);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use crate::card::press::tidy::AFTER_OPEN;
+
+    fn line(key: &str) -> String {
+        format!("{{\"{key}\": [{{\"type\": \"divider\"}}]}}\n")
+    }
+
+    fn hold(path: &Path) -> File {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        f.lock().unwrap();
+        f
+    }
+
+    /// Swap `path` for a new file the first time the hook is reached.
+    fn swap_once(content: &'static str) {
+        let done = std::cell::Cell::new(false);
+        AFTER_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if !done.replace(true) {
+                    std::fs::remove_file(p).unwrap();
+                    std::fs::write(p, content).unwrap();
+                }
+            }));
+        });
+    }
+
+    fn no_hook() {
+        AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
+    fn the_last_complete_line_of_each_kind_is_the_state_and_a_torn_line_is_not_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().join("c");
+        std::fs::write(&at, line("heal")).unwrap();
+        assert!(!saved_of(&at).ran && saved_of(&at).heal.len() == 1);
+        std::fs::write(&at, format!("{}{}", line("heal"), "{\"settled\": [{\"ty")).unwrap();
+        assert!(!saved_of(&at).ran, "a torn line counted");
+        // cut just before its newline, the line is whole JSON but not a whole line
+        let whole = line("settled");
+        std::fs::write(
+            &at,
+            format!("{}{}", line("heal"), whole.trim_end_matches('\n')),
+        )
+        .unwrap();
+        assert!(!saved_of(&at).ran, "a line without its newline counted");
+        std::fs::write(&at, format!("{}{}", line("heal"), line("settled"))).unwrap();
+        assert!(saved_of(&at).ran && saved_of(&at).settled.len() == 1);
+    }
+
+    #[test]
+    fn a_settled_line_means_the_effects_ran_whatever_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("press-1-1"),
+            format!("{}{}", line("heal"), line("settled")),
+        )
+        .unwrap();
+        match Claim::take(tmp.path(), "press-1-1").unwrap() {
+            Taken::Done { settled, saved, .. } => assert!(!settled && saved.ran),
+            _ => panic!("a press whose effects ran was taken for a fresh one"),
+        }
+        std::fs::write(tmp.path().join("press-1-2"), line("heal")).unwrap();
+        assert!(matches!(
+            Claim::take(tmp.path(), "press-1-2").unwrap(),
+            Taken::Fresh(_)
+        ));
+    }
+
+    #[test]
+    fn a_name_that_changed_hands_between_the_open_and_the_lock_is_not_taken_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("press-1-1"), "").unwrap();
+        swap_once("");
+        let taken = Claim::take(tmp.path(), "press-1-1").unwrap();
+        no_hook();
+        let Taken::Fresh(claim) = taken else {
+            panic!("not taken")
+        };
+        // the lock is on the file the name has now, not on the one that was swapped out
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&claim.path)
+            .unwrap();
+        assert!(
+            other.try_lock().is_err(),
+            "the lock is on a file nobody can see"
+        );
+    }
+
+    #[test]
+    fn a_claim_given_back_is_only_the_one_that_was_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().join("more-1-advice.done");
+        std::fs::write(&at, "").unwrap();
+        let seen = identity(&File::open(&at).unwrap());
+        // another file under the name, nobody holding it: not the one that was seen
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, "other").unwrap();
+        Claim::give_back_seen(&at, seen);
+        assert!(at.exists(), "a file this press never saw was removed");
+        // the one that was seen, held by a live press: stays
+        let at2 = tmp.path().join("more-1-lane.done");
+        std::fs::write(&at2, "").unwrap();
+        let seen2 = identity(&File::open(&at2).unwrap());
+        let live = hold(&at2);
+        Claim::give_back_seen(&at2, seen2);
+        assert!(at2.exists(), "a claim a live press holds was removed");
+        drop(live);
+        // swapped between the open and the lock: the handle is the one seen, the name is not
+        swap_once("other");
+        Claim::give_back_seen(&at2, seen2);
+        no_hook();
+        assert_eq!(std::fs::read_to_string(&at2).unwrap(), "other");
+        // the one that was seen, free: goes
+        let at3 = tmp.path().join("more-1-third.done");
+        std::fs::write(&at3, "").unwrap();
+        let seen3 = identity(&File::open(&at3).unwrap());
+        Claim::give_back_seen(&at3, seen3);
+        assert!(!at3.exists());
+    }
+
+    #[test]
+    fn a_name_is_settled_from_either_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (from, to) in [
+            ("press-1-1.done", "press-1-1.settled"),
+            ("press-1-2", "press-1-2.settled"),
+        ] {
+            std::fs::write(tmp.path().join(from), "x").unwrap();
+            Claim::settle_path(&tmp.path().join(from));
+            assert!(tmp.path().join(to).exists() && !tmp.path().join(from).exists());
         }
     }
 }

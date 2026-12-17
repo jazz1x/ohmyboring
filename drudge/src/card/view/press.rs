@@ -333,20 +333,37 @@ pub fn mark_pressed(
     Err(format!("row {idx} is not pressable"))
 }
 
-/// A status line without its leading emoji, however Slack spells it (the character itself, or
-/// `:name:` on a re-read), with its white space collapsed.
+/// A status line without its leading emoji, however Slack spells it (the character, glued to the
+/// words or not, or `:name:` on a re-read), with its white space collapsed and its ellipsis (`…`
+/// or three dots) written one way.
 fn without_leading_emoji(line: &str) -> String {
-    let line = line.trim();
-    let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let is_emoji = !first.is_empty()
-        && (!first.chars().any(char::is_alphanumeric)
-            || (first.len() > 2 && first.starts_with(':') && first.ends_with(':')));
-    let body = if is_emoji && !rest.is_empty() {
-        rest
-    } else {
-        line
-    };
-    body.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut rest = line.trim_start();
+    loop {
+        let colon_name = rest.strip_prefix(':').and_then(|r| {
+            let end = r.find(':')?;
+            let name = &r[..end];
+            (!name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)))
+            .then(|| &r[end + 1..])
+        });
+        if let Some(after) = colon_name {
+            rest = after.trim_start();
+        } else if let Some(c) = rest
+            .chars()
+            .next()
+            .filter(|c| !c.is_alphanumeric() && !c.is_whitespace() && *c != '…')
+        {
+            rest = rest[c.len_utf8()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.replace('…', "...")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Does the card show row `idx` as 「진행 중」, the line a press draws first and a dead press leaves?
