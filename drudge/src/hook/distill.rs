@@ -41,7 +41,7 @@ fn resolution(env: &Env, out: &mut Outcome) -> String {
 }
 
 /// `resolution_event.log_skip_event` — a skip named in the ledger instead of dropped in silence.
-async fn log_skip_event(
+pub(super) async fn log_skip_event(
     env: &Env,
     session_id: &str,
     origin: &str,
@@ -78,7 +78,7 @@ async fn log_skip_event(
 }
 
 /// `distill_core._mark` — a done marker, unless the launcher asked for none.
-fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
+pub(super) fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
     if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
         return Ok(());
     }
@@ -112,10 +112,16 @@ struct Imports {
     format: String,
 }
 
-fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
+/// The two module-level integers every hook that imports `distill_core` and `transcript` reads.
+pub(super) fn import_knobs(env: &Env) -> Result<i64, Crash> {
     let throttle_min = env_int(env, "DISTILL_THROTTLE_MIN", 25)?;
     env_int(env, "CLAUDE_TOOL_ARG_CHARS", 200)?;
     env_int(env, "CODEX_TOOL_ARG_CHARS", 200)?;
+    Ok(throttle_min)
+}
+
+fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
+    let throttle_min = import_knobs(env)?;
     let format = repo_table::import_time_format(env, &mut out.stderr).map_err(Crash)?;
     Ok(Imports {
         throttle_min,
@@ -184,7 +190,7 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 
     let session_id = text_field(&data, "session_id")?;
     let is_final = data.get("hook_event_name").and_then(Value::as_str) == Some("SessionEnd");
-    if !is_final && throttled(env, known, session_id) {
+    if !is_final && throttled(env, known.throttle_min, session_id) {
         return Ok(0);
     }
 
@@ -261,7 +267,7 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 }
 
 /// `distill_core._throttled` — this session was distilled less than `DISTILL_THROTTLE_MIN` minutes ago.
-fn throttled(env: &Env, known: &Imports, session_id: &str) -> bool {
+pub(super) fn throttled(env: &Env, throttle_min: i64, session_id: &str) -> bool {
     if session_id.is_empty() {
         return false;
     }
@@ -273,6 +279,6 @@ fn throttled(env: &Env, known: &Imports, session_id: &str) -> bool {
         .unwrap_or_default()
         .as_secs_f64();
     #[allow(clippy::cast_precision_loss)]
-    let window = (known.throttle_min * 60) as f64;
+    let window = (throttle_min * 60) as f64;
     now - done < window
 }

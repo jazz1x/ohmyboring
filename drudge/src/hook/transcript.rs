@@ -295,6 +295,53 @@ pub fn last_timestamp(path: &str, since: Option<f64>) -> Result<Option<f64>, Cra
     Ok(last)
 }
 
+/// `transcript.CODEX_CLAMP_DEFAULT` — how many characters of a codex session a note is made from.
+pub const CODEX_CLAMP_DEFAULT: i64 = 12000;
+
+/// `transcript.codex_distill_clamp()` — `CODEX_DISTILL_CLAMP`, else `INGEST_CLAMP`, else 12000.
+pub fn codex_distill_clamp(env: &Env) -> Result<i64, Crash> {
+    match env
+        .nonempty("CODEX_DISTILL_CLAMP")
+        .or_else(|| env.nonempty("INGEST_CLAMP"))
+    {
+        None => Ok(CODEX_CLAMP_DEFAULT),
+        Some(raw) => strip(raw).parse::<i64>().map_err(|_| {
+            Crash(format!(
+                "ValueError: invalid literal for int() with base 10: {raw:?}"
+            ))
+        }),
+    }
+}
+
+/// `transcript.clamp_text` — the head and the tail of a transcript longer than `limit` (two fifths
+/// from the start, the rest from the end), each cut moved to a line break so no turn is sliced
+/// mid-line; and whether it was shortened. A `limit` of zero or less keeps everything.
+#[must_use]
+pub fn clamp_text(text: &str, limit: i64) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let Ok(limit) = usize::try_from(limit) else {
+        return (text.to_owned(), false);
+    };
+    if limit == 0 || chars.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    let head = limit * 2 / 5;
+    let tail = limit - head;
+    let window = &chars[..(head + 1).min(chars.len())];
+    let head_cut = match window.iter().rposition(|c| *c == '\n') {
+        Some(i) if i > 0 => i,
+        _ => head,
+    };
+    let mut tail_start = chars.len() - tail;
+    if let Some(i) = chars[tail_start..].iter().position(|c| *c == '\n') {
+        tail_start += i + 1;
+    }
+    let mut out: String = chars[..head_cut].iter().collect();
+    out.push_str("\n…(truncated)…\n");
+    out.extend(&chars[tail_start..]);
+    (out, true)
+}
+
 /// `transcript.has_user_turn`.
 #[must_use]
 pub fn has_user_turn(text: &str) -> bool {
