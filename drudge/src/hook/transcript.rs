@@ -298,7 +298,11 @@ impl Iterator for Lines {
             // A chunk ends at `\n`, which is ASCII, so no character is ever cut in two.
             match String::from_utf8(chunk) {
                 Ok(text) => self.pending.extend(crate::ledger_probe::file_lines(&text)),
-                Err(e) => return Some(Err(Crash(format!("UnicodeDecodeError: {e}")))),
+                // One line that is not UTF-8 (a character cut by a crash, a half-written tail) is
+                // one unreadable line: it reads as a row that is not JSON, so it is skipped and
+                // counted like any other. Python's text mode raises on it and loses the whole
+                // session; only a file that cannot be read at all is a failure.
+                Err(_) => self.pending.push_back("\u{fffd}".to_owned()),
             }
         }
     }

@@ -279,6 +279,34 @@ pub fn say(out: &mut Outcome, line: &str) {
     out.stdout.push('\n');
 }
 
+/// Test builds only (the `test-knobs` feature, which no shipped build enables): a hook whose input
+/// names `$DRUDGE_TEST_PANIC_HOOK` panics, so a test can see what a collector does with a session
+/// whose hook dies. Without the feature this is nothing.
+#[cfg(feature = "test-knobs")]
+#[allow(clippy::panic)]
+pub(super) fn test_panic(stdin: &str, env: &Env) {
+    if let Some(who) = env.nonempty("DRUDGE_TEST_PANIC_HOOK")
+        && stdin.contains(who)
+    {
+        panic!("DRUDGE_TEST_PANIC_HOOK: {who}");
+    }
+}
+
+#[cfg(not(feature = "test-knobs"))]
+pub(super) fn test_panic(_stdin: &str, _env: &Env) {}
+
+/// Test builds only: leave the process after the first session of a batch, as a run that is killed
+/// half way does, so a test can see which lines had reached the terminal by then.
+#[cfg(feature = "test-knobs")]
+pub(super) fn test_exit_after_first(env: &Env, finished: usize) {
+    if env.nonempty("DRUDGE_TEST_EXIT_AFTER_FIRST").is_some() && finished >= 1 {
+        std::process::exit(9);
+    }
+}
+
+#[cfg(not(feature = "test-knobs"))]
+pub(super) fn test_exit_after_first(_env: &Env, _finished: usize) {}
+
 static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The command line asks for what a collector says to reach the terminal (or the launchd log) as

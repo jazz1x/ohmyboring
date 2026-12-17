@@ -1,6 +1,6 @@
 //! Made-up Codex transcripts, rows and payloads of every JSON type, run through the Python hook and
 //! `drudge hook codex-distill` side by side. A seed gives the same transcripts every time;
-//! `FUZZ_N` (default 60) says how many, `FUZZ_SEED` where to start.
+//! `FUZZ_N` (default 40, the CI count) says how many, `FUZZ_SEED` where to start.
 //!
 //! The scenes are what `codex_hook.rs` cannot enumerate by hand: a payload that is a string on a
 //! row that never reads it, a `null` row, `text_elements` that is a number, a part whose text is a
@@ -163,7 +163,8 @@ async fn fuzzed_codex_transcripts_answer_like_the_python_hook() {
     let n: u64 = std::env::var("FUZZ_N")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
+        // The CI count: small and with a fixed seed. `FUZZ_N=300 FUZZ_SEED=<n>` is the long run.
+        .unwrap_or(40);
     let seed: u64 = std::env::var("FUZZ_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -199,11 +200,8 @@ async fn fuzzed_codex_transcripts_answer_like_the_python_hook() {
                 .file(file("t.jsonl", &(rows.join("\n") + "\n"))),
         );
     }
-    let (engine, door, dead) = super::fake_engine().await;
-    let work = tempfile::tempdir().unwrap();
     let (mut equal, mut crashed_alike, mut failures) = (0, 0, Vec::new());
-    for scene in scenes {
-        let (py, mut rs) = super::both(&scene, &engine, &door, &dead, work.path()).await;
+    for (scene, py, mut rs) in super::run_all(scenes).await {
         let diffs = super::compare(&py, &rs);
         if diffs.is_empty() {
             equal += 1;

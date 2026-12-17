@@ -2281,6 +2281,18 @@ grep -F "codex session folder not measured" "$TMP/codex-no-folder.out" | grep -q
     exit 1
 }
 not_measurable "a missing Codex session folder is red with its own flag" "$TMP/codex-no-folder" "Codex session ingestion status failed" any failed_codex
+# A machine without Codex (no ~/.codex at all) has nothing to measure: green with an info line, even
+# with no ingestion scheduler loaded. ~/.codex present and its sessions folder gone is the red case above.
+make_case "$TMP/codex-not-applicable" yes
+rmdir "$TMP/codex-not-applicable/home/.codex/sessions" "$TMP/codex-not-applicable/home/.codex"
+( DOCTOR_HOST_WORKER_RC=1 DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-not-applicable" "$TMP/codex-not-applicable.out" ) || { cat "$TMP/codex-not-applicable.out"; echo "FAIL: strict doctor was red on a machine without Codex" >&2; exit 1; }
+grep -qF "[codex-status] not_applicable" "$TMP/codex-not-applicable.out" || {
+    cat "$TMP/codex-not-applicable.out"
+    echo "FAIL: a machine without Codex did not say not_applicable" >&2
+    exit 1
+}
+! grep -qF "readiness_issue" "$TMP/codex-not-applicable.out" || { cat "$TMP/codex-not-applicable.out"; echo "FAIL: a machine without Codex raised a readiness issue" >&2; exit 1; }
+echo "ok - a machine without ~/.codex is not applicable, not red"
 make_case "$TMP/codex-folder-control" yes
 ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-folder-control" "$TMP/codex-folder-control.out" ) || { cat "$TMP/codex-folder-control.out"; echo "FAIL: strict doctor was red with the Codex session folder present" >&2; exit 1; }
 ! grep -qF "codex session folder not measured" "$TMP/codex-folder-control.out" || { cat "$TMP/codex-folder-control.out"; echo "FAIL: the control said the folder was not measured" >&2; exit 1; }

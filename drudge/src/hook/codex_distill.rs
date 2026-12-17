@@ -38,6 +38,7 @@ fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
 }
 
 pub async fn run(stdin: &str, env: &Env) -> Outcome {
+    super::collect::test_panic(stdin, env);
     let mut out = Outcome::default();
     let known = match imports(env, &mut out) {
         Ok(k) => k,

@@ -1074,16 +1074,143 @@ async fn without_a_kill_command_a_live_looking_lock_waits_for_the_ttl() {
     );
 }
 
+/// `kill -0` that fails with words it does not know is not an answer: the holder counts as alive.
+/// Only "No such process" is a holder that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_that_says_something_odd_is_not_a_dead_holder() {
+    let held = |name: &'static str, message: &str| {
+        codex(name)
+            .env("STUB_KILL_MSG", message)
+            .file(long_session("a1", 5000.0))
+            .file(lock("$DEAD_PID", "other-host", "host", 10.0, 10.0))
+    };
+    let (_, rs) = pair(held("kill_odd", "kill: something went wrong")).await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stderr);
+    assert!(
+        !queued(&rs, "codex-a1"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        rs.stdout.contains("locked by") || rs.stderr.contains("locked by"),
+        "{:?}",
+        rs.stdout
+    );
+    // The control: the same words a real `kill` uses for a process that is gone take the lock over.
+    let (_, rs) = pair(held("kill_gone", "kill: 1: No such process")).await;
+    assert!(queued(&rs, "codex-a1"), "{:?} {:?}", rs.stdout, rs.stderr);
+}
+
+/// What a hook that dies (a panic in it) does to a collector run: that session fails with a retry
+/// mark, the sessions behind it are still collected, the run ends 1. A panic is a bug, but a bug in
+/// one session must not stop the other sessions or be read as a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hook_that_panics_fails_its_session_and_not_the_batch() {
+    let scene = codex("codex_panic")
+        .env("COLLECT_LIMIT", "2")
+        .env("DRUDGE_TEST_PANIC_HOOK", "boom")
+        .file(long_session("boom", 4000.0))
+        .file(long_session("good", 6000.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        rs.stdout.contains("fail  boom") && rs.stdout.contains("ok  good"),
+        "{:?}",
+        rs.stdout
+    );
+    assert!(
+        rs.files.contains_key("codex-boom.retry"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(queued(&rs, "codex-good"));
+    let scene = claude("claude_panic")
+        .env("COLLECT_LIMIT", "2")
+        .env("DRUDGE_TEST_PANIC_HOOK", "boom")
+        .file(csession("-a", "boom", 4000.0))
+        .file(csession("-b", "good", 6000.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        rs.stdout.contains("fail  -a") && rs.stdout.contains("ok  -b"),
+        "{:?}",
+        rs.stdout
+    );
+    assert!(queued(&rs, "good"));
+}
+
+/// A session that goes wrong outside its hook (the file is gone between the walk and the run) is
+/// marked for retry like one that goes wrong inside it, and the batch goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_vanishes_before_its_run_is_marked_and_the_batch_goes_on() {
+    let scene = codex("vanishes")
+        .env("COLLECT_LIMIT", "2")
+        .env("STUB_UNAME_REMOVE", &format!("$HOME/{SESSIONS}/gone.jsonl"))
+        .file(long_session("gone", 4000.0))
+        .file(long_session("good", 6000.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        rs.files.contains_key("codex-gone.retry"),
+        "{:?} {:?}",
+        rs.files.keys().collect::<Vec<_>>(),
+        rs.stderr
+    );
+    assert!(queued(&rs, "codex-good"), "{:?}", rs.stdout);
+}
+
+/// Each session's line is said when it happens: a run that is cut off after the first session
+/// has told what it finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_run_has_already_said_what_it_finished() {
+    let scene = codex("cut_off")
+        .env("COLLECT_LIMIT", "2")
+        .env("DRUDGE_TEST_EXIT_AFTER_FIRST", "1")
+        .file(long_session("first", 4000.0))
+        .file(long_session("second", 6000.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 9, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(rs.stdout.contains("ok  first"), "{:?}", rs.stdout);
+    assert!(!rs.stdout.contains("second"), "{:?}", rs.stdout);
+}
+
+/// A session that cannot be read is a dead letter on the fifth try and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fourth_unreadable_try_is_still_a_retry() {
+    let unreadable = || {
+        aged(
+            &format!("{SESSIONS}/bad.jsonl"),
+            &body(&long_rows()),
+            4000.0,
+        )
+        .mode(0o000)
+    };
+    let scene =
+        codex("fourth_try")
+            .file(unreadable())
+            .file(mark("codex-bad", "retry", "1.0\n3", 3600.0));
+    let (_, rs) = pair(scene).await;
+    assert!(
+        rs.files["codex-bad.retry"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n4"),
+        "{:?}",
+        rs.files
+    );
+    assert!(
+        !rs.files.contains_key("codex-bad.dead"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+}
+
 /// A session that cannot be read steps aside (a retry marker with its reason) and the sessions
 /// behind it are still collected. Python exits 1 with no marker and takes the same session first
 /// on every run after, so it never gets past it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_that_cannot_be_read_steps_aside() {
     let cases: Vec<(&str, File)> = vec![
-        (
-            "cut_mid_character",
-            session_bytes("bad", 4000.0, &[0xEA, 0xB0]),
-        ),
         (
             "no_permission",
             aged(
@@ -1142,6 +1269,71 @@ async fn a_session_that_cannot_be_read_steps_aside() {
     }
 }
 
+/// One character cut in two at the end of a transcript is one unreadable line, skipped and counted
+/// like any other; Python's text mode loses the whole session over it, and a dead letter is the end
+/// of it. Only a file that cannot be read at all is a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_character_costs_one_line_not_the_session() {
+    let scene = codex("cut_character").file(session_bytes("cut", 4000.0, &[0xEA, 0xB0]));
+    let (py, rs) = pair(scene).await;
+    assert_eq!(py.code, 1, "{:?}", py.stderr);
+    assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        queued(&rs, "codex-cut"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        rs.stderr.contains("skipped 1 unreadable"),
+        "{:?}",
+        rs.stderr
+    );
+    assert!(!rs.files.contains_key("codex-cut.retry") && !rs.files.contains_key("codex-cut.dead"));
+}
+
+/// The same for a Claude session: no permission is a retry mark and the next session goes on;
+/// Python exits 1 with no marker and is stuck on it for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_session_that_cannot_be_read_steps_aside() {
+    let scene = claude("claude_unreadable")
+        .env("COLLECT_LIMIT", "2")
+        .file(csession("-a", "bad", 4000.0).mode(0o000))
+        .file(csession("-b", "good", 6000.0));
+    let (py, rs) = pair(scene).await;
+    assert!(
+        !py.files.contains_key("bad.retry"),
+        "{:?}",
+        py.files.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        rs.files.contains_key("bad.retry"),
+        "{:?} {:?}",
+        rs.files.keys().collect::<Vec<_>>(),
+        rs.stderr
+    );
+    assert!(
+        queued(&rs, "good"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        rs.stdout.contains("fail  -a") && rs.stdout.contains("ok  -b"),
+        "{:?}",
+        rs.stdout
+    );
+    // The fifth try is a dead letter.
+    let fifth = claude("claude_unreadable_fifth")
+        .file(csession("-a", "bad", 4000.0).mode(0o000))
+        .file(mark("bad", "retry", "1.0\n4", 3600.0));
+    let (_, rs) = pair(fifth).await;
+    assert!(
+        rs.files.contains_key("bad.dead"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+}
+
 /// A first row whose payload is `null` (the hook itself reads that as an empty payload): Python's
 /// walk dies on it with the whole run, Rust's walk goes on and the session is collected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1173,7 +1365,14 @@ async fn a_null_payload_in_the_header_does_not_stop_the_walk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_session_ends_as_a_dead_letter_that_strict_reports() {
     let scene = codex("unreadable_fifth")
-        .file(session_bytes("bad", 4000.0, &[0xEA, 0xB0]))
+        .file(
+            aged(
+                &format!("{SESSIONS}/bad.jsonl"),
+                &body(&long_rows()),
+                4000.0,
+            )
+            .mode(0o000),
+        )
         .file(mark("codex-bad", "retry", "1.0\n4", 3600.0));
     let (_, rs) = pair(scene).await;
     assert_eq!(rs.code, 1, "{:?}", rs.stderr);
@@ -1199,8 +1398,78 @@ async fn an_unreadable_session_ends_as_a_dead_letter_that_strict_reports() {
 /// to `--strict` and exits 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_folder_that_cannot_be_walked_is_not_measured() {
-    // The violation (`strict()` brings a folder; these scenes have none).
-    let bare = |name: &'static str| codex(name).args(&["--status", "--strict"]).host_loaded();
+    // The violation: Codex is there (`~/.codex`) and its session folder is not. `strict()` brings
+    // a folder; these scenes have none.
+    let bare = |name: &'static str| {
+        codex(name)
+            .args(&["--status", "--strict"])
+            .host_loaded()
+            .file(file(".codex/config.toml", ""))
+    };
+    // Not applicable: no `~/.codex` at all is a machine without Codex, green with an info line.
+    let (_, rs) = pair(
+        codex("no_codex_at_all")
+            .args(&["--status", "--strict"])
+            .host_loaded(),
+    )
+    .await;
+    assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(rs.stdout.contains("not_applicable"), "{:?}", rs.stdout);
+    assert!(!rs.stdout.contains("readiness_issue"), "{:?}", rs.stdout);
+    // And without any scheduler loaded: still nothing to judge on a machine without Codex.
+    let (_, rs) = pair(codex("no_codex_no_worker").args(&["--status", "--strict"])).await;
+    assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
+    // The sessions folder itself with no permission: red, and it says it cannot be read.
+    let (_, rs) = pair(
+        bare("top_folder_no_permission")
+            .file(file(".codex/sessions/.keep", ""))
+            .dir_mode(".codex/sessions", 0o000),
+    )
+    .await;
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(rs.stdout.contains("cannot be read"), "{:?}", rs.stdout);
+    // An unreadable folder under the sessions folder hides its sessions: red, naming it.
+    let hidden = |name: &'static str| {
+        strict(name)
+            .host_loaded()
+            .file(long_session("a1", 5000.0))
+            .file(aged(
+                ".codex/sessions/2025/old.jsonl",
+                &body(&long_rows()),
+                9000.0,
+            ))
+            .dir_mode(".codex/sessions/2025", 0o000)
+    };
+    let (_, rs) = pair(hidden("hidden_subfolder")).await;
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        rs.stdout.contains("not measured") && rs.stdout.contains("sessions/2025"),
+        "{:?}",
+        rs.stdout
+    );
+    // The plain collector goes on with what it can read and says what it could not.
+    let (_, rs) = pair(
+        codex("hidden_subfolder_collect")
+            .file(long_session("a1", 5000.0))
+            .file(aged(
+                ".codex/sessions/2025/old.jsonl",
+                &body(&long_rows()),
+                9000.0,
+            ))
+            .dir_mode(".codex/sessions/2025", 0o000),
+    )
+    .await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stderr);
+    assert!(
+        queued(&rs, "codex-a1"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        rs.stderr.contains("sessions/2025") && rs.stderr.contains("cannot be read"),
+        "{:?}",
+        rs.stderr
+    );
     let (py, rs) = pair(bare("no_folder_strict")).await;
     assert_eq!(py.code, 0, "{:?}", py.stdout);
     assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
@@ -1216,7 +1485,12 @@ async fn a_session_folder_that_cannot_be_walked_is_not_measured() {
     assert_eq!(rs.code, 1, "{:?}", rs.stdout);
     assert!(rs.stdout.contains("is not a directory"), "{:?}", rs.stdout);
     // The plain status still answers 0 without strict.
-    let (_, rs) = pair(codex("no_folder_plain_status").args(&["--status"])).await;
+    let (_, rs) = pair(
+        codex("no_folder_plain_status")
+            .args(&["--status"])
+            .file(file(".codex/config.toml", "")),
+    )
+    .await;
     assert_eq!(rs.code, 0, "{:?}", rs.stdout);
     assert!(rs.stdout.contains("readiness_issue"), "{:?}", rs.stdout);
     // The plain collector keeps its exit code and says which folder.

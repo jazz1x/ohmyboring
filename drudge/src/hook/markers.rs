@@ -279,6 +279,23 @@ mod tests {
         assert_eq!(mtime(&path(&env, "s1", "ts")), Some(1_700_000_000.5));
     }
 
+    /// A run its caller has given up on (the time limit) writes no marker of any kind.
+    #[test]
+    fn a_cancelled_run_writes_no_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let env = env_in(tmp.path()).with_cancel(flag);
+        mark_done(&env, "s1", Some(10.0)).unwrap();
+        mark_pending(&env, "s1").unwrap();
+        mark_retry(&env, "s1", "why", &mut Outcome::default()).unwrap();
+        let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The control: the same calls on a run nobody gave up on leave markers.
+        let env = env_in(tmp.path());
+        mark_pending(&env, "s1").unwrap();
+        assert!(path(&env, "s1", "pending").exists());
+    }
+
     #[test]
     fn mark_done_upto_before_the_epoch_is_refused() {
         let tmp = tempfile::tempdir().unwrap();

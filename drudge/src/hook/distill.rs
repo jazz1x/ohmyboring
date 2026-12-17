@@ -130,6 +130,7 @@ fn imports(env: &Env, out: &mut Outcome) -> Result<Imports, Crash> {
 }
 
 pub async fn run(stdin: &str, env: &Env) -> Outcome {
+    super::collect::test_panic(stdin, env);
     let mut out = Outcome::default();
     let known = match imports(env, &mut out) {
         Ok(k) => k,
@@ -156,6 +157,23 @@ fn shown(data: &Map<String, Value>, key: &str) -> String {
     data.get(key)
         .filter(|v| truthy(v))
         .map_or_else(|| "?".to_owned(), py_str)
+}
+
+/// A transcript that cannot be read (no permission, a file that vanished) used to end the run with
+/// exit 1 and no marker, so a collector took the same session first on every run and everything
+/// behind it waited for ever. It is a failed attempt like any other: a retry marker, a dead letter
+/// after the fifth (the same as the Codex hook; the collector's `--now` writes no marker).
+fn unreadable(env: &Env, session_id: &str, crash: &Crash, out: &mut Outcome) -> Result<i32, Crash> {
+    out.warn(&format!("[omb-distill] crashed: {crash}; marked for retry"));
+    if env.nonempty("BORING_DISTILL_NO_MARK").is_none() && !session_id.is_empty() {
+        markers::mark_retry(
+            env,
+            session_id,
+            &format!("unreadable transcript: {crash}"),
+            out,
+        )?;
+    }
+    Ok(1)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -196,7 +214,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 
     let cwd = text_field(&data, "cwd")?;
     let (origin, repo) = repo_table::origin_and_repo(env, cwd, &mut out.stderr).await;
-    let read = transcript::extract(transcript_path, &known.format, env)?;
+    let read = match transcript::extract(transcript_path, &known.format, env) {
+        Ok(read) => read,
+        Err(crash) => return unreadable(env, session_id, &crash, out),
+    };
     if read.skipped_lines > 0 {
         out.warn(&format!(
             "[omb-distill] skipped {} unreadable transcript line(s)",
@@ -247,7 +268,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
         return Ok(0);
     }
 
-    let until = transcript::last_timestamp(transcript_path, since.map(|s| s.secs))?;
+    let until = match transcript::last_timestamp(transcript_path, since.map(|s| s.secs)) {
+        Ok(until) => until,
+        Err(crash) => return unreadable(env, session_id, &crash, out),
+    };
     #[allow(clippy::cast_precision_loss)]
     let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
     let item = QueueItem {

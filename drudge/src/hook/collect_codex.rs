@@ -112,6 +112,32 @@ fn source_problem(source: &str) -> Option<String> {
         .map(|e| format!("cannot be read ({e})"))
 }
 
+/// The first folder under `source` (hidden ones aside, as the walk skips them) that cannot be
+/// listed, with why. A folder the walk cannot enter hides its sessions: total=0 and green, when
+/// the truth is "not measured".
+fn unreadable_subfolder(source: &Path) -> Option<String> {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(e) => return Some(format!("{} cannot be read ({e})", source.display())),
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.iter().find_map(|d| unreadable_subfolder(d))
+}
+
+/// There is no Codex on this machine at all: the folder that holds its sessions has no parent
+/// (`~/.codex`). That is "not applicable", where a `~/.codex` with no sessions folder is not.
+fn codex_home_absent(source: &str) -> bool {
+    Path::new(source)
+        .parent()
+        .is_some_and(|home| !home.exists())
+}
+
 /// `_source_dir`.
 pub(super) fn source_dir(env: &Env) -> String {
     if env.in_container() {
@@ -503,6 +529,27 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
     let run_id = new_run_id(COMPONENT);
     let cutoff = now() - knobs.settings.window_hours * 3600.0;
     let source = source_dir(env);
+    if args.status && codex_home_absent(&source) {
+        // No `~/.codex` at all: Codex is not used on this machine, and a check that has nothing
+        // to measure is information, not a failure.
+        say(
+            out,
+            &format!("[codex-status] not_applicable codex is not installed here: no {source}"),
+        );
+        let empty = Scan::default();
+        return collect_status::finish(
+            env,
+            &view,
+            knobs,
+            &run_id,
+            false,
+            &empty,
+            true,
+            args.strict,
+            out,
+        )
+        .await;
+    }
     if let Some(problem) = source_problem(&source) {
         let who = if args.status {
             "codex-status"
@@ -559,12 +606,30 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
         return Ok(0);
     }
 
+    let hidden = unreadable_subfolder(Path::new(&source));
+    if let Some(folder) = &hidden {
+        let who = if args.status {
+            "codex-status"
+        } else {
+            "codex-collect"
+        };
+        out.warn(&format!("[{who}] session folder {folder}"));
+    }
+    let unmeasured = hidden.map(|f| format!("codex session folder not measured: {f}"));
     let todo = if args.now {
         now_todo(knobs, Path::new(&source), cutoff, &mut out.stderr)?
     } else {
         let scan = scan_sessions(&view, knobs, Path::new(&source), cutoff, &mut out.stderr)?;
         if args.status {
-            let ready = collect_status::print_status(env, &view, knobs, &source, &scan, None, out)?;
+            let ready = collect_status::print_status(
+                env,
+                &view,
+                knobs,
+                &source,
+                &scan,
+                unmeasured.as_deref(),
+                out,
+            )?;
             return collect_status::finish(
                 env,
                 &view,
@@ -793,6 +858,7 @@ async fn run_batch(
             &format!("[{label}] {}  {sid}", if ok { "ok" } else { "fail" }),
         );
         flush_live(out);
+        super::collect::test_exit_after_first(env, done + failed);
     }
     say(
         out,
@@ -845,11 +911,15 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         let problem = source_problem(dir.to_str().unwrap());
+        // A superuser reads it anyway; there is nothing to pin then.
+        let readable = std::fs::read_dir(&dir).is_ok();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A superuser reads it anyway; the folder is then measurable and there is no problem.
-        if let Some(p) = problem {
-            assert!(p.starts_with("cannot be read"), "{p}");
+        if readable {
+            return;
         }
+        assert!(problem.is_some(), "a folder nobody may read is a problem");
+        let problem = problem.unwrap();
+        assert!(problem.starts_with("cannot be read"), "{problem}");
     }
 
     #[test]

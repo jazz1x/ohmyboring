@@ -107,6 +107,8 @@ pub struct Scene {
     pub boring_json: Option<String>,
     /// Does `launchctl print` (macOS) / `crontab -l` (Linux) say the host worker is loaded?
     pub host_loaded: bool,
+    /// Folders under HOME whose permission bits are set once every file is written.
+    pub dir_modes: Vec<(String, u32)>,
 }
 
 pub fn scene(name: &'static str, prog: Prog) -> Scene {
@@ -122,6 +124,7 @@ pub fn scene(name: &'static str, prog: Prog) -> Scene {
         remote: None,
         boring_json: None,
         host_loaded: false,
+        dir_modes: Vec::new(),
     }
 }
 
@@ -156,6 +159,10 @@ impl Scene {
     }
     pub fn boring_json(mut self, s: &str) -> Self {
         self.boring_json = Some(s.to_owned());
+        self
+    }
+    pub fn dir_mode(mut self, path: &str, mode: u32) -> Self {
+        self.dir_modes.push((path.to_owned(), mode));
         self
     }
     pub fn host_loaded(mut self) -> Self {
@@ -326,6 +333,14 @@ fn stub_bin(work: &Path) -> PathBuf {
             "crontab",
             "#!/bin/sh\n[ -n \"$STUB_CRONTAB_TEXT\" ] && { printf '%s\\n' \"$STUB_CRONTAB_TEXT\"; exit 0; }\nexit 1\n",
         ),
+        // `kill -0` that answers with the scene's own words when it has some, and with the shell's
+        // own `kill` when it has none.
+        (
+            "kill",
+            "#!/bin/sh\n\
+             [ -n \"$STUB_KILL_MSG\" ] && { echo \"$STUB_KILL_MSG\" >&2; exit 1; }\n\
+             kill \"$@\"\n",
+        ),
         // The real `uname`, after leaving a file where the scene says: the collector asks for
         // its host name between looking at the markers and taking the lock, which is the moment
         // another collector could have finished a session of this batch.
@@ -333,6 +348,7 @@ fn stub_bin(work: &Path) -> PathBuf {
             "uname",
             "#!/bin/sh\n\
              [ -n \"$STUB_UNAME_TOUCH\" ] && : > \"$STUB_UNAME_TOUCH\"\n\
+             [ -n \"$STUB_UNAME_REMOVE\" ] && rm -f \"$STUB_UNAME_REMOVE\"\n\
              [ -n \"$STUB_UNAME_LOCK\" ] && { [ -e \"$STUB_UNAME_LOCK\" ] && echo present || echo absent; } > \"$STUB_UNAME_LOCK.seen\"\n\
              exec /usr/bin/uname \"$@\"\n",
         ),
@@ -468,6 +484,10 @@ pub fn run_side(
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
     }
+    for (dir, mode) in &scene.dir_modes {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(home.join(dir), std::fs::Permissions::from_mode(*mode)).unwrap();
+    }
     if scene.host_loaded {
         let plist = home.join("Library/LaunchAgents/com.ohmyboring.codex-ingest.plist");
         std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
@@ -539,6 +559,10 @@ pub fn run_side(
             .write_all(expand(&scene.stdin, &home, cwd).as_bytes());
     }
     let out = child.wait_with_output().unwrap();
+    for (dir, _) in &scene.dir_modes {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(home.join(dir), std::fs::Permissions::from_mode(0o755));
+    }
     let mut requests = engine.seen.lock().unwrap().clone();
     for (_, body) in &mut requests {
         mask_clocks(body);
@@ -559,9 +583,25 @@ pub fn run_side(
     }
 }
 
+/// The Python to run, as an absolute path, found once with the test process's own PATH. A scene
+/// may set the child's PATH to nothing at all (no `kill`, say); on Linux a bare `python3` is looked
+/// up in the child's PATH, so it must not be left to be.
+fn python_path() -> &'static PathBuf {
+    static PY: OnceLock<PathBuf> = OnceLock::new();
+    PY.get_or_init(|| {
+        let wanted = std::env::var("HOOK_PARITY_PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        if wanted.contains('/') {
+            return PathBuf::from(wanted);
+        }
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(&wanted))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("no {wanted} on PATH; set HOOK_PARITY_PYTHON"))
+    })
+}
+
 fn py_cmd(script: &Path) -> Command {
-    let py = std::env::var("HOOK_PARITY_PYTHON").unwrap_or_else(|_| "python3".to_owned());
-    let mut c = Command::new(py);
+    let mut c = Command::new(python_path());
     c.arg(script);
     c
 }
@@ -772,14 +812,49 @@ pub async fn both(
     (py, rs)
 }
 
+/// Both sides of every scene, in the scenes' own order. Scenes are independent (each has a HOME of
+/// its own), so they run on several workers at once, each with a fake engine of its own, because
+/// an engine holds the script and the requests of the scene that is running on it.
+/// `COLLECT_PARITY_JOBS` sets the workers (default 8).
+pub async fn run_all(all: Vec<Scene>) -> Vec<(Scene, Out, Out)> {
+    let jobs: usize = std::env::var("COLLECT_PARITY_JOBS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .max(1);
+    let mut queues: Vec<Vec<(usize, Scene)>> = (0..jobs).map(|_| Vec::new()).collect();
+    for (i, scene) in all.into_iter().enumerate() {
+        queues[i % jobs].push((i, scene));
+    }
+    let mut tasks = Vec::new();
+    for queue in queues.into_iter().filter(|q| !q.is_empty()) {
+        tasks.push(tokio::spawn(async move {
+            let (engine, door, dead) = fake_engine().await;
+            let work = tempfile::tempdir().unwrap();
+            let mut done = Vec::new();
+            for (i, scene) in queue {
+                let (py, rs) = both(&scene, &engine, &door, &dead, work.path()).await;
+                done.push((i, scene, py, rs));
+            }
+            done
+        }));
+    }
+    let mut all_done = Vec::new();
+    for t in tasks {
+        all_done.extend(t.await.unwrap());
+    }
+    all_done.sort_by_key(|(i, ..)| *i);
+    all_done
+        .into_iter()
+        .map(|(_, scene, py, rs)| (scene, py, rs))
+        .collect()
+}
+
 /// Run every scene on both sides and fail with the differences of each scene that has any.
 pub async fn check(all: Vec<Scene>) {
-    let (engine, door, dead) = fake_engine().await;
-    let work = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut passed = 0;
-    for scene in all {
-        let (py, rs) = both(&scene, &engine, &door, &dead, work.path()).await;
+    for (scene, py, rs) in run_all(all).await {
         let diffs = compare(&py, &rs);
         if diffs.is_empty() {
             passed += 1;
