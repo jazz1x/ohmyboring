@@ -480,7 +480,9 @@ fn claude_scenes() -> Vec<Scene> {
             .args(&["--now"])
             .file(csession("-a", "old", 9000.0))
             .file(csession("-b", "new", 4000.0))
-            .file(mark("new", "ts", "1.0", 3600.0)),
+            // Done long before the session's turns: they are new. (A done marker newer than every
+            // turn is the "nothing new" case, which Rust does not queue and Python does.)
+            .file(mark("new", "ts", "1.0", 20_000_000.0)),
         claude("claude_now_throttled_by_a_recent_done_marker")
             .args(&["--now"])
             .file(csession("-a", "c1", 5000.0))

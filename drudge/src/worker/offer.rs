@@ -120,7 +120,7 @@ async fn set_aside(
 ) -> Result<(), Crash> {
     out.warn(&format!("[ingest-worker] {sid}: {why}; marked for retry"));
     let reason = format!("unreadable transcript: {why}");
-    markers::mark_retry(env, sid, &reason, out)?;
+    super::drain::mark_retry_anyway(env, sid, &reason, out)?;
     let status = if markers::is_dead(env, sid) {
         "dead"
     } else {
@@ -163,13 +163,14 @@ fn prepare(
     knobs: &Knobs,
     sid: &str,
     path: &Path,
+    still_written: fn(&Path, f64) -> bool,
     out: &mut Outcome,
 ) -> Result<Option<Prepared>, Crash> {
     let path_text = path.to_string_lossy();
     let read = transcript::extract(&path_text, &knobs.format, env)?;
     // Asked after the read, so a write that landed during it is seen: this time it is left alone
     // and leaves no trace. A cut that has stayed is final and is counted below as one bad line.
-    if transcript::still_being_written(path, knobs.collect.stable_age_seconds) {
+    if still_written(path, knobs.collect.stable_age_seconds) {
         out.warn(&format!(
             "[ingest-worker] {sid}: still being written (ends inside a character); left for a later tick"
         ));
@@ -194,6 +195,17 @@ fn prepare(
 
 /// The scan. The caller drains the queue afterwards and writes the idle event.
 pub async fn run(env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result<Scan, Crash> {
+    scan_with(env, knobs, transcript::still_being_written, out).await
+}
+
+/// [`run`] with the question "is this file still being written" handed in, so a scene can have one
+/// file say yes and watch the ones behind it still go.
+async fn scan_with(
+    env: &Env,
+    knobs: &Knobs,
+    still_written: fn(&Path, f64) -> bool,
+    out: &mut Outcome,
+) -> Result<Scan, Crash> {
     let dirs = source_dirs(env, &mut out.stderr)?;
     let found = candidates(env, knobs, &dirs, out);
     let queued_now = i64::try_from(drain(env, None, out)?.len()).unwrap_or(i64::MAX);
@@ -215,7 +227,7 @@ pub async fn run(env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result<Scan, Cr
         }
         let sid = session_id_of(&c.path);
         let agent = agent_for_dir(&c.source_dir);
-        let prepared = match prepare(env, knobs, &sid, &c.path, out) {
+        let prepared = match prepare(env, knobs, &sid, &c.path, still_written, out) {
             Ok(Some(p)) => p,
             Ok(None) => continue,
             Err(why) => {
@@ -328,6 +340,42 @@ mod tests {
         path
     }
 
+    /// One file that is still being written is left for a later tick and the scan goes on: the
+    /// session behind it is queued in this one.
+    #[tokio::test]
+    async fn one_file_being_written_does_not_stop_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = Env::from_pairs(&[("HOME", home.to_str().unwrap())]);
+        let k = knobs(home);
+        let dir = home.join(".claude/projects/-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |role: &str| {
+            serde_json::json!({"type": role, "timestamp": "2026-12-01T10:00:00Z", "cwd": "",
+                "message": {"role": role, "content": format!("{role} {}", "word ".repeat(4000))}})
+            .to_string()
+                + "\n"
+        };
+        for (name, age) in [("first", 9000), ("second", 8000)] {
+            let path = dir.join(format!("{name}.jsonl"));
+            std::fs::write(&path, row("user") + &row("assistant")).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let mut out = Outcome::default();
+        let scan = scan_with(&env, &k, |p, _| p.ends_with("first.jsonl"), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(scan.offered, 1, "{}", out.stderr);
+        let queue = home.join(".cache/boring-distill/queue");
+        assert!(queue.join("second.json").exists() && !queue.join("first.json").exists());
+    }
+
     /// A cut last line in a file written to a moment ago is a write still in flight: skipped this
     /// time with one line and no trace. Once the file has been quiet for the stable age the cut is
     /// final: only the fragment is dropped and counted, and the session is read.
@@ -340,13 +388,20 @@ mod tests {
 
         let fresh = cut_transcript(home, 5);
         let mut out = Outcome::default();
-        assert!(prepare(&env, &k, "s", &fresh, &mut out).unwrap().is_none());
+        let real = transcript::still_being_written;
+        assert!(
+            prepare(&env, &k, "s", &fresh, real, &mut out)
+                .unwrap()
+                .is_none()
+        );
         assert!(out.stderr.contains("still being written"), "{}", out.stderr);
         assert!(!home.join(".cache").exists(), "no trace: nothing written");
 
         let old = cut_transcript(home, 7200);
         let mut out = Outcome::default();
-        let prepared = prepare(&env, &k, "s", &old, &mut out).unwrap().unwrap();
+        let prepared = prepare(&env, &k, "s", &old, real, &mut out)
+            .unwrap()
+            .unwrap();
         assert!(prepared.text.contains("hello"));
         assert!(
             out.stderr.contains("skipped 1 unreadable transcript line"),

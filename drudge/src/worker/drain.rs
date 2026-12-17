@@ -7,13 +7,13 @@
 
 use super::knobs::Knobs;
 use super::log;
-use super::queue_files::{drain, remove_if_unchanged};
+use super::queue_files::{drain, read_current, remove_if_unchanged, same_item};
 use crate::card_run::py_oserror;
 use crate::distill::budget;
 use crate::distill::model::Settings;
 use crate::distill::run::{DistillResult, Session, distill_session};
 use crate::hook::collect::write_door_closed_with;
-use crate::hook::queue::QueueItem;
+use crate::hook::queue::{QueueItem, Since};
 use crate::hook::{Crash, Env, Outcome, markers};
 use futures_util::FutureExt as _;
 use serde_json::json;
@@ -135,7 +135,12 @@ async fn attempt(
 
 /// A retry marker that cannot be read (not UTF-8) is thrown away and the count starts again, so one
 /// broken file does not end the tick; `Err` only when no marker can be written at all.
-fn mark_retry_anyway(env: &Env, sid: &str, reason: &str, out: &mut Outcome) -> Result<(), Crash> {
+pub(super) fn mark_retry_anyway(
+    env: &Env,
+    sid: &str,
+    reason: &str,
+    out: &mut Outcome,
+) -> Result<(), Crash> {
     if markers::mark_retry(env, sid, reason, out).is_ok() {
         return Ok(());
     }
@@ -145,6 +150,33 @@ fn mark_retry_anyway(env: &Env, sid: &str, reason: &str, out: &mut Outcome) -> R
     ));
     let _ = std::fs::remove_file(broken);
     markers::mark_retry(env, sid, reason, out).map(|_| ())
+}
+
+/// The session was queued again while this item was distilled (the file is not the item that was
+/// read): rewrite the file at once as the item the end hook would have queued had it run after the
+/// done marker — the text after what was just distilled, `since` the time the done marker gets.
+/// Nothing new, or less than the hook's floor: the file goes. A new text that does not begin with
+/// the old one keeps its text and only learns the `since`. The distill of the first part failing
+/// never gets here, so the new file stays as it is and holds everything.
+async fn carry_the_tail(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<(), Crash> {
+    let Some(now) = read_current(env, &item.session_id) else {
+        return Ok(()); // gone, or something nothing can read: not ours to rewrite
+    };
+    if same_item(&now, item) {
+        return Ok(());
+    }
+    let mut tail = now.clone();
+    tail.since = Some(Since::float(item.enqueued_at));
+    if let Some(rest) = now.text.strip_prefix(item.text.as_str()) {
+        if rest.trim_start_matches('\n').chars().count() < crate::hook::distill::MIN_CHARS {
+            remove_if_unchanged(env, &now)?;
+            return Ok(());
+        }
+        // The turns are joined by a line end; the hook's text for the same turns has none in front.
+        rest.trim_start_matches('\n').clone_into(&mut tail.text);
+    }
+    crate::hook::queue::enqueue(env, &tail, out).await?;
+    Ok(())
 }
 
 /// A queue file whose item was queued before the session's done time is that note's own: done. One
@@ -164,17 +196,17 @@ async fn drain_one(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<Set
         remove_if_unchanged(env, item)?;
         return Ok(settled("skipped", "already_done"));
     }
-    // A later turn of a session whose first part is in memory goes after that part: with no start
-    // the door would take it for the same note again and drop it.
-    let since = item
-        .since
-        .map(|s| s.secs)
-        .or_else(|| markers::done_time(env, sid));
     knob_kill(env, "before_distill");
-    match attempt(env, item, since, out).await {
+    match attempt(env, item, item.since.map(|s| s.secs), out).await {
         DistillResult::Ok => {
             knob_kill(env, "after_distill");
             knob_requeue(env, item);
+            // The file first, the marker second. A kill between them leaves the file already
+            // holding only the part that is not in memory, with its own `since`; the marker is
+            // missing, which costs nothing (the next tick distills that part and writes it).
+            // The other order would leave a file holding everything beside a marker that says part
+            // of it is done, and the part would be written twice or dropped as a duplicate.
+            carry_the_tail(env, item, out).await?;
             markers::mark_done(env, sid, Some(item.enqueued_at))?;
             knob_kill(env, "after_marker");
             remove_if_unchanged(env, item)?;
@@ -185,6 +217,7 @@ async fn drain_one(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<Set
             reason,
         }),
         DistillResult::Failed(reason) => {
+            knob_requeue(env, item);
             mark_retry_anyway(env, sid, &reason, out)?;
             if markers::is_dead(env, sid) {
                 remove_if_unchanged(env, item)?;

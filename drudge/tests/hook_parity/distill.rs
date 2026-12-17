@@ -1044,6 +1044,18 @@ async fn the_queue_file_is_mode_0600_from_both_hooks() {
 
 /// The scenes whose garbage line (one that is not cut off at its end) Rust counts and Python
 /// does not: the stderr line Rust adds.
+/// The scenes whose session is done, with no turn after the marker.
+fn nothing_new_after_done(scene: &str) -> bool {
+    matches!(
+        scene,
+        "throttle_outside"
+            | "session_end_ignores_throttle"
+            | "throttle_env_one_minute"
+            | "done_marker_newer_than_every_row"
+            | "rows_without_timestamps_with_a_done_marker"
+    )
+}
+
 fn counted_garbage_line(scene: &str) -> Option<&'static str> {
     match scene {
         "extraction_shapes" => Some("[omb-distill] skipped 1 unreadable transcript line(s)"),
@@ -1067,6 +1079,35 @@ async fn check(all: Vec<Scene>) {
             let line = format!("{counted}\n");
             assert!(rs.stderr.contains(&line), "{}: {:?}", scene.name, rs.stderr);
             rs.stderr = rs.stderr.replacen(&line, "", 1);
+        }
+        // C-PORT-S8-2b: a session that is in memory up to its end and has no new turn is not
+        // queued again. Python queues the whole transcript (the door throws the note away, the
+        // model has been paid, and the queueing takes the done marker away); Rust queues nothing
+        // and leaves the marker. The scene is the same, the answer is stated here.
+        if nothing_new_after_done(scene.name) {
+            assert!(
+                rs.stderr.contains("nothing new since the last note"),
+                "{}: {:?}",
+                scene.name,
+                rs.stderr
+            );
+            assert_eq!(rs.code, 0, "{}", scene.name);
+            assert!(
+                !rs.files.keys().any(|k| k.starts_with("queue/")),
+                "{}: {:?}",
+                scene.name,
+                rs.files.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                py.files.keys().any(|k| k.starts_with("queue/")),
+                "{}: Python no longer queues it",
+                scene.name
+            );
+            println!(
+                "PASS {:48} (nothing new: Python queues it again, Rust does not)",
+                scene.name
+            );
+            continue;
         }
         let diffs = compare(&py, &rs);
         if diffs.is_empty() {

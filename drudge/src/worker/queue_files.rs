@@ -26,6 +26,12 @@ fn read_item(path: &Path) -> Option<QueueItem> {
     parse_item(&text)
 }
 
+/// The session's queue file as it is now: `None` when there is none or nothing can read it.
+#[must_use]
+pub fn read_current(env: &Env, session_id: &str) -> Option<QueueItem> {
+    read_item(&item_path(env, session_id))
+}
+
 /// `<name>.bad`, or the first `<name>.bad.<n>` nobody has taken: a file set aside never overwrites
 /// one set aside before.
 fn bad_name(dir: &Path, name: &str) -> std::path::PathBuf {
@@ -238,5 +244,29 @@ mod tests {
         let read = drain(&env, None, &mut out).unwrap().remove(0);
         put(&env, "s.json", &item_json("s", 1.5, "second"));
         assert_eq!(remove_if_unchanged(&env, &read).unwrap(), Removed::Changed);
+    }
+
+    #[test]
+    fn the_same_words_queued_again_later_is_another_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        put(&env, "s.json", &item_json("s", 1.5, "same"));
+        let mut out = Outcome::default();
+        let read = drain(&env, None, &mut out).unwrap().remove(0);
+        put(&env, "s.json", &item_json("s", 7.5, "same"));
+        assert_eq!(remove_if_unchanged(&env, &read).unwrap(), Removed::Changed);
+        assert!(is_queued(&env, "s"));
+    }
+
+    #[test]
+    fn a_file_that_became_unreadable_is_not_the_item_and_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        put(&env, "s.json", &item_json("s", 1.5, "first"));
+        let mut out = Outcome::default();
+        let read = drain(&env, None, &mut out).unwrap().remove(0);
+        put(&env, "s.json", "{\"session_id\": ");
+        assert_eq!(remove_if_unchanged(&env, &read).unwrap(), Removed::Changed);
+        assert!(is_queued(&env, "s"), "the next drain sets it aside as .bad");
     }
 }

@@ -371,6 +371,62 @@ fn a_retry_marker_that_is_not_text_does_not_end_the_tick() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(home.statuses(), ["s1:failed", "s2:ok"]);
     assert!(home.has("queue/s1.json") && home.has("s2.ts"));
+    // The failure was counted, from one: the broken file is a marker again.
+    let counted = std::fs::read_to_string(home.marks().join("s1.retry")).unwrap();
+    assert!(counted.ends_with("\n1"), "{counted:?}");
+}
+
+/// A done marker an hour older than the item does not make the item done: only a time at or before
+/// the marker's does. The later turn is distilled.
+#[test]
+fn an_item_queued_an_hour_after_the_done_marker_is_not_done() {
+    let home = Home::new();
+    home.queue("s1", 1_700_003_600.0);
+    std::fs::write(home.marks().join("s1.ts"), "x").unwrap();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(home.marks().join("s1.ts"))
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+    let out = home.run("-=ok", None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(home.statuses(), ["s1:ok"]);
+}
+
+/// A try that is put off (the model is not ready, the day is closed) is not a failed try: no
+/// retry marker, the file stays, the done marker is not touched.
+#[test]
+fn a_deferred_try_leaves_no_retry_marker() {
+    let home = Home::new();
+    home.queue("s1", 1.0);
+    let out = home.run("s1=deferred:later", None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(home.statuses(), ["s1:deferred"]);
+    assert!(home.has("queue/s1.json") && !home.has("s1.retry") && !home.has("s1.dead"));
+}
+
+/// A session that goes dead on this try, while the end hook has queued it again, keeps the new
+/// file: only the item that was read is deleted.
+#[test]
+fn a_session_that_goes_dead_keeps_a_file_that_changed_meanwhile() {
+    let home = Home::new();
+    home.queue("s1", 1.0);
+    std::fs::write(home.marks().join("s1.retry"), "1.0\n4").unwrap();
+    let t = transcript(&home);
+    let rule = format!("s1={}", t.display());
+    let out = home.run_with("s1=failed:no model", &[("DRUDGE_TEST_REQUEUE", &rule)]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(home.statuses(), ["s1:dead"]);
+    assert!(home.has("s1.dead"));
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(home.marks().join("queue/s1.json")).unwrap())
+            .unwrap();
+    assert!(
+        kept["enqueued_at"].as_f64().unwrap() > 1_000_000.0,
+        "{kept}"
+    );
 }
 
 /// An item with no `enqueued_at` is set aside as `.bad` at once, and a second one of the same name
