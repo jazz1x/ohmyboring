@@ -1,4 +1,4 @@
-//! `/repairs/split-subjects` — claim subjects that differ only in spelling, grouped by `ingest::canon`.
+//! `/repairs/split-subjects` — claim subjects that differ only in spelling, grouped by `ingest::group_key`.
 //! Same wire as the Python door (`agents/door/door.py` `_repairs_split_subjects_*`): rows in, structs
 //! out, struct field order is the JSON key order.
 
@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::approved::py_int;
 use crate::claim_source::{all_params, is_py_space, last_param_opt};
-use crate::ingest::canon;
+use crate::ingest::group_key;
 
 /// Live claim rows, one `(subject, source_path)` per claim.
 pub const SUBJECTS_SQL: &str = "select subject, source_path from claim where superseded_at is null";
@@ -92,6 +92,12 @@ impl Settled {
 pub const DELETE_SQL: &str =
     "delete from claim where subject = any($1) and source_path = any($2) and superseded_at is null";
 pub const BLANK_SHA_SQL: &str = "update document set sha = '' where source_path = any($1)";
+/// The merge's decision, kept: the group's key → the spelling it was merged into. Ingest reads it
+/// so a reread of any note of the group writes that spelling, not its own folded one.
+pub const ALIAS_UPSERT_SQL: &str = "insert into claim_subject_alias (group_key, representative) values ($1, $2) \
+    on conflict (group_key) do update set representative = excluded.representative, merged_at = now()";
+pub const ALIAS_SELECT_SQL: &str =
+    "select group_key, representative from claim_subject_alias where group_key = any($1)";
 
 /// The `subject` of a POST body as Python's `body.get("subject")` truthiness reads it: anything
 /// falsy (or a body that is no object) is missing; a truthy non-string names no group.
@@ -115,23 +121,32 @@ pub fn parse_subject(body: &serde_json::Value) -> Subject {
     }
 }
 
-/// The group `subject` names and the notes whose claims carry one of its spellings (sorted).
-/// `subject` is the group's representative spelling or its folded (`canon`) name: a button value
-/// posted before the representative moved still finds its group.
-pub fn find_group(rows: &[(String, String)], subject: &str) -> Option<(Vec<String>, Vec<String>)> {
-    let folded = canon(subject);
+/// The group a merge acts on: the spelling it merges INTO, every spelling it holds, and the notes
+/// whose claims carry one of them (sorted).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub representative: String,
+    pub variants: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// The group `subject` names. `subject` is the group's representative spelling or its folded
+/// ([`group_key`]) name: a button value posted before the representative moved still finds its
+/// group. Any other spelling of the group names nothing (the door's 404).
+pub fn find_group(rows: &[(String, String)], subject: &str) -> Option<Found> {
     let group = group_split_subjects(rows)
         .into_iter()
-        .find(|g| g.subject == subject || canon(&g.subject) == folded)?;
+        .find(|g| g.subject == subject || group_key(&g.subject) == subject)?;
     let notes: BTreeSet<&str> = rows
         .iter()
         .filter(|(spelling, _)| group.variants.contains(spelling))
         .map(|(_, path)| path.as_str())
         .collect();
-    Some((
-        group.variants,
-        notes.into_iter().map(str::to_owned).collect(),
-    ))
+    Some(Found {
+        representative: group.subject,
+        variants: group.variants,
+        notes: notes.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 /// What the `variant` query values turned out to be.
@@ -144,9 +159,9 @@ pub enum Variants {
     Nul,
 }
 
-/// The spelling the group is named by: the raw spelling with the most rows. A tie keeps the
-/// folded name (`canon`) as the name, as before; with no spelling ahead of the rest the folded
-/// name stands in even if it is not itself one of the spellings.
+/// The spelling the group is merged into and named by: the raw spelling with the most rows. A tie
+/// keeps the folded name ([`group_key`]) as the name, as before; with no spelling ahead of the
+/// rest the folded name stands in even if it is not itself one of the spellings.
 fn representative(folded: &str, spellings: &BTreeMap<&str, i64>) -> String {
     let top = spellings.values().copied().max().unwrap_or(0);
     let mut leaders = spellings.iter().filter(|(_, rows)| **rows == top);
@@ -156,15 +171,15 @@ fn representative(folded: &str, spellings: &BTreeMap<&str, i64>) -> String {
     }
 }
 
-/// Buckets by `ingest::canon`; a bucket with 2+ distinct raw spellings is a repair candidate,
-/// named by its most-used raw spelling (a tie: the folded name). Most rows first; a tie goes to
-/// the smaller canon in code point order (Rust `str` order is the UTF-8 byte order, which is
-/// code point order).
+/// Buckets by [`group_key`] (`ingest::canon`, a dot counting like `-`); a bucket with 2+ distinct
+/// raw spellings is a repair candidate, named by its most-used raw spelling (a tie: the folded
+/// name). Most rows first; a tie goes to the smaller key in code point order (Rust `str` order is
+/// the UTF-8 byte order, which is code point order).
 pub fn group_split_subjects(rows: &[(String, String)]) -> Vec<Group> {
     type Bucket<'a> = (BTreeMap<&'a str, i64>, BTreeSet<&'a str>);
     let mut buckets: BTreeMap<String, Bucket<'_>> = BTreeMap::new();
     for (subject, source_path) in rows {
-        let (spellings, notes) = buckets.entry(canon(subject)).or_default();
+        let (spellings, notes) = buckets.entry(group_key(subject)).or_default();
         *spellings.entry(subject).or_insert(0) += 1;
         notes.insert(source_path);
     }
@@ -277,10 +292,45 @@ mod tests {
         let by_representative = find_group(&rows, "Claude_MD");
         assert_eq!(by_representative, find_group(&rows, "claude-md"));
         assert_eq!(
-            by_representative.map(|(_, notes)| notes),
+            by_representative.map(|found| found.notes),
             Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
         );
         assert!(find_group(&rows, "other").is_none());
+    }
+
+    // The owner's 12-17 decision: a dot counts like `-`, `_` and a space, and the group is merged
+    // INTO its most-used spelling.
+    #[test]
+    fn dotted_dashed_and_spaced_spellings_are_one_group_named_by_the_most_used() {
+        let mut rows: Vec<(String, String)> =
+            (0..3).map(|i| row("claude.md", &format!("n{i}"))).collect();
+        rows.extend((0..2).map(|i| row("claude md", &format!("m{i}"))));
+        rows.push(row("claude-md", "k"));
+        let groups = group_split_subjects(&rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].subject, "claude.md");
+        assert_eq!(groups[0].variants, ["claude md", "claude-md", "claude.md"]);
+        assert_eq!(groups[0].rows, 6);
+        let found = find_group(&rows, "claude.md");
+        assert_eq!(
+            found
+                .as_ref()
+                .map(|f| (f.representative.as_str(), f.notes.len())),
+            Some(("claude.md", 6))
+        );
+        assert_eq!(find_group(&rows, "claude-md"), found);
+    }
+
+    #[test]
+    fn a_tie_with_a_dotted_spelling_is_named_by_the_group_key() {
+        let rows = vec![row("claude.md", "a"), row("claude md", "b")];
+        assert_eq!(group_split_subjects(&rows)[0].subject, "claude-md");
+    }
+
+    #[test]
+    fn a_dotted_subject_alone_is_not_a_group() {
+        let rows = vec![row("claude.md", "a"), row("claude.md", "b")];
+        assert_eq!(group_split_subjects(&rows).len(), 0);
     }
 
     // Python int() on the limit edge inputs, measured on the door (fixture split_subjects_python.json).

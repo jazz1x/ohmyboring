@@ -375,3 +375,333 @@ async fn merge_that_fails_midway_changes_no_row() {
         "claim rows, blanked notes"
     );
 }
+
+// ── C-CARD-POLISH1 W7: the merge writes the spelling the card names ─────────────────────────────
+
+/// A note whose claims are `(subject, predicate, value)` as written — the spelling is the note's.
+fn claims_note(claims: &[(&str, &str, &str)]) -> String {
+    let claims = claims
+        .iter()
+        .map(|(subject, predicate, value)| {
+            format!(
+                "  - subject: \"{subject}\"\n    predicate: {predicate}\n    value: {value}\n    kind: fact\n    confidence: certain"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "---\norigin: personal\nproject: \"\"\nkind: note\ntags: []\ntools: []\nconcepts: []\nclaims:\n{claims}\n---\n\nbody\n"
+    )
+}
+
+/// One scene's notes on disk and the store they are read into. Every name carries `t`, so scenes
+/// do not see each other's rows in the shared test database.
+struct Vault {
+    store: Store,
+    db: tokio_postgres::Client,
+    dir: tempfile::TempDir,
+    t: String,
+    paths: Vec<String>,
+}
+
+impl Vault {
+    async fn open(dsn: &str) -> Self {
+        let t = format!(
+            "w7x{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        Self {
+            store: Store::open(dsn, 1024).await.expect("open store"),
+            db: raw_client(dsn).await,
+            dir: tempfile::tempdir().unwrap(),
+            t,
+            paths: Vec::new(),
+        }
+    }
+
+    /// `base` + `ext` spelled three ways, as the notes write it.
+    fn dotted(&self) -> String {
+        format!("{}.md", self.t)
+    }
+    fn dashed(&self) -> String {
+        format!("{}-md", self.t)
+    }
+    fn spaced(&self) -> String {
+        format!("{} md", self.t)
+    }
+
+    fn write(&mut self, name: &str, claims: &[(&str, &str, &str)]) -> String {
+        let path = self.dir.path().join(format!("{}-{name}.md", self.t));
+        std::fs::write(&path, claims_note(claims)).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        self.paths.push(path.clone());
+        path
+    }
+
+    async fn ingest(&self, path: &str) {
+        let cfg = crate::config::BoringConfig::default();
+        crate::ingest::ingest_file_with::<
+            crate::ingest::DefaultChunker,
+            crate::ingest::FrontmatterGraphExtractor,
+            _,
+        >(&self.store, &ZeroEmbed, &cfg, path)
+        .await
+        .map_err(|e| format!("ingest {path}: {e:#}"))
+        .unwrap();
+    }
+
+    async fn ingest_all(&self) {
+        for path in &self.paths {
+            self.ingest(path).await;
+        }
+    }
+
+    /// What a merge's blanked sha brings: every note read again.
+    async fn reread_all(&self) {
+        self.db
+            .execute(
+                "update document set sha = '' where source_path = any($1)",
+                &[&self.paths],
+            )
+            .await
+            .unwrap();
+        self.ingest_all().await;
+    }
+
+    /// `subject → live rows` of this scene's notes.
+    async fn subjects(&self) -> std::collections::BTreeMap<String, i64> {
+        self.db
+            .query(
+                "select subject, count(*) from claim where source_path = any($1) \
+                 and superseded_at is null group by subject",
+                &[&self.paths],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// The name the card would put on this scene's group (`GET /repairs/split-subjects`).
+    async fn card_names(&self, dsn: &str) -> Option<String> {
+        let router = build_router(state_with(
+            Some(Store::open(dsn, 1024).await.unwrap()),
+            Some(OWNER_TOKEN),
+        ));
+        let (status, body) =
+            call(&router, "GET", "/repairs/split-subjects?limit=50", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["variants"].to_string().contains(&self.t))
+            .map(|g| g["subject"].as_str().unwrap().to_owned())
+    }
+
+    async fn merge(&self, name: &str) {
+        let merged = self
+            .store
+            .merge_split_subject(name, crate::serve::owner::Standing::Owner)
+            .await
+            .unwrap();
+        assert!(merged.is_some(), "no group named {name}");
+    }
+
+    async fn alias(&self) -> Option<(String, String)> {
+        self.db
+            .query_opt(
+                "select group_key, representative from claim_subject_alias where group_key like $1",
+                &[&format!("{}%", self.t)],
+            )
+            .await
+            .unwrap()
+            .map(|r| (r.get(0), r.get(1)))
+    }
+
+    async fn forget(&self) {
+        let like = format!("%{}%", self.t);
+        self.db
+            .execute("delete from claim where source_path like $1", &[&like])
+            .await
+            .unwrap();
+        self.db
+            .execute("delete from document where source_path like $1", &[&like])
+            .await
+            .unwrap();
+        self.db
+            .execute(
+                "delete from edge where src like $1 or dst like $1",
+                &[&like],
+            )
+            .await
+            .unwrap();
+        self.db
+            .execute("delete from node where id like $1", &[&like])
+            .await
+            .unwrap();
+        self.db
+            .execute(
+                "delete from claim_subject_alias where group_key like $1",
+                &[&like],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// The trio `claude.md` · `claude-md` · `claude md`, dotted the most: one group named by the dotted
+/// spelling; after the merge and the reread every row says it — the name the card showed — and a
+/// later reread of any note, or a new note in another spelling, does not turn it back.
+#[tokio::test]
+async fn merge_writes_the_spelling_the_card_names_and_a_reread_keeps_it() {
+    let Some(dsn) = dsn() else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut v = Vault::open(&dsn).await;
+    let (dotted, dashed, spaced) = (v.dotted(), v.dashed(), v.spaced());
+    for i in 1..=4 {
+        v.write(&format!("d{i}"), &[(&dotted, &format!("p{i}"), "v")]);
+    }
+    for i in 5..=6 {
+        v.write(&format!("s{i}"), &[(&spaced, &format!("p{i}"), "v")]);
+    }
+    v.write("k7", &[(&dashed, "p7", "v")]);
+    v.ingest_all().await;
+    // the notes say three spellings; the rows already hold two (a dot stays, a space folds to `-`)
+    assert_eq!(
+        v.subjects().await,
+        [(dashed.clone(), 3), (dotted.clone(), 4)].into()
+    );
+
+    let shown = v.card_names(&dsn).await.expect("the card shows the group");
+    assert_eq!(shown, dotted, "the card names the most-used spelling");
+    v.merge(&shown).await;
+    v.reread_all().await;
+
+    assert_eq!(
+        v.subjects().await,
+        [(shown.clone(), 7)].into(),
+        "the card's name is what is stored"
+    );
+    assert_eq!(v.alias().await, Some((dashed.clone(), dotted.clone())));
+    assert_eq!(v.card_names(&dsn).await, None, "one spelling is no group");
+
+    v.reread_all().await;
+    assert_eq!(
+        v.subjects().await,
+        [(shown.clone(), 7)].into(),
+        "a reread keeps the merged spelling"
+    );
+
+    let late = v.write("late", &[(&format!("{} MD", v.t), "p8", "v")]);
+    v.ingest(&late).await;
+    assert_eq!(
+        v.subjects().await,
+        [(shown, 8)].into(),
+        "a new note in another spelling joins it"
+    );
+    v.forget().await;
+}
+
+/// No spelling ahead of the rest: the group is merged into its folded name, which is no spelling
+/// of the dotted note — that note's row still follows.
+#[tokio::test]
+async fn a_tie_merges_into_the_folded_name() {
+    let Some(dsn) = dsn() else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut v = Vault::open(&dsn).await;
+    let (dotted, dashed, spaced) = (v.dotted(), v.dashed(), v.spaced());
+    v.write("a", &[(&dotted, "p1", "v")]);
+    v.write("b", &[(&spaced, "p2", "v")]);
+    v.ingest_all().await;
+    let shown = v.card_names(&dsn).await.expect("the card shows the group");
+    assert_eq!(shown, dashed);
+    v.merge(&shown).await;
+    v.reread_all().await;
+    assert_eq!(v.subjects().await, [(dashed.clone(), 2)].into());
+    assert_eq!(v.alias().await, Some((dashed, shown)));
+    v.forget().await;
+}
+
+/// One note that says the same slot in two spellings has two rows before the merge and one after;
+/// the reread must not trip over its own key.
+#[tokio::test]
+async fn a_note_with_two_spellings_of_one_slot_collapses_to_one_row() {
+    let Some(dsn) = dsn() else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut v = Vault::open(&dsn).await;
+    let (dotted, dashed, spaced) = (v.dotted(), v.dashed(), v.spaced());
+    v.write("x", &[(&dotted, "p", "first"), (&spaced, "p", "second")]);
+    v.write("y1", &[(&dotted, "p9", "v")]);
+    v.write("y2", &[(&dotted, "p10", "v")]);
+    v.ingest_all().await;
+    assert_eq!(
+        v.subjects().await,
+        [(dashed, 1), (dotted.clone(), 3)].into()
+    );
+    v.merge(&dotted).await;
+    v.reread_all().await;
+    assert_eq!(v.subjects().await, [(dotted.clone(), 3)].into());
+    let value: String = v
+        .db
+        .query_one(
+            "select value from claim where subject = $1 and predicate = 'p' and superseded_at is null",
+            &[&dotted],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(value, "second", "the later claim of the note wins the slot");
+    v.forget().await;
+}
+
+/// Without the owner's standing an owner-written note is left as it is — the decision is still
+/// kept, so the note joins the merged spelling the day it is read again.
+#[tokio::test]
+async fn an_owner_held_note_keeps_its_rows_but_the_decision_is_kept() {
+    let Some(dsn) = dsn() else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut v = Vault::open(&dsn).await;
+    let (dotted, dashed, spaced) = (v.dotted(), v.dashed(), v.spaced());
+    let held = v.write("held", &[(&spaced, "p1", "v")]);
+    v.write("a", &[(&dotted, "p2", "v")]);
+    v.write("b", &[(&dotted, "p3", "v")]);
+    v.ingest_all().await;
+    v.db.execute(
+        "update document set author = 'owner' where source_path = $1",
+        &[&held],
+    )
+    .await
+    .unwrap();
+    let merged = v
+        .store
+        .merge_split_subject(&dotted, crate::serve::owner::Standing::NotOwner)
+        .await
+        .unwrap()
+        .expect("a group");
+    assert_eq!(merged.owner_held, std::slice::from_ref(&held));
+    assert_eq!(
+        v.subjects().await,
+        [(dashed.clone(), 1)].into(),
+        "only the held note's row is left"
+    );
+    for path in v.paths.iter().filter(|p| **p != held) {
+        v.ingest(path).await;
+    }
+    assert_eq!(v.alias().await, Some((dashed.clone(), dotted.clone())));
+    assert_eq!(v.subjects().await, [(dashed, 1), (dotted, 2)].into());
+    v.forget().await;
+}

@@ -26,6 +26,14 @@ _DB = "door_split_superseded_test"
 _BASELINE = ROOT / "data" / "schema" / "baseline.sql"
 
 
+# The engine's schema owns this table (drudge/src/store.rs); the baseline snapshot predates it.
+_ALIAS_DDL = """
+CREATE TABLE IF NOT EXISTS public.claim_subject_alias (
+    group_key text PRIMARY KEY, representative text NOT NULL, merged_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+
+
 def _baseline_sql() -> str:
     lines = _BASELINE.read_text().splitlines()
     return "\n".join(line for line in lines if not line.startswith("\\"))
@@ -41,6 +49,7 @@ class SplitSubjectsIgnoreSuperseded(unittest.TestCase):
         cls.dsn = make_conninfo(_ADMIN_DSN, dbname=_DB)
         with psycopg.connect(cls.dsn, autocommit=True) as conn:
             conn.execute(_baseline_sql())
+            conn.execute(_ALIAS_DDL)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -52,6 +61,7 @@ class SplitSubjectsIgnoreSuperseded(unittest.TestCase):
         self.addCleanup(self.conn.close)
         self.conn.execute("DELETE FROM claim")
         self.conn.execute("DELETE FROM document")
+        self.conn.execute("DELETE FROM claim_subject_alias")
         env = mock.patch.dict(os.environ, {"DOOR_PG_DSN": self.dsn})
         env.start()
         self.addCleanup(env.stop)
@@ -92,6 +102,26 @@ class SplitSubjectsIgnoreSuperseded(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(self._rows(), [("Baz Qux", True)])
+
+    def test_merge_of_the_dotted_trio_keeps_the_decision_the_reread_reads(self) -> None:
+        # C-CARD-POLISH1 W7 (owner 12-17): claude.md · claude-md · claude md are one group, merged
+        # into the most-used spelling; the alias is what the engine's ingest consults.
+        for i, subject in enumerate(["claude.md", "claude.md", "claude-md", "claude md"]):
+            self._claim(subject, f"n{i}.md", superseded=False)
+            self.conn.execute("INSERT INTO document (source_path, sha) VALUES (%s, 'abc')", (f"n{i}.md",))
+        groups = door._group_split_subjects(door._fetch_split_subject_rows())
+        self.assertEqual([g["subject"] for g in groups], ["claude.md"])
+
+        with mock.patch.object(door, "_reread_in_background"):
+            result = door._merge_split_subject("claude.md", door.Standing.OWNER)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(self._rows(), [], "every live row of the group is read again")
+        self.assertEqual(
+            self.conn.execute("SELECT group_key, representative FROM claim_subject_alias").fetchall(),
+            [("claude-md", "claude.md")],
+        )
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM document WHERE sha = ''").fetchone(), (4,))
 
 
 if __name__ == "__main__":

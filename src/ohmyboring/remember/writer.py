@@ -377,6 +377,8 @@ class _GraphJob:
     path: str
     valid_from: datetime
     anchors: list = field(default_factory=list)
+    #: 이름 합치기가 정한 철자 — 묶음 키(graph.group_key) → 합친 철자. 엔진의 SubjectAliases.
+    aliases: dict[str, str] = field(default_factory=dict)
 
 
 class _WriteFailure(Exception):
@@ -1001,21 +1003,34 @@ def _upsert_claim_node(cur: Any, project: str, path: str, slot: tuple[str, str],
     return written
 
 
-def _claim_slot(claim: Any) -> tuple[str, str] | None:
-    """claim 하나가 실제로 쓰이는 캐논 슬롯 — 비거나 한자면 엔진이 걸러낸다(ingest.rs:220-227)."""
-    subject = _graph.canon(claim.subject)
+_ALIAS_SQL = "SELECT group_key, representative FROM claim_subject_alias WHERE group_key = ANY(%(keys)s)"
+
+
+def _subject_aliases(cur: Any, claims: list) -> dict[str, str]:
+    """노트 claim 들의 묶음이 합쳐진 철자 — 엔진 claim_aliases(ingest.rs). 묶음 키가 없으면 묻지 않는다."""
+    keys = sorted({_graph.group_key(c.subject) for c in claims} - {""})
+    if not keys:
+        return {}
+    cur.execute(_ALIAS_SQL, {"keys": keys})
+    return {group_key: representative for group_key, representative in cur.fetchall()}
+
+
+def _claim_slot(claim: Any, aliases: dict[str, str]) -> tuple[str, str] | None:
+    """claim 하나가 실제로 쓰이는 슬롯 — 비거나 한자면 엔진이 걸러낸다(ingest.rs:220-227).
+    subject 는 캐논 철자, 단 이름 합치기가 묶음의 철자를 정했으면 그 철자(aliases)."""
+    folded = _graph.canon(claim.subject)
     predicate = _graph.canon(claim.predicate)
     value = claim.value.strip()
-    if not subject or not predicate or not value or _graph.has_han(subject) or _graph.has_han(value):
+    if not folded or not predicate or not value or _graph.has_han(folded) or _graph.has_han(value):
         return None
-    return (subject, predicate)
+    return (aliases.get(_graph.group_key(claim.subject), folded), predicate)
 
 
 def _upsert_claim(  # noqa: PLR0913
     cur: Any, deps: EmbedSeam, job: _GraphJob, claim: Any, stats: _Stats, timers: _Timers
 ) -> None:
     """claim 행 하나 — unchanged 프로브·임베딩(임베딩 칸에 잰다)·upsert·봉인·said_by 거울·노드/간선."""
-    slot = _claim_slot(claim)
+    slot = _claim_slot(claim, job.aliases)
     if slot is None:
         return
     subject, predicate = slot
@@ -1081,7 +1096,11 @@ def _extract_graph(cur: Any, deps: EmbedSeam, job: _GraphJob, stats: _Stats, tim
     cur.execute(_CLEAR_SEMANTIC_SQL, {"doc": doc, "kinds": list(SEMANTIC_EDGE_KINDS)})
     _write_tool_edges(cur, doc, job.front.tools, stats)
     _write_concept_edges(cur, doc, job.front.concepts, stats)
-    job = replace(job, anchors=_from_note_body(job.front.project, job.body) if job.front.project else [])
+    job = replace(
+        job,
+        anchors=_from_note_body(job.front.project, job.body) if job.front.project else [],
+        aliases=_subject_aliases(cur, job.front.claims),
+    )
     for claim in job.front.claims:
         _upsert_claim(cur, deps, job, claim, stats, timers)
 

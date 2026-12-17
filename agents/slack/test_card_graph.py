@@ -3123,11 +3123,37 @@ class HeldRepairSubjectsTests(unittest.TestCase):
             card_live._held_repair_subjects()
 
 
+class RepairBodyNamesTheSpellingItMergesIntoTests(unittest.TestCase):
+    """C-CARD-POLISH1 W7 (owner 12-17): the card says 「`변종` 로 적힌 …철자를 `대표` 로 통일합니다」 and the
+    merge writes exactly that 대표 (door/engine: the group is merged INTO its most-used spelling)."""
+
+    @staticmethod
+    def _text(subject: str, variants: list[str]) -> str:
+        from ohmyboring.i18n import ko
+
+        repair = cc.Repair(subject=subject, variants=variants, rows=9, notes=3)
+        block = card_view._repair_section_block(repair, ko.STRINGS)
+        return block["text"]["text"]
+
+    def test_the_dotted_trio_is_merged_into_the_dotted_spelling(self):
+        text = self._text("claude.md", ["claude md", "claude-md", "claude.md"])
+        self.assertIn("`claude md`", text)
+        self.assertTrue(text.rstrip().split("\n")[-1].startswith("철자를 `claude.md`"), text)
+
+    def test_the_spelling_it_merges_into_is_never_shown_as_the_one_that_changes(self):
+        # sorted() puts `Claude_MD` first; saying 「`Claude_MD` 로 적힌 … `Claude_MD` 로 통일」 would be empty
+        text = self._text("Claude_MD", ["Claude_MD", "claude md"])
+        self.assertTrue(text.startswith("`claude md`"), text)
+        self.assertIn("철자를 `Claude_MD`", text)
+
+
 class FoldSubjectTests(unittest.TestCase):
-    def test_it_folds_like_the_engines_canon(self):
+    def test_it_folds_like_the_engines_group_key(self):
         self.assertEqual(cc.fold_subject("  OH-my  Boring  DB "), "oh-my-boring-db")
         self.assertEqual(cc.fold_subject("a_b--c"), "a-b-c")
-        self.assertEqual(cc.fold_subject("Claude.MD"), "claude.md")
+        # a dot counts like `-`, `_` and a space (C-CARD-POLISH1 W7, owner 12-17)
+        self.assertEqual(cc.fold_subject("Claude.MD"), "claude-md")
+        self.assertEqual(cc.fold_subject("claude.md"), cc.fold_subject("claude md"))
 
 
 class WorkLineTests(unittest.TestCase):

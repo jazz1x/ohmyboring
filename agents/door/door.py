@@ -1652,6 +1652,12 @@ _SPLIT_DELETE_SQL = (
     "delete from claim where subject = any(%s) and source_path = any(%s) and superseded_at is null"
 )
 _SPLIT_UPDATE_SQL = "update document set sha = '' where source_path = any(%s)"
+# The merge's decision, kept (the engine's `claim_subject_alias`): group key -> the spelling the
+# group was merged into. The engine's ingest reads it so the reread writes that spelling.
+_SPLIT_ALIAS_SQL = (
+    "insert into claim_subject_alias (group_key, representative) values (%s, %s)"
+    " on conflict (group_key) do update set representative = excluded.representative, merged_at = now()"
+)
 _OWNER_NOTES_SQL = "select source_path from document where author = 'owner' and source_path = any(%s)"
 
 
@@ -1695,14 +1701,21 @@ def _canon_py(s: str) -> str:
     return "".join(out)
 
 
+def _group_key_py(s: str) -> str:
+    """Python mirror of the engine's `ingest::group_key`: `canon` after a dot counts like `-`, `_`
+    and a space (`claude.md`, `claude-md`, `claude md` are one group). Grouping only — the
+    claim slot stays keyed by plain `canon`."""
+    return _canon_py(s.replace(".", "-"))
+
+
 def _group_split_subjects(rows: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    """rows: every (subject, source_path) in `claim`. A canon bucket is a repair candidate only
+    """rows: every (subject, source_path) in `claim`. A group bucket is a repair candidate only
     when it still holds 2+ distinct raw spellings — a single spelling is not split. The group is
-    named by the raw spelling with the most rows (C-CARD-POLISH1 W7); a tie keeps the folded
-    name, as before."""
+    named — and merged into — the raw spelling with the most rows (C-CARD-POLISH1 W7); a tie
+    keeps the folded name (the group key)."""
     buckets: dict[str, dict[str, Any]] = {}
     for subject, source_path in rows:
-        bucket = buckets.setdefault(_canon_py(subject), {"variant_rows": {}, "notes": set()})
+        bucket = buckets.setdefault(_group_key_py(subject), {"variant_rows": {}, "notes": set()})
         bucket["variant_rows"][subject] = bucket["variant_rows"].get(subject, 0) + 1
         bucket["notes"].add(source_path)
     groups = []
@@ -1724,8 +1737,8 @@ def _group_split_subjects(rows: list[tuple[str, str]]) -> list[dict[str, Any]]:
 
 
 def _count_variants(rows: list[tuple[str, str]], target: str) -> int:
-    folded = _canon_py(target)  # the group's name may be its most-used raw spelling
-    return len({subject for subject, _ in rows if _canon_py(subject) == folded})
+    key = _group_key_py(target)  # the group's name may be its most-used raw spelling
+    return len({subject for subject, _ in rows if _group_key_py(subject) == key})
 
 
 def _split_subjects_connect() -> psycopg.Connection:
@@ -2050,10 +2063,14 @@ def _merge_split_subject(
     `None` means `subject` names no live 2+-variant group — the door's 404."""
     rows = _fetch_split_subject_rows()
     groups = _group_split_subjects(rows)
-    folded = _canon_py(subject)  # a press posted before the group's name moved still finds it
-    match = next((g for g in groups if g["subject"] == subject or _canon_py(g["subject"]) == folded), None)
+    # a press posted before the group's name moved still finds it by the group key; another spelling is a 404
+    match = next(
+        (g for g in groups if subject in (g["subject"], _group_key_py(g["subject"]))),
+        None,
+    )
     if match is None:
         return None
+    representative = match["subject"]
     variants = match["variants"]
     notes = sorted({path for raw_subject, path in rows if raw_subject in variants})
 
@@ -2062,6 +2079,9 @@ def _merge_split_subject(
         with conn.cursor() as cur:
             owner_held = _owner_held(cur, standing, notes)
             touched = [path for path in notes if path not in owner_held]
+            # the decision is written before the rows go, in the same transaction: the engine's
+            # reread then writes the group under `representative`, whatever spelling a note carries
+            cur.execute(_SPLIT_ALIAS_SQL, (_group_key_py(representative), representative))
             cur.execute(_SPLIT_DELETE_SQL, (variants, touched))
             deleted_rows = cur.rowcount
             cur.execute(_SPLIT_UPDATE_SQL, (touched,))

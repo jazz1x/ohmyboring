@@ -505,9 +505,11 @@ def _repair_section_block(repair: Repair, strings: dict[str, str]) -> dict:
             subject_euro=josa.particle(repair.subject, "euro"),
         )
         return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
+    # the spelling the group is merged INTO is never the one shown as the spelling that changes
+    variant = next((v for v in repair.variants if v != repair.subject), repair.variants[0])
     body = strings["repair_body"].format(
-        variant=repair.variants[0],
-        variant_ira=josa.particle(repair.variants[0], "ira"),
+        variant=variant,
+        variant_ira=josa.particle(variant, "ira"),
         rows=f"{repair.rows:,}",
         notes=repair.notes,
         subject=repair.subject,

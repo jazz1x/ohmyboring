@@ -13,7 +13,7 @@ use super::py::{Exc, Py};
 use super::pyd::{self, FieldError};
 use super::review::REVIEW_DEFER_WINDOW_HOURS;
 use super::types::{Repair, RepairJudgment, RepairKind};
-use crate::ingest::canon;
+use crate::ingest::group_key;
 use crate::verdict_window::py_repr;
 use std::collections::{BTreeMap, HashSet};
 
@@ -353,7 +353,7 @@ fn count(payload: &Py, key: &str) -> Result<i64, Stop> {
 /// merged rows.
 pub async fn read(door: &Door) -> Result<Lane, Stop> {
     let held = held(door).await?;
-    let held_folded: HashSet<String> = held.iter().map(|s| canon(s)).collect();
+    let held_folded: HashSet<String> = held.iter().map(|s| group_key(s)).collect();
     let split = door
         .json(&format!(
             "/repairs/split-subjects?limit={REPAIRS_SCAN_LIMIT}"
@@ -392,7 +392,7 @@ pub async fn read(door: &Door) -> Result<Lane, Stop> {
         // the group's name is its most-used spelling, which moves: a hold or comment matches by fold
         if subject
             .as_str()
-            .is_some_and(|s| held.contains(s) || held_folded.contains(&canon(s)))
+            .is_some_and(|s| held.contains(s) || held_folded.contains(&group_key(s)))
         {
             continue;
         }

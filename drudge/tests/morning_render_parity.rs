@@ -838,6 +838,64 @@ fn repair_scenes() -> Vec<Case> {
                 );
             },
         ),
+        // C-CARD-POLISH1 W7 (owner 12-17): a dot counts like `-`, `_` and a space, so the three
+        // spellings are one group named by the most-used one, and the merge writes that spelling.
+        with(
+            "polish-a-dotted-group-says-the-spelling-it-merges-into",
+            vec![Expect::Has("`claude.md`"), Expect::Has("`claude md`")],
+            |c| {
+                c.split = json!({"groups": [group("claude.md", &["claude md", "claude-md", "claude.md"], 9, 3)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-a-hold-under-the-dashed-name-rests-the-dotted-group",
+            vec![Expect::Lacks("claude.md")],
+            |c| {
+                c.split = json!({"groups": [group("claude.md", &["claude md", "claude-md", "claude.md"], 9, 3)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "claude-md"}))],
+                );
+            },
+        ),
+        with(
+            "polish-the-spelling-that-changes-is-never-the-one-merged-into",
+            vec![Expect::Has("`claude md`")],
+            |c| {
+                c.split = json!({"groups": [group("Claude_MD", &["Claude_MD", "claude md"], 9, 2)],
+                    "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Claude_MD",
+                        &["Claude_MD", "claude md"],
+                        "same_name",
+                    )],
+                );
+            },
+        ),
         with(
             "held-concept-is-skipped",
             vec![Expect::Lacks("deploying")],
@@ -3793,14 +3851,14 @@ fn fit_scenes() -> Vec<Case> {
             "fit-whole-card-with-every-lane",
             0,
             vec![
-                Expect::Fit("chars", 8763),
+                Expect::Fit("chars", 8761),
                 Expect::Fit("samples_shown", 2),
                 Expect::LeftOut(0),
             ],
         ),
         full_scene(
             "fit-second-sample-goes-first",
-            238,
+            240,
             vec![
                 Expect::Fit("chars", 8496),
                 Expect::Fit("text_max", 200),
@@ -3810,7 +3868,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-review-row-goes-next-exactly-9000",
-            1449,
+            1451,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 1),
@@ -3819,7 +3877,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-char-more-and-a-second-review-row-goes",
-            1450,
+            1452,
             vec![
                 Expect::Fit("chars", 8065),
                 Expect::Fit("left_out_reviews", 2),
@@ -3827,7 +3885,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-two-review-rows-exactly-9000",
-            2385,
+            2387,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 2),
@@ -3835,7 +3893,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-review-row-exactly-9000",
-            3321,
+            3323,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 3),
@@ -3844,7 +3902,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-repair-row-exactly-9000",
-            4073,
+            4074,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 1),
@@ -3881,7 +3939,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(50),
                 Expect::LeftOut(0),
-                Expect::Fit("chars", 8536),
+                Expect::Fit("chars", 8535),
             ],
             |c| {
                 empty(c);
@@ -3896,7 +3954,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(47),
                 Expect::LeftOut(1),
-                Expect::Fit("chars", 7968),
+                Expect::Fit("chars", 7967),
             ],
             |c| {
                 empty(c);
@@ -3917,7 +3975,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 53));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 56));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);
@@ -3930,7 +3988,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 54));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 57));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);

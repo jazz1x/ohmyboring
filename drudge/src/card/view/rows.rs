@@ -559,7 +559,13 @@ fn repair_section_block(r: &Repair, strings: &Strings) -> J {
             ],
         ));
     }
-    let variant = r.variants.first().map_or("", String::as_str);
+    // the spelling the group is merged INTO is never the one shown as the spelling that changes
+    let variant = r
+        .variants
+        .iter()
+        .find(|v| **v != r.subject)
+        .or(r.variants.first())
+        .map_or("", String::as_str);
     section(&fill(
         strings.repair_body,
         &[

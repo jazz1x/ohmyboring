@@ -209,12 +209,13 @@ impl GraphExtractor for FrontmatterGraphExtractor {
     ) -> Result<()> {
         let path = &front.source_path;
         let lookup = store.doc_lookup();
+        let aliases = claim_aliases(lookup, tx, front).await?;
         // Surreal: the delete below and the writes after it commit apart, and a Surreal write
         // does not say whether it inserted, so a note whose edges move is marked first.
         lookup
             .bump_ingested_if_edges_changed(
                 path,
-                &semantic_edge_keys(front, self.cap),
+                &semantic_edge_keys(front, self.cap, &aliases),
                 EdgeChange::Replaced,
             )
             .await?;
@@ -253,8 +254,8 @@ impl GraphExtractor for FrontmatterGraphExtractor {
             } else {
                 crate::anchor::from_note_body(&front.project, body)
             };
-            lock_speaker_node(lookup, tx, front).await?;
-            for ((subject, predicate), cl) in sorted_claims(front) {
+            lock_speaker_node(lookup, tx, front, &aliases).await?;
+            for ((subject, predicate), cl) in sorted_claims(front, &aliases) {
                 let value = cl.value.trim();
                 let anchor = crate::anchor::anchor_for_claim(&note_anchors, &subject, value);
                 let anchor_db = anchor.as_ref().map(crate::anchor::Anchor::to_db_string);
@@ -320,9 +321,34 @@ impl GraphExtractor for FrontmatterGraphExtractor {
     }
 }
 
-/// The `(kind, dst)` of the `doc —claims→ claim` edges `sorted_claims(front)` writes.
-fn claim_edge_keys(front: &FrontMatter) -> Vec<(String, String)> {
-    sorted_claims(front)
+/// Group spelling → the spelling an owner-approved name merge settled on (`claim_subject_alias`).
+pub(crate) type SubjectAliases = std::collections::HashMap<String, String>;
+
+/// The aliases the note's claim subjects fall under: one read per note, none when no claim names
+/// a group. A merge writes its alias in the same transaction as its delete, so a reread that
+/// follows the merge always finds it.
+async fn claim_aliases(
+    lookup: DocLookup<'_>,
+    tx: &Transaction<'_>,
+    front: &FrontMatter,
+) -> Result<SubjectAliases> {
+    let keys: std::collections::BTreeSet<String> = front
+        .claims
+        .iter()
+        .map(|cl| group_key(&cl.subject))
+        .filter(|key| !key.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return Ok(SubjectAliases::new());
+    }
+    lookup
+        .subject_aliases(tx, &keys.into_iter().collect::<Vec<_>>())
+        .await
+}
+
+/// The `(kind, dst)` of the `doc —claims→ claim` edges `sorted_claims(front, aliases)` writes.
+fn claim_edge_keys(front: &FrontMatter, aliases: &SubjectAliases) -> Vec<(String, String)> {
+    sorted_claims(front, aliases)
         .into_iter()
         .map(|((subject, predicate), _)| {
             ("claims".to_owned(), format!("claim:{subject}:{predicate}"))
@@ -332,7 +358,11 @@ fn claim_edge_keys(front: &FrontMatter) -> Vec<(String, String)> {
 
 /// The `(kind, dst)` of every semantic edge (`uses`, `about`, `claims`) `extract` writes for
 /// `front`: what `SEMANTIC_EDGE_KINDS` holds for the note afterwards.
-fn semantic_edge_keys(front: &FrontMatter, cap: usize) -> Vec<(String, String)> {
+fn semantic_edge_keys(
+    front: &FrontMatter,
+    cap: usize,
+    aliases: &SubjectAliases,
+) -> Vec<(String, String)> {
     let tools = named_slugs(&front.tools, cap)
         .into_iter()
         .map(|(slug, _)| ("uses".to_owned(), format!("tool:{slug}")));
@@ -341,32 +371,53 @@ fn semantic_edge_keys(front: &FrontMatter, cap: usize) -> Vec<(String, String)> 
         .map(|(slug, _)| ("about".to_owned(), format!("concept:{slug}")));
     tools
         .chain(concepts)
-        .chain(claim_edge_keys(front))
+        .chain(claim_edge_keys(front, aliases))
         .collect()
 }
 
-/// Canonical `(subject, predicate)` of a claim the graph may hold; `None` for one it skips.
-fn claim_key(cl: &frontmatter::Claim) -> Option<(String, String)> {
-    let subject = canon(&cl.subject);
+/// `(subject, predicate)` a claim the graph may hold is written under; `None` for one it skips.
+/// The subject is its `canon` spelling, unless an approved name merge settled its group on
+/// another spelling (`aliases`, keyed by [`group_key`]) — then the note keeps saying what it
+/// says and the row still lands under the merged spelling.
+fn claim_key(cl: &frontmatter::Claim, aliases: &SubjectAliases) -> Option<(String, String)> {
+    let folded = canon(&cl.subject);
     let predicate = canon(&cl.predicate);
     let value = cl.value.trim();
-    let skip = subject.is_empty()
+    let skip = folded.is_empty()
         || predicate.is_empty()
         || value.is_empty()
-        || has_han(&subject)
+        || has_han(&folded)
         || has_han(value);
-    (!skip).then_some((subject, predicate))
+    if skip {
+        return None;
+    }
+    let subject = aliases
+        .get(&group_key(&cl.subject))
+        .cloned()
+        .unwrap_or(folded);
+    Some((subject, predicate))
 }
 
 /// The claims the graph holds, as `((subject, predicate), claim)`, in slot order — the order
-/// every file takes its claim rows in.
-fn sorted_claims(front: &FrontMatter) -> Vec<((String, String), &frontmatter::Claim)> {
+/// every file takes its claim rows in. A slot is the `canon` of the stored subject (the lock
+/// queries order by `canon_sql`), so a merged spelling sorts by its own fold.
+fn sorted_claims<'a>(
+    front: &'a FrontMatter,
+    aliases: &SubjectAliases,
+) -> Vec<((String, String), &'a frontmatter::Claim)> {
     let mut keyed: Vec<_> = front
         .claims
         .iter()
-        .filter_map(|cl| claim_key(cl).map(|key| (key, cl)))
+        .filter_map(|cl| claim_key(cl, aliases).map(|key| (key, cl)))
         .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.sort_by_cached_key(|((subject, predicate), _)| {
+        (
+            canon(subject),
+            canon(predicate),
+            subject.clone(),
+            predicate.clone(),
+        )
+    });
     keyed
 }
 
@@ -396,8 +447,9 @@ async fn lock_speaker_node(
     lookup: DocLookup<'_>,
     tx: &Transaction<'_>,
     front: &FrontMatter,
+    aliases: &SubjectAliases,
 ) -> Result<()> {
-    let speaker = sorted_claims(front)
+    let speaker = sorted_claims(front, aliases)
         .into_iter()
         .find_map(|(_, cl)| cl.said_by);
     match speaker {
@@ -418,15 +470,16 @@ async fn heal_claim_edges(
     stats: &mut Stats,
 ) -> Result<()> {
     let path = &front.source_path;
-    lock_speaker_node(lookup, tx, front).await?;
+    let aliases = claim_aliases(lookup, tx, front).await?;
+    lock_speaker_node(lookup, tx, front, &aliases).await?;
     // Surreal says nothing about what an insert added (below), so a claim edge the note lacks is
     // read first and the note marked before it is written. pg keeps its own count.
     lookup
-        .bump_ingested_if_edges_changed(path, &claim_edge_keys(front), EdgeChange::Added)
+        .bump_ingested_if_edges_changed(path, &claim_edge_keys(front, &aliases), EdgeChange::Added)
         .await?;
     let mut claim_edges = 0;
     let mut newly_inserted = 0;
-    for ((subject, predicate), cl) in sorted_claims(front) {
+    for ((subject, predicate), cl) in sorted_claims(front, &aliases) {
         let (edges, inserted) = Store::upsert_claim_node_counted_on(
             lookup,
             tx,
@@ -626,6 +679,13 @@ pub(crate) fn canon(s: &str) -> String {
         }
     }
     out
+}
+
+/// What an 이름 맞추기 group is keyed by: `canon` after a dot counts like `-`, `_` and a space, so
+/// `claude.md`, `claude-md` and `claude md` are one group. Only grouping uses it — the claim
+/// slot (lock order, supersede) stays keyed by plain `canon`.
+pub(crate) fn group_key(s: &str) -> String {
+    canon(&s.replace('.', "-"))
 }
 
 /// Strip NUL (0x00) — Postgres `text` cannot store NUL. Strip once at the IO boundary (lossless,
@@ -938,9 +998,10 @@ fn is_managed_path(path: &Path, managed_dirs: &[PathBuf]) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
-        ShaVerdict, canon, collect_target_paths, content_sha, has_han, is_managed_path, judge_sha,
-        sha256, slugify, strip_nul,
+        ShaVerdict, SubjectAliases, canon, claim_key, collect_target_paths, content_sha, group_key,
+        has_han, is_managed_path, judge_sha, sha256, slugify, sorted_claims, strip_nul,
     };
+    use crate::frontmatter::{self, FrontMatter};
     use std::path::{Path, PathBuf};
 
     fn note(relates_to: &str) -> String {
@@ -993,6 +1054,68 @@ mod tests {
         assert_eq!(canon("  OH-my  Boring  DB "), "oh-my-boring-db");
         assert_eq!(canon("foodspring front"), "foodspring-front");
         assert_eq!(canon("a_b--c"), "a-b-c");
+        // the claim slot stays keyed by plain canon: a dot is not a separator there
+        assert_eq!(canon("claude.md"), "claude.md");
+    }
+
+    #[test]
+    fn a_dot_counts_like_the_other_separators_only_for_grouping() {
+        for spelling in [
+            "claude.md",
+            "claude-md",
+            "claude md",
+            "Claude_MD",
+            "claude. md",
+        ] {
+            assert_eq!(group_key(spelling), "claude-md", "{spelling}");
+        }
+        assert_eq!(group_key("v1.2"), group_key("v1 2"));
+        assert_ne!(group_key("claude.md"), group_key("claudemd"));
+    }
+
+    fn claim(subject: &str, predicate: &str) -> frontmatter::Claim {
+        frontmatter::Claim {
+            subject: subject.to_owned(),
+            predicate: predicate.to_owned(),
+            value: "v".to_owned(),
+            ..frontmatter::Claim::default()
+        }
+    }
+
+    #[test]
+    fn a_merged_group_is_written_under_its_alias_and_the_rest_stays_canon() {
+        let aliases = SubjectAliases::from([("claude-md".to_owned(), "claude.md".to_owned())]);
+        for spelling in ["claude.md", "claude-md", "Claude MD", "claude_md"] {
+            assert_eq!(
+                claim_key(&claim(spelling, "Some Pred"), &aliases),
+                Some(("claude.md".to_owned(), "some-pred".to_owned())),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            claim_key(&claim("Other Name", "p"), &aliases),
+            Some(("other-name".to_owned(), "p".to_owned()))
+        );
+        assert_eq!(
+            claim_key(&claim("Claude MD", "p"), &SubjectAliases::new()),
+            Some(("claude-md".to_owned(), "p".to_owned())),
+            "no merge, no alias: as before"
+        );
+        assert_eq!(claim_key(&claim("---", "p"), &aliases), None);
+    }
+
+    #[test]
+    fn claims_sort_by_the_fold_of_the_subject_they_are_written_under() {
+        let aliases = SubjectAliases::from([("a-b".to_owned(), "A_B".to_owned())]);
+        let front = FrontMatter {
+            claims: vec![claim("zed", "p"), claim("a b", "p"), claim("ab", "p")],
+            ..FrontMatter::default()
+        };
+        let order: Vec<String> = sorted_claims(&front, &aliases)
+            .into_iter()
+            .map(|((subject, _), _)| subject)
+            .collect();
+        assert_eq!(order, ["A_B", "ab", "zed"]);
     }
 
     #[test]
