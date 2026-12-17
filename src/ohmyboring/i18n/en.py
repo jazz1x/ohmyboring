@@ -23,7 +23,7 @@ STRINGS: dict[str, str] = {
     "verdict_delegate": "✓ Delegated",
     "confirmation_line": "Past approvals {total} · Done {done} · Pending {pending}",
     "confirmation_unknown": " · Unknown {unknown}",
-    "overflow_line": "+{n} more not shown (card limit)",
+    "overflow_line": "{n} more",
     "more_button": "Show more",
     "more_sent": "↓ Sent the rest below ({n})",
     "todo_header": "To-do today",
@@ -45,6 +45,7 @@ STRINGS: dict[str, str] = {
     "repair_judgment_same_name": "Same name",
     "repair_judgment_unsure": "Unsure",
     "repair_judgment_line": "🤖 Agent judged: *{verdict}* — {reason}",
+    "repair_judgment_line_bare": "🤖 Agent judged: *{verdict}*",
     "repair_variants_line": "Spellings: {variants}",
     "progress_pending": "⏳ In progress…",
     "progress_failed": "✕ Failed — {reason}",
@@ -70,7 +71,7 @@ STRINGS: dict[str, str] = {
     "review_judged_used": "In this session, the claim came up that *this note was used in the work*.",
     "review_judged_contested": "In this session, the claim came up that *this note was wrong*.",
     "review_evidence": 'Quote: "{quote}"',
-    "review_note_titled": "Note: *{title}* · `{note}`",
+    "review_note_titled": "Note: *{title}*",
     "review_note_bare": "Note: `{note}` (no title)",
     "review_work": "Work: {work}",
     "review_work_unknown": "Work: session `{session}` (no session note)",
@@ -86,7 +87,9 @@ STRINGS: dict[str, str] = {
     "score_line": "Scoring · session-end calls: agreed {agreed}/{compared} ({pct}%) · bar {floor}%",
     "score_line_unreadable": "Scoring · read failed",
     "sample_header": "Random spot check — this is how the agent saw it",
-    "superseded_label": "superseded",
+    "superseded_label": "superseded by a newer note",
+    "evidence_link": "Source",
+    "evidence_line": "line {line}",
 }
 
 REGISTER_LABELS: dict[str, str] = {

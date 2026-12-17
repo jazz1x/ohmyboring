@@ -5,13 +5,13 @@ build_blocks is the only entry point: proposals in (grouped by project), a Block
 out, judged rows showing their mark instead of buttons. Every display string comes from
 card_i18n.STRINGS/REGISTER_LABELS, keyed by the language the caller passes — no literal
 display text lives in this file's own code. One proposal is five blocks: divider, a
-register-tag context line (glyph · register · project · `wiki-NNNN` · k/N — the project
+register-tag context line (glyph · register · project · 「근거」 link · k/N — the project
 name rides in the tag, and the unassigned bucket shows no project segment), a section
 (advice + bottleneck), a top-level rich_text quote (Slack's context blocks cannot carry
 rich text), and an actions row or — once judged — a context line with the verdict mark.
 There are no per-project headings: grouping shows a project's rows together, never a
-same-size title above them. No `/vault/wiki/...` path appears anywhere in the output; only
-the short `wiki-NNNN` form does. Slack caps one message at 50 blocks: past that, this
+same-size title above them. No `/vault/wiki/...` path appears anywhere in the output, and a
+proposal row spells no note number either — a 「근거」 link opens the note. Slack caps one message at 50 blocks: past that, this
 stops adding proposal rows and reports how many were left out in a final context line
 instead of silently dropping them.
 
@@ -226,15 +226,20 @@ def _tag_block(
     total: int,
     proposal: Proposal,
     register_labels: dict[str, str],
-    links_text: str = "",
+    strings: dict[str, str],
+    note_links: tuple[NoteLink, ...] = (),
 ) -> dict:
+    """The note's number is not on the card: a short 「근거」 link opens it (the first link
+    boring.json names), and with no link configured the tag simply has no note part."""
     icon = REGISTER_ICONS[proposal.register_]
     label = register_labels[proposal.register_]
-    note = note_label(proposal.note)
     parts = [f"{icon} *{label}*"]
     if proposal.project:
         parts.append(proposal.project)
-    parts.extend([f"`{note}`{links_text}", f"{idx + 1}/{total}"])
+    if note_links:
+        url = _note_link_url(note_label(proposal.note), note_links[0])
+        parts.append(f"<{url}|{strings['evidence_link']}>")
+    parts.append(f"{idx + 1}/{total}")
     text = " · ".join(parts)
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
 
@@ -246,9 +251,20 @@ def _section_block(proposal: Proposal) -> dict:
     }
 
 
-def _evidence_label(e: Evidence, strings: dict[str, str]) -> str:
-    superseded = f" · {strings['superseded_label']} → {', '.join(e.superseded_by)}" if e.superseded_by else ""
-    return f"\n{note_label(e.note)} L{e.line}{superseded}"
+def _evidence_label(e: Evidence, strings: dict[str, str], note_links: tuple[NoteLink, ...]) -> list[dict]:
+    """`근거 · 3번째 줄` under a quote — 「근거」 is a link to the note when boring.json names
+    one, and the note's number is never spelled (a replaced note says so without its number)."""
+    word = strings["evidence_link"]
+    superseded = f" · {strings['superseded_label']}" if e.superseded_by else ""
+    tail = f" · {strings['evidence_line'].format(line=e.line)}{superseded}"
+    if not note_links:
+        return [{"type": "text", "text": f"\n{word}{tail}"}]
+    url = _note_link_url(note_label(e.note), note_links[0])
+    return [
+        {"type": "text", "text": "\n"},
+        {"type": "link", "url": url, "text": word},
+        {"type": "text", "text": tail},
+    ]
 
 
 def quote_shown(quote: str, limit: int = EVIDENCE_QUOTE_CHARS) -> str:
@@ -265,7 +281,9 @@ def quote_shown(quote: str, limit: int = EVIDENCE_QUOTE_CHARS) -> str:
     return _cut_words(quote, limit)
 
 
-def _quote_block(evidence: list[Evidence], strings: dict[str, str]) -> dict:
+def _quote_block(
+    evidence: list[Evidence], strings: dict[str, str], note_links: tuple[NoteLink, ...] = ()
+) -> dict:
     """A top-level `rich_text` block holding one `rich_text_quote` — Slack's `context` blocks
     only take mrkdwn/plain_text, never rich text, so the evidence quote cannot live there
     (AC4). Two or more pieces of evidence share one quote block, a blank line between them."""
@@ -274,7 +292,7 @@ def _quote_block(evidence: list[Evidence], strings: dict[str, str]) -> dict:
         if i:
             elements.append({"type": "text", "text": "\n\n"})
         elements.append({"type": "text", "text": quote_shown(e.quote)})
-        elements.append({"type": "text", "text": _evidence_label(e, strings), "style": {"code": True}})
+        elements.extend(_evidence_label(e, strings, note_links))
     return {"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": elements}]}
 
 
@@ -357,14 +375,13 @@ def _proposal_row(
     """`idx`/`total` are the display position within the advice lane (unchanged by the repair
     lane's presence); `action_idx` is the shared button-idx space a press reads —
     n_repairs + idx once a repair lane exists, idx alone otherwise."""
-    links_text = note_links_text(note_label(proposal.note), note_links, strings)
     cards, rest = _row_buttons("advice", _advice_buttons(action_idx, proposal, strings), proposal, strings)
     row = [
         {"type": "divider"},
-        _tag_block(idx, total, proposal, register_labels, links_text),
+        _tag_block(idx, total, proposal, register_labels, strings, note_links),
         _section_block(proposal),
         *_value_blocks(proposal, strings, cards if verdict is None else None),
-        _quote_block(proposal.evidence, strings),
+        _quote_block(proposal.evidence, strings, note_links),
     ]
     row.append(
         _verdict_block(verdict, strings) if verdict is not None else {"type": "actions", "elements": rest}
@@ -494,12 +511,10 @@ REVIEW_TEXT_MAX = 200
 #: 2026-10-04 on blocks JSON (ensure_ascii=False): 9,445 chars posted, 9,545 refused.
 CARD_CHARS_BUDGET = 9000
 
-#: The shortest a free-text line (title, work, evidence excerpt) is ever cut to. Past it the
-#: card gives up rows, not words. Chosen on 2026-10-06's material — see the commit message.
-TEXT_FLOOR = 70
-
-#: Cut steps for the free-text lines when a card is over budget; the last is the floor.
-TEXT_MAX_STEPS = (REVIEW_TEXT_MAX, 120, TEXT_FLOOR)
+#: The free-text lines (title, work) are never cut shorter than REVIEW_TEXT_MAX to fit a card:
+#: an over-budget card gives up whole rows into 「더보기」 instead, so what shows reads to the end
+#: (C-CARD-POLISH1 W4 — the old 200 → 120 → 70 squeeze left 5 of 8 cards at 70 chars).
+TEXT_MAX_STEPS = (REVIEW_TEXT_MAX,)
 
 
 def _repair_judgment_block(judgment: RepairJudgment, strings: dict[str, str], text_max: int) -> dict:
@@ -508,12 +523,13 @@ def _repair_judgment_block(judgment: RepairJudgment, strings: dict[str, str], te
     오르지 않으니 여기 그릴 일이 없다."""
     label = strings[f"repair_judgment_{judgment.verdict}"]
     variants = ", ".join(f"`{v}`" for v in judgment.variants)
-    text = "\n".join(
-        (
-            strings["repair_judgment_line"].format(verdict=label, reason=_escape_mrkdwn(judgment.reason)),
-            strings["repair_variants_line"].format(variants=variants),
-        )
+    reason = plain_reason(judgment.reason)
+    head = (
+        strings["repair_judgment_line"].format(verdict=label, reason=_escape_mrkdwn(reason))
+        if reason
+        else strings["repair_judgment_line_bare"].format(verdict=label)
     )
+    text = "\n".join((head, strings["repair_variants_line"].format(variants=variants)))
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
 
 
@@ -597,6 +613,18 @@ def _unclosed_from(text: str) -> int:
     return min([*opened, *([tick] if tick is not None else [])], default=len(text))
 
 
+_PER_NOTE = re.compile(r"\b[Pp]er\s+wiki-\d+\s*[:,]?\s*")
+_NOTE_NUMBER = re.compile(r"wiki-\d+")
+
+
+def plain_reason(reason: str) -> str:
+    """A stored reason as the owner may read it: a 「per wiki-N」 lead-in is taken out, and a
+    reason that still spells a note number (「근거 노트는 wiki-N 입니다」) says nothing without it, so
+    it comes back empty."""
+    text = " ".join(_PER_NOTE.sub("", reason).split()) if _PER_NOTE.search(reason) else reason
+    return "" if _NOTE_NUMBER.search(text) else text
+
+
 def evidence_excerpt(reason: str) -> str:
     """The part of a stored reason sentence that reads as a quote: it begins on a whole word
     and ends on one. The scorer's sentence can start mid-token and ends clipped at its own
@@ -643,8 +671,9 @@ def _is_korean(text: str) -> bool:
 def _review_evidence_shown(review: ProposedVerdict) -> bool:
     """The 근거 quote rides the row only when the stored sentence is one whole Korean
     sentence — English or a cut fragment reads as noise to this owner, so no line."""
-    quote = evidence_excerpt(review.reason)
-    return bool(quote) and _is_whole_sentence(review.reason, quote) and _is_korean(quote)
+    reason = plain_reason(review.reason)
+    quote = evidence_excerpt(reason)
+    return bool(quote) and _is_whole_sentence(reason, quote) and _is_korean(quote)
 
 
 def _review_row_slot(review: ProposedVerdict) -> str:
@@ -698,7 +727,9 @@ def _review_tag_block(
     reason_lines: list[str] = []
     if _review_evidence_shown(review):
         reason_lines.append(
-            strings["review_evidence"].format(quote=_escape_mrkdwn(evidence_excerpt(review.reason)))
+            strings["review_evidence"].format(
+                quote=_escape_mrkdwn(evidence_excerpt(plain_reason(review.reason)))
+            )
         )
     work_lines = [_review_work_line(review, strings, text_max)] if show_work else []
     text = "\n".join((strings[f"review_judged_{review.kind}"], *reason_lines, note_line, *work_lines))
@@ -1523,9 +1554,9 @@ class Fitted(NamedTuple):
 
 
 def _fit_attempts(n: RowCaps, n_samples: int = 0) -> Iterable[tuple[int, RowCaps, int]]:
-    """Cheapest give-up first: shorter prose down to the floor, then the samples past the
-    first, then rows — the advice lane's bottom rows, the repair lane's, the review lane's.
-    The score line and the first sample are never on this list."""
+    """Cheapest give-up first: the samples past the first, then rows — the review lane's bottom
+    rows, the repair lane's, the advice lane's. The score line and the first sample are never on
+    this list."""
     for text_max in TEXT_MAX_STEPS:
         yield text_max, RowCaps(), n_samples
     floor = TEXT_MAX_STEPS[-1]
@@ -1541,9 +1572,8 @@ def _fit_attempts(n: RowCaps, n_samples: int = 0) -> Iterable[tuple[int, RowCaps
 
 
 def fit_card(proposals: list[Proposal], *, samples: Iterable[ProposedVerdict] = (), **kwargs) -> Fitted:
-    """build_card under CARD_CHARS_BUDGET. The prose shortens to TEXT_FLOOR and no further; past
-    that, the second 확인 표본 goes first, then whole rows into the lane's overflow line (counted,
-    not dropped). The 채점 줄 and the first 표본 stay. A card that still does not fit raises — a
+    """build_card under CARD_CHARS_BUDGET. The prose is not shortened; over budget, the second
+    확인 표본 goes first, then whole rows into the lane's overflow line (counted, not dropped). The 채점 줄 and the first 표본 stay. A card that still does not fit raises — a
     refused post must say why."""
     samples = list(samples)
     reviews = list(kwargs.pop("reviews", ()))
@@ -1726,8 +1756,8 @@ def build_page(
 
 
 def fit_page(lane: str, rows: list[PageRow], *, lang: str, note_links: tuple[NoteLink, ...] = ()) -> Page:
-    """build_page under CARD_CHARS_BUDGET, giving up the way the card does: shorter prose down to
-    TEXT_FLOOR first, then rows from the bottom — never the first. A page that still does not
+    """build_page under CARD_CHARS_BUDGET, giving up the way the card does: rows from the bottom,
+    never the first. A page that still does not
     fit raises: a refused post must say why."""
     last = 0
     attempts = [(text_max, sys.maxsize) for text_max in TEXT_MAX_STEPS]

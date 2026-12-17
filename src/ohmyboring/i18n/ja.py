@@ -23,7 +23,7 @@ STRINGS: dict[str, str] = {
     "verdict_delegate": "✓ 委任",
     "confirmation_line": "過去の承認 {total} · 完了 {done} · 保留 {pending}",
     "confirmation_unknown": " · 不明 {unknown}",
-    "overflow_line": "他{n}件（カード上限）",
+    "overflow_line": "他に{n}件あります",
     "more_button": "もっと見る",
     "more_sent": "↓ 続きを送りました（{n}件）",
     "todo_header": "今日やること",
@@ -45,6 +45,7 @@ STRINGS: dict[str, str] = {
     "repair_judgment_same_name": "同じ名前",
     "repair_judgment_unsure": "わからない",
     "repair_judgment_line": "🤖 エージェント判定: *{verdict}* — {reason}",
+    "repair_judgment_line_bare": "🤖 エージェント判定: *{verdict}*",
     "repair_variants_line": "表記: {variants}",
     "progress_pending": "⏳ 処理中…",
     "progress_failed": "✕ 失敗 — {reason}",
@@ -70,7 +71,7 @@ STRINGS: dict[str, str] = {
     "review_judged_used": "このセッションで出た話 — *このノートが作業で使われた*",
     "review_judged_contested": "このセッションで出た話 — *このノートが間違っている*",
     "review_evidence": "根拠: 「{quote}」",
-    "review_note_titled": "ノート: *{title}* · `{note}`",
+    "review_note_titled": "ノート: *{title}*",
     "review_note_bare": "ノート: `{note}`(タイトルなし)",
     "review_work": "作業: {work}",
     "review_work_unknown": "作業: セッション `{session}`(セッションノートなし)",
@@ -86,7 +87,9 @@ STRINGS: dict[str, str] = {
     "score_line": "採点 · セッション終了時の判定: 一致 {agreed}/{compared} ({pct}%) · 基準 {floor}%",
     "score_line_unreadable": "採点 · 読み取り失敗",
     "sample_header": "確認用ランダムサンプル — エージェントはこう見ました",
-    "superseded_label": "置換済み",
+    "superseded_label": "新しいノートに置換済み",
+    "evidence_link": "根拠",
+    "evidence_line": "{line}行目",
 }
 
 REGISTER_LABELS: dict[str, str] = {

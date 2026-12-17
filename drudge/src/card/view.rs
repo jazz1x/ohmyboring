@@ -32,9 +32,9 @@ pub const BLOCK_LIMIT: usize = 50;
 pub const CARD_CHARS_BUDGET: usize = 9000;
 /// The longest a free-text line runs before the card gives words up.
 pub const REVIEW_TEXT_MAX: usize = 200;
-/// The shortest a free-text line is ever cut to. Past it the card gives up rows, not words.
-pub const TEXT_FLOOR: usize = 70;
-const TEXT_MAX_STEPS: [usize; 3] = [REVIEW_TEXT_MAX, 120, TEXT_FLOOR];
+/// A free-text line is never cut shorter than `REVIEW_TEXT_MAX` to fit a card: an over-budget
+/// card gives up whole rows into 「더보기」 instead, so what shows reads to the end.
+const TEXT_MAX_STEPS: [usize; 1] = [REVIEW_TEXT_MAX];
 /// Samples the card keeps through every give-up: one.
 const SAMPLES_KEPT: usize = 1;
 
@@ -422,15 +422,14 @@ pub fn card_chars(blocks: &[J]) -> usize {
         .count()
 }
 
-/// `_fit_attempts`: cheapest give-up first — shorter prose down to the floor, then the samples
-/// past the first, then rows: the advice lane's bottom rows, the repair lane's, the review lane's
-/// (in the order the card builds them).
+/// `_fit_attempts`: cheapest give-up first — the samples past the first, then rows: the review
+/// lane's bottom rows, the repair lane's, the advice lane's.
 fn fit_attempts(n: RowCaps, n_samples: usize) -> Vec<(usize, RowCaps, usize)> {
     let mut out: Vec<(usize, RowCaps, usize)> = TEXT_MAX_STEPS
         .iter()
         .map(|&text_max| (text_max, RowCaps::UNCAPPED, n_samples))
         .collect();
-    let floor = TEXT_FLOOR;
+    let floor = REVIEW_TEXT_MAX;
     let kept = n_samples.min(SAMPLES_KEPT);
     if kept < n_samples {
         out.push((floor, RowCaps::UNCAPPED, kept));

@@ -576,8 +576,17 @@ def _note_title(note: str) -> str:
 
 
 def _work_line(fields: dict[str, str]) -> str:
+    """`project · MM-DD · title`, the parts there are — a project or a day the title already
+    names (「… (ds-pilot, 2026-12-16)」) is not said a second time."""
     date = fields.get("date", "")
-    parts = (fields.get("project", ""), date[5:10] if len(date) >= 10 else date, fields.get("title", ""))
+    title = fields.get("title", "")
+    project = fields.get("project", "")
+    day = date[5:10] if len(date) >= 10 else date
+    parts = (
+        "" if project and project in title else project,
+        "" if day and day in title else day,
+        title,
+    )
     return " · ".join(part for part in parts if part)
 
 

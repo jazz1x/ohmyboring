@@ -7,7 +7,7 @@
 
 use super::text::{
     escape_mrkdwn, evidence_excerpt, flat_note, head, is_korean, is_whole_sentence, mrkdwn_plain,
-    note_label, quote_shown, thousands,
+    note_label, plain_reason, quote_shown, thousands,
 };
 use crate::card::Stop;
 use crate::card::config::NoteLink;
@@ -16,7 +16,7 @@ use crate::card::door::quote_but;
 use crate::card::i18n::{Labels, Strings, fill};
 use crate::card::pytime::kst_minute;
 use crate::card::score::{AGREEMENT_FLOOR, MIN_COMPARED};
-use crate::card::types::{Pairs, Proposal, Repair, RepairKind, Review, Score};
+use crate::card::types::{Evidence, Pairs, Proposal, Repair, RepairKind, Review, Score};
 use crate::hook::pyfmt::{J, dumps_compact};
 
 /// Slack's own hard cap on a button `value`'s length.
@@ -357,7 +357,9 @@ pub fn note_links_text(label: &str, links: &[NoteLink], strings: &Strings) -> St
     text
 }
 
-fn tag_block(idx: usize, total: usize, p: &Proposal, ctx: &Ctx, links_text: &str) -> J {
+/// The note's number is not on the card: a short 「근거」 link opens it (the first link the config
+/// names), and with no link configured the tag has no note part.
+fn tag_block(idx: usize, total: usize, p: &Proposal, ctx: &Ctx) -> J {
     let mut parts = vec![format!(
         "{} *{}*",
         icon(&p.register),
@@ -366,12 +368,44 @@ fn tag_block(idx: usize, total: usize, p: &Proposal, ctx: &Ctx, links_text: &str
     if !p.project.is_empty() {
         parts.push(p.project.clone());
     }
-    parts.push(format!("`{}`{links_text}", note_label(&p.note)));
+    if let Some(link) = ctx.links.first() {
+        parts.push(format!(
+            "<{}|{}>",
+            note_link_url(&note_label(&p.note), link),
+            ctx.strings.evidence_link
+        ));
+    }
     parts.push(format!("{}/{total}", idx + 1));
     context(&parts.join(" · "))
 }
 
-fn quote_block(p: &Proposal, strings: &Strings) -> J {
+/// `근거 · 3번째 줄` under a quote — 「근거」 is a link to the note when the config names one, and
+/// the note's number is never spelled.
+fn evidence_label(e: &Evidence, ctx: &Ctx) -> Vec<J> {
+    let strings = ctx.strings;
+    let superseded = if e.superseded_by.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", strings.superseded_label)
+    };
+    let line = fill(strings.evidence_line, &[("line", &e.line.to_string())]);
+    let tail = format!(" · {line}{superseded}");
+    let text = |t: String| J::obj([("type", J::str("text")), ("text", J::str(t))]);
+    match ctx.links.first() {
+        None => vec![text(format!("\n{}{tail}", strings.evidence_link))],
+        Some(first) => vec![
+            text("\n".to_owned()),
+            J::obj([
+                ("type", J::str("link")),
+                ("url", J::str(note_link_url(&note_label(&e.note), first))),
+                ("text", J::str(strings.evidence_link)),
+            ]),
+            text(tail),
+        ],
+    }
+}
+
+fn quote_block(p: &Proposal, ctx: &Ctx) -> J {
     let mut elements: Vec<J> = Vec::new();
     for (i, e) in p.evidence.iter().take(EVIDENCE_LINES_SHOWN).enumerate() {
         if i > 0 {
@@ -381,23 +415,7 @@ fn quote_block(p: &Proposal, strings: &Strings) -> J {
             ("type", J::str("text")),
             ("text", J::str(quote_shown(&e.quote, EVIDENCE_QUOTE_CHARS))),
         ]));
-        let superseded = if e.superseded_by.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " · {} → {}",
-                strings.superseded_label,
-                e.superseded_by.join(", ")
-            )
-        };
-        elements.push(J::obj([
-            ("type", J::str("text")),
-            (
-                "text",
-                J::str(format!("\n{} L{}{superseded}", note_label(&e.note), e.line)),
-            ),
-            ("style", J::obj([("code", J::Bool(true))])),
-        ]));
+        elements.extend(evidence_label(e, ctx));
     }
     J::obj([
         ("type", J::str("rich_text")),
@@ -420,7 +438,6 @@ pub fn proposal_row(
     action_idx: i64,
     pairs: &Pairs,
 ) -> Result<Vec<J>, Stop> {
-    let links_text = note_links_text(&note_label(&p.note), ctx.links, ctx.strings);
     let (cards, rest) = row_buttons(
         "advice",
         advice_buttons(action_idx, p, ctx.strings)?,
@@ -429,11 +446,11 @@ pub fn proposal_row(
     );
     let mut row = vec![
         divider(),
-        tag_block(idx, total, p, ctx, &links_text),
+        tag_block(idx, total, p, ctx),
         section(&format!("*{}*\n{}", p.advice, p.bottleneck)),
     ];
     row.extend(value_blocks(&p.note, pairs, ctx.strings, cards)?);
-    row.push(quote_block(p, ctx.strings));
+    row.push(quote_block(p, ctx));
     row.push(actions(rest));
     Ok(row)
 }
@@ -509,14 +526,17 @@ fn repair_judgment_block(r: &Repair, strings: &Strings) -> Option<J> {
         .map(|v| format!("`{v}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let text = [
+    let reason = plain_reason(&judgment.reason);
+    let head = if reason.is_empty() {
+        fill(strings.repair_judgment_line_bare, &[("verdict", label)])
+    } else {
         fill(
             strings.repair_judgment_line,
-            &[
-                ("verdict", label),
-                ("reason", &escape_mrkdwn(&judgment.reason)),
-            ],
-        ),
+            &[("verdict", label), ("reason", &escape_mrkdwn(&reason))],
+        )
+    };
+    let text = [
+        head,
         fill(strings.repair_variants_line, &[("variants", &variants)]),
     ]
     .join("\n");
@@ -572,8 +592,9 @@ pub fn repair_row(idx: usize, total: usize, r: &Repair, strings: &Strings) -> Ve
 }
 
 fn review_evidence_shown(r: &Review) -> bool {
-    let quote = evidence_excerpt(&r.reason);
-    !quote.is_empty() && is_whole_sentence(&r.reason, &quote) && is_korean(&quote)
+    let reason = plain_reason(&r.reason);
+    let quote = evidence_excerpt(&reason);
+    !quote.is_empty() && is_whole_sentence(&reason, &quote) && is_korean(&quote)
 }
 
 fn review_row_slot(r: &Review) -> &'static str {
@@ -644,7 +665,10 @@ fn review_tag_block(r: &Review, ctx: &Ctx, text_max: usize, show_work: bool) -> 
     if review_evidence_shown(r) {
         lines.push(fill(
             ctx.strings.review_evidence,
-            &[("quote", &escape_mrkdwn(&evidence_excerpt(&r.reason)))],
+            &[(
+                "quote",
+                &escape_mrkdwn(&evidence_excerpt(&plain_reason(&r.reason))),
+            )],
         ));
     }
     lines.push(note_line);

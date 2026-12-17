@@ -134,6 +134,25 @@ fn unclosed_from(chars: &[char]) -> usize {
     opened.into_iter().chain(tick).min().unwrap_or(chars.len())
 }
 
+static PER_NOTE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b[Pp]er\s+wiki-\d+\s*[:,]?\s*").ok());
+static NOTE_NUMBER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"wiki-\d+").ok());
+
+/// `card_view.plain_reason`: a stored reason as the owner may read it — a 「per wiki-N」 lead-in
+/// is taken out, and a reason that still spells a note number says nothing without it, so it
+/// comes back empty.
+pub fn plain_reason(reason: &str) -> String {
+    let text = match PER_NOTE.as_ref() {
+        Some(re) if re.is_match(reason) => collapse(&re.replace_all(reason, "")),
+        _ => reason.to_owned(),
+    };
+    if NOTE_NUMBER.as_ref().is_some_and(|re| re.is_match(&text)) {
+        String::new()
+    } else {
+        text
+    }
+}
+
 /// The part of a stored reason sentence that reads as a quote: it begins on a whole word and
 /// ends on one.
 pub fn evidence_excerpt(reason: &str) -> String {
