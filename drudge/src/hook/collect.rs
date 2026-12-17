@@ -279,6 +279,28 @@ pub fn say(out: &mut Outcome, line: &str) {
     out.stdout.push('\n');
 }
 
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The command line asks for what a collector says to reach the terminal (or the launchd log) as
+/// it happens: a batch that is killed half way has still said what it finished. Tests leave it
+/// off and read the whole [`Outcome`] at the end.
+pub fn set_live(on: bool) {
+    LIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Write what the run has said so far, if live, and forget it so the end does not repeat it.
+pub fn flush_live(out: &mut Outcome) {
+    use std::io::Write as _;
+    if !LIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::io::stderr().write_all(out.stderr.as_bytes());
+    let _ = std::io::stdout().write_all(out.stdout.as_bytes());
+    let _ = std::io::stdout().flush();
+    out.stderr.clear();
+    out.stdout.clear();
+}
+
 /// `uuid.uuid4()` — 16 random bytes with the version and variant bits set.
 fn uuid4() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

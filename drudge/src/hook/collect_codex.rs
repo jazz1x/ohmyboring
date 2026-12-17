@@ -13,8 +13,8 @@
 #![allow(clippy::format_push_string, clippy::cast_precision_loss)]
 
 use super::collect::{
-    Settings, event, first_lines, glob_jsonl_recursive, head, limit, mtime_of, new_run_id, now,
-    py_g, run_fields, say, session_id_of, size_of, write_door_closed,
+    Settings, event, first_lines, flush_live, glob_jsonl_recursive, head, limit, mtime_of,
+    new_run_id, now, py_g, run_fields, say, session_id_of, size_of, write_door_closed,
 };
 use super::{
     Crash, Env, Outcome, codex_distill, collect_status, env_float, env_int, markers, transcript,
@@ -97,6 +97,21 @@ pub(super) fn view_of(env: &Env) -> Env {
     }
 }
 
+/// Why the session folder cannot be walked, if it cannot: Python treats a folder that is not
+/// there and one it may not read alike (nothing in it) and only the first says anything.
+fn source_problem(source: &str) -> Option<String> {
+    let path = Path::new(source);
+    if !path.exists() {
+        return Some("not found".to_owned());
+    }
+    if !path.is_dir() {
+        return Some("is not a directory".to_owned());
+    }
+    std::fs::read_dir(path)
+        .err()
+        .map(|e| format!("cannot be read ({e})"))
+}
+
 /// `_source_dir`.
 pub(super) fn source_dir(env: &Env) -> String {
     if env.in_container() {
@@ -137,10 +152,14 @@ fn pid_alive(pid: i64) -> bool {
         .output()
     {
         Ok(o) if o.status.success() => true,
-        Ok(o) => String::from_utf8_lossy(&o.stderr)
+        // Gone only when `kill` says so; any other complaint is not an answer.
+        Ok(o) => !String::from_utf8_lossy(&o.stderr)
             .to_lowercase()
-            .contains("not permitted"),
-        Err(_) => false,
+            .contains("no such process"),
+        // No `kill` to ask: the holder is not known to be gone, so it counts as there until the
+        // lock's own lifetime runs out. Python's `os.kill` cannot fail this way; taking the lock
+        // over on a guess is how two collectors end up running the same batch.
+        Err(_) => true,
     }
 }
 
@@ -151,23 +170,69 @@ struct Held {
     owner: String,
 }
 
-/// `_read_lock` — `None` for no file or one that does not read as four lines of the right kinds.
-fn read_lock(view: &Env) -> Option<Held> {
+/// What `_read_lock` found at the lock path.
+enum Lock {
+    /// Four lines (or fewer, the start time then being the file's) naming its holder.
+    Held(Held),
+    /// A file that does not read as a lock: empty, cut short, not a pid. Python reads it as "no
+    /// lock" and then fails to create its own, so it answers "lost race" for ever. Here it is a
+    /// lock whose age is the file's, and it expires with the same TTL as any other.
+    Unreadable { started: f64 },
+}
+
+/// `_read_lock` — `None` when there is no file at the lock path.
+fn read_lock(view: &Env) -> Option<Lock> {
     let path = lock_path(view);
-    let text = std::fs::read(&path).ok()?;
-    let text = String::from_utf8_lossy(&text);
-    let parts: Vec<&str> = super::pyfmt::strip(&text).split('\n').collect();
-    let pid = super::pyfmt::strip(parts.first()?).parse::<i64>().ok()?;
-    let started = match parts.get(2) {
-        Some(raw) => super::pyfmt::strip(raw).parse::<f64>().ok()?,
-        None => mtime_of(&path).ok()?,
+    let file_time = mtime_of(&path).ok()?;
+    let parsed = (|| {
+        let text = std::fs::read(&path).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        let parts: Vec<&str> = super::pyfmt::strip(&text).split('\n').collect();
+        let pid = super::pyfmt::strip(parts.first()?).parse::<i64>().ok()?;
+        let started = match parts.get(2) {
+            Some(raw) => super::pyfmt::strip(raw).parse::<f64>().ok()?,
+            None => file_time,
+        };
+        Some(Held {
+            pid,
+            host: parts.get(1).map(|s| (*s).to_owned()).unwrap_or_default(),
+            started,
+            owner: parts.get(3).map(|s| (*s).to_owned()).unwrap_or_default(),
+        })
+    })();
+    Some(parsed.map_or(Lock::Unreadable { started: file_time }, Lock::Held))
+}
+
+/// A readiness issue for a lock older than its TTL, whoever wrote it and however it reads.
+pub(super) fn stale_lock_issue(view: &Env, ttl: f64) -> Option<String> {
+    let age = match read_lock(view)? {
+        Lock::Held(held) => now() - held.started,
+        Lock::Unreadable { started } => now() - started,
     };
-    Some(Held {
-        pid,
-        host: parts.get(1).map(|s| (*s).to_owned()).unwrap_or_default(),
-        started,
-        owner: parts.get(3).map(|s| (*s).to_owned()).unwrap_or_default(),
+    (age > ttl).then(|| {
+        format!(
+            "stale codex collector lock age={age:.0}s ttl={}s ({})",
+            py_g(ttl),
+            lock_path(view).display()
+        )
     })
+}
+
+/// Put `content` at `path` in one step, failing with `AlreadyExists` if something is there: write
+/// a file of our own first, then link it in. A reader (or a kill) never sees the lock empty.
+fn create_exclusive(path: &Path, content: &str) -> std::io::Result<()> {
+    let tmp = path.with_file_name(format!(".codex-collector.lock.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o777)
+        .open(&tmp)?;
+    let written = file.write_all(content.as_bytes());
+    drop(file);
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    linked
 }
 
 /// `acquire_collector_lock` — `Err(reason)` when somebody else holds it.
@@ -180,58 +245,64 @@ fn acquire_lock(
     std::fs::create_dir_all(markers::mark_dir(view)).map_err(|e| Crash(format!("OSError: {e}")))?;
     let path = lock_path(view);
     let at = now();
-    if let Some(held) = read_lock(view) {
-        let age = at - held.started;
-        let mut stale = age > ttl;
-        if !stale && held.owner == lock_owner(env) && !pid_alive(held.pid) {
-            stale = true;
-        }
-        if !stale {
-            return Ok(Err(format!(
-                "locked by pid={} host={} owner={} age={age:.0}s (ttl={}s)",
-                held.pid,
-                held.host,
-                held.owner,
-                py_g(ttl)
-            )));
-        }
-        out.warn(&format!(
-            "[codex-collect] reclaiming stale collector lock (age={age:.0}s pid={} owner={})",
-            held.pid, held.owner
-        ));
-        let _ = std::fs::remove_file(&path);
-    }
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o777)
-        .open(&path);
-    let mut file = match created {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(Err(
-                "lost race acquiring lock (another instance just took it)".to_owned(),
+    match read_lock(view) {
+        None => {}
+        Some(Lock::Held(held)) => {
+            let age = at - held.started;
+            let mut stale = age > ttl;
+            if !stale && held.owner == lock_owner(env) && !pid_alive(held.pid) {
+                stale = true;
+            }
+            if !stale {
+                return Ok(Err(format!(
+                    "locked by pid={} host={} owner={} age={age:.0}s (ttl={}s)",
+                    held.pid,
+                    held.host,
+                    held.owner,
+                    py_g(ttl)
+                )));
+            }
+            out.warn(&format!(
+                "[codex-collect] reclaiming stale collector lock (age={age:.0}s pid={} owner={})",
+                held.pid, held.owner
             ));
+            let _ = std::fs::remove_file(&path);
         }
-        Err(e) => return Err(Crash(format!("OSError: {e}"))),
-    };
-    file.write_all(
-        format!(
-            "{}\n{}\n{at:?}\n{}\n",
-            std::process::id(),
-            node_name(),
-            lock_owner(env)
-        )
-        .as_bytes(),
-    )
-    .map_err(|e| Crash(format!("OSError: {e}")))?;
-    Ok(Ok(()))
+        Some(Lock::Unreadable { started }) => {
+            let age = at - started;
+            if age <= ttl {
+                // What Python says of a lock it cannot read and cannot replace.
+                return Ok(Err(
+                    "lost race acquiring lock (another instance just took it)".to_owned(),
+                ));
+            }
+            out.warn(&format!(
+                "[codex-collect] reclaiming stale collector lock (age={age:.0}s unreadable)"
+            ));
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    // The whole content before the file exists: `uname` can take its time, and a collector
+    // killed in that gap must not leave a lock with nothing in it.
+    let content = format!(
+        "{}\n{}\n{at:?}\n{}\n",
+        std::process::id(),
+        node_name(),
+        lock_owner(env)
+    );
+    match create_exclusive(&path, &content) {
+        Ok(()) => Ok(Ok(())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Err(
+            "lost race acquiring lock (another instance just took it)".to_owned(),
+        )),
+        Err(e) => Err(Crash(format!("OSError: {e}"))),
+    }
 }
 
 /// `release_collector_lock` — only a lock that is still ours; another instance may have reclaimed
 /// it as stale while this one ran.
 fn release_lock(env: &Env, view: &Env) {
-    if let Some(held) = read_lock(view)
+    if let Some(Lock::Held(held)) = read_lock(view)
         && held.pid == i64::from(std::process::id())
         && held.owner == lock_owner(env)
     {
@@ -240,7 +311,7 @@ fn release_lock(env: &Env, view: &Env) {
 }
 
 /// `_is_subagent` — the first line says this session belongs to another one.
-fn is_subagent(path: &Path, stderr: &mut String) -> Result<bool, Crash> {
+fn is_subagent(path: &Path, stderr: &mut String) -> bool {
     let first = match first_lines(path, 1) {
         Ok(lines) => lines.into_iter().next(),
         Err(e) => {
@@ -248,11 +319,11 @@ fn is_subagent(path: &Path, stderr: &mut String) -> Result<bool, Crash> {
                 "[codex-collect] cannot read transcript header {}: {e}\n",
                 path.display()
             ));
-            return Ok(false);
+            return false;
         }
     };
     let Some(first) = first else {
-        return Ok(false);
+        return false;
     };
     let row = match serde_json::from_str::<Value>(&first) {
         Ok(v) => v,
@@ -261,30 +332,37 @@ fn is_subagent(path: &Path, stderr: &mut String) -> Result<bool, Crash> {
                 "[codex-collect] malformed transcript header {}: {e}\n",
                 path.display()
             ));
-            return Ok(false);
+            return false;
         }
     };
+    // Python dies on a header that is not an object (a `null` first row) and takes the whole run
+    // down with it, every session behind this one included. Here the session is not a subagent as
+    // far as anyone can tell; the hook, which reads the rest, decides what it is.
     let Value::Object(row) = row else {
-        return Err(Crash(
-            "AttributeError: header row has no attribute 'get'".to_owned(),
+        stderr.push_str(&format!(
+            "[codex-collect] transcript header is not an object {}\n",
+            path.display()
         ));
+        return false;
     };
     let meta = match row.get("payload") {
         None => serde_json::Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => {
-            return Err(Crash(
-                "AttributeError: header payload has no attribute 'get'".to_owned(),
+            stderr.push_str(&format!(
+                "[codex-collect] transcript header payload is not an object {}\n",
+                path.display()
             ));
+            return false;
         }
     };
     if meta.get("thread_source").and_then(Value::as_str) == Some("subagent") {
-        return Ok(true);
+        return true;
     }
-    Ok(match meta.get("source") {
+    match meta.get("source") {
         Some(Value::Object(source)) => source.get("subagent").is_some_and(super::pyfmt::truthy),
         _ => false,
-    })
+    }
 }
 
 /// `_marked` — done, queued a moment ago, retrying a moment ago, or given up on.
@@ -331,7 +409,7 @@ pub(super) fn scan_sessions(
             scan.rollout += 1;
             continue;
         }
-        if !knobs.include_subagents && is_subagent(&p, stderr)? {
+        if !knobs.include_subagents && is_subagent(&p, stderr) {
             scan.subagent += 1;
             continue;
         }
@@ -347,7 +425,7 @@ pub(super) fn scan_sessions(
 }
 
 /// `_transcript_cwd` — the cwd of the `session_meta` row among the first ten.
-fn transcript_cwd(path: &Path, stderr: &mut String) -> Result<Value, Crash> {
+fn transcript_cwd(path: &Path, stderr: &mut String) -> Value {
     let lines = match first_lines(path, 10) {
         Ok(l) => l,
         Err(e) => {
@@ -355,29 +433,25 @@ fn transcript_cwd(path: &Path, stderr: &mut String) -> Result<Value, Crash> {
                 "[codex-collect] cannot read transcript cwd {}: {e}\n",
                 path.display()
             ));
-            return Ok(json!(""));
+            return json!("");
         }
     };
     for line in lines {
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // A row that is not an object ends Python's whole run; here it is a row to step over.
         let Value::Object(row) = row else {
-            return Err(Crash(
-                "AttributeError: row has no attribute 'get'".to_owned(),
-            ));
+            continue;
         };
         if row.get("type").and_then(Value::as_str) == Some("session_meta") {
             return match row.get("payload") {
-                None => Ok(json!("")),
-                Some(Value::Object(p)) => Ok(p.get("cwd").cloned().unwrap_or_else(|| json!(""))),
-                Some(_) => Err(Crash(
-                    "AttributeError: payload has no attribute 'get'".to_owned(),
-                )),
+                Some(Value::Object(p)) => p.get("cwd").cloned().unwrap_or_else(|| json!("")),
+                _ => json!(""),
             };
         }
     }
-    Ok(json!(""))
+    json!("")
 }
 
 /// `--now` — every session in the window, big enough and of the wanted kind, newest first,
@@ -394,7 +468,7 @@ fn now_todo(
         if mtime >= cutoff
             && knobs.settings.big_enough(size_of(&p)?)
             && (knobs.include_rollouts || !session_id_of(&p).starts_with("rollout-"))
-            && (knobs.include_subagents || !is_subagent(&p, stderr)?)
+            && (knobs.include_subagents || !is_subagent(&p, stderr))
         {
             todo.push((p, mtime));
         }
@@ -429,16 +503,26 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
     let run_id = new_run_id(COMPONENT);
     let cutoff = now() - knobs.settings.window_hours * 3600.0;
     let source = source_dir(env);
-    if !Path::new(&source).is_dir() {
+    if let Some(problem) = source_problem(&source) {
         let who = if args.status {
             "codex-status"
         } else {
             "codex-collect"
         };
-        out.warn(&format!("[{who}] source dir not found: {source}"));
+        out.warn(&format!("[{who}] source dir {problem}: {source}"));
         if args.status {
             let empty = Scan::default();
-            let ready = collect_status::print_status(env, &view, knobs, &source, &empty, out)?;
+            // A folder nobody could read is not "no sessions": strict says so and names it.
+            let unmeasured = format!("codex session folder not measured: {source} ({problem})");
+            let ready = collect_status::print_status(
+                env,
+                &view,
+                knobs,
+                &source,
+                &empty,
+                Some(&unmeasured),
+                out,
+            )?;
             return collect_status::finish(
                 env,
                 &view,
@@ -480,7 +564,7 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
     } else {
         let scan = scan_sessions(&view, knobs, Path::new(&source), cutoff, &mut out.stderr)?;
         if args.status {
-            let ready = collect_status::print_status(env, &view, knobs, &source, &scan, out)?;
+            let ready = collect_status::print_status(env, &view, knobs, &source, &scan, None, out)?;
             return collect_status::finish(
                 env,
                 &view,
@@ -567,9 +651,76 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
         .await;
         return Ok(0);
     }
-    let result = run_batch(args, env, knobs, &todo, &batch, &run_id, label, out).await;
+    // The walk ran before the lock. Another collector may have queued some of this batch in the
+    // meantime (it held the lock, finished and let go), and a session queued twice is a note
+    // written twice: look at the markers again now that nobody else is looking.
+    let kept: Vec<&PathBuf> = if args.now {
+        batch.clone()
+    } else {
+        batch
+            .iter()
+            .copied()
+            .filter(|p| !marked(&view, &session_id_of(p), knobs.settings.pending_ttl))
+            .collect()
+    };
+    let pending = todo.len() - (batch.len() - kept.len());
+    if kept.is_empty() {
+        release_lock(env, &view);
+        say(out, &format!("[{label}] nothing to do"));
+        let fields = vec![
+            ("run_id", json!(run_id)),
+            ("agent", json!("codex")),
+            ("pending", json!(pending)),
+            ("batch", json!(0)),
+            ("processed", json!(0)),
+            ("failed", json!(0)),
+            ("remaining", json!(pending)),
+            ("mode", json!(label)),
+        ];
+        event(
+            env,
+            COMPONENT,
+            "collector_run",
+            "ok",
+            fields,
+            run_fields("ok", 0),
+            out,
+        )
+        .await;
+        return Ok(0);
+    }
+    let result = run_batch(args, env, knobs, pending, &kept, &run_id, label, out).await;
     release_lock(env, &view);
     result
+}
+
+/// The hook for one session, in a task of its own so that a panic comes back as an error. `Ok` is
+/// the hook's exit code, `Err` the reason it could not be run at all.
+async fn one_session(
+    tp: &Path,
+    sid: &str,
+    knobs: &Knobs,
+    hook_env: &Env,
+    out: &mut Outcome,
+) -> Result<i32, String> {
+    let cwd = transcript_cwd(tp, &mut out.stderr);
+    let raw_bytes = size_of(tp).map_err(|c| c.to_string())?;
+    let payload = json!({
+        "transcript_path": tp.to_string_lossy(),
+        "cwd": cwd,
+        "session_id": sid,
+        "hook_event_name": "SessionEnd",
+        "raw_bytes": raw_bytes,
+        "min_raw_bytes_for_retry": knobs.settings.min_bytes,
+        "distill_clamp": knobs.clamp,
+    })
+    .to_string();
+    let env = hook_env.clone();
+    let hook = tokio::spawn(async move { codex_distill::run(&payload, &env).await })
+        .await
+        .map_err(|e| format!("hook panicked: {e}"))?;
+    out.stderr.push_str(&hook.stderr);
+    Ok(hook.exit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,7 +728,7 @@ async fn run_batch(
     args: Args,
     env: &Env,
     knobs: &Knobs,
-    todo: &[PathBuf],
+    pending: usize,
     batch: &[&PathBuf],
     run_id: &str,
     label: &str,
@@ -590,11 +741,11 @@ async fn run_batch(
         let fields = vec![
             ("run_id", json!(run_id)),
             ("agent", json!("codex")),
-            ("pending", json!(todo.len())),
+            ("pending", json!(pending)),
             ("batch", json!(batch.len())),
             ("processed", json!(0)),
             ("failed", json!(0)),
-            ("remaining", json!(todo.len())),
+            ("remaining", json!(pending)),
             ("mode", json!(label)),
             ("reason", json!(failure)),
         ];
@@ -616,50 +767,50 @@ async fn run_batch(
         env.clone()
     };
     let (mut done, mut failed) = (0usize, 0usize);
+    flush_live(out);
     for tp in batch {
         let sid = session_id_of(tp);
-        let cwd = transcript_cwd(tp, &mut out.stderr)?;
-        let payload = json!({
-            "transcript_path": tp.to_string_lossy(),
-            "cwd": cwd,
-            "session_id": sid,
-            "hook_event_name": "SessionEnd",
-            "raw_bytes": size_of(tp)?,
-            "min_raw_bytes_for_retry": knobs.settings.min_bytes,
-            "distill_clamp": knobs.clamp,
-        });
-        let hook = codex_distill::run(&payload.to_string(), &hook_env).await;
-        out.stderr.push_str(&hook.stderr);
-        if hook.exit == 0 {
+        // One session's trouble (a panic, a file that vanished) is that session's failure, with a
+        // retry marker so it steps aside; it does not end the batch behind it.
+        let ok = match one_session(tp, &sid, knobs, &hook_env, out).await {
+            Ok(exit) => exit == 0,
+            Err(why) => {
+                out.warn(&format!("[codex-collect] {sid}: {why}"));
+                let marker = format!("codex-{sid}");
+                if let Err(crash) = codex_distill::mark_retry(&hook_env, &marker, &why, out) {
+                    out.warn(&format!("[codex-collect] {sid}: no retry marker: {crash}"));
+                }
+                false
+            }
+        };
+        if ok {
             done += 1;
         } else {
             failed += 1;
         }
         say(
             out,
-            &format!(
-                "[{label}] {}  {sid}",
-                if hook.exit == 0 { "ok" } else { "fail" }
-            ),
+            &format!("[{label}] {}  {sid}", if ok { "ok" } else { "fail" }),
         );
+        flush_live(out);
     }
     say(
         out,
         &format!(
             "[{label}] done={done}/{}  remaining={}",
             batch.len(),
-            todo.len() - done
+            pending - done
         ),
     );
     let status = if done == batch.len() { "ok" } else { "failed" };
     let fields = vec![
         ("run_id", json!(run_id)),
         ("agent", json!("codex")),
-        ("pending", json!(todo.len())),
+        ("pending", json!(pending)),
         ("batch", json!(batch.len())),
         ("processed", json!(done)),
         ("failed", json!(failed)),
-        ("remaining", json!(todo.len() - done)),
+        ("remaining", json!(pending - done)),
         ("mode", json!(label)),
     ];
     event(
@@ -673,4 +824,77 @@ async fn run_batch(
     )
     .await;
     Ok(i32::from(status != "ok"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_folder_that_is_there_has_no_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(source_problem(tmp.path().to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn a_folder_nobody_may_read_is_a_problem_that_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let problem = source_problem(dir.to_str().unwrap());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A superuser reads it anyway; the folder is then measurable and there is no problem.
+        if let Some(p) = problem {
+            assert!(p.starts_with("cannot be read"), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_file_where_the_folder_should_be_is_a_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sessions");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(
+            source_problem(file.to_str().unwrap()).as_deref(),
+            Some("is not a directory")
+        );
+        assert_eq!(
+            source_problem(tmp.path().join("none").to_str().unwrap()).as_deref(),
+            Some("not found")
+        );
+    }
+
+    #[test]
+    fn a_lock_that_does_not_read_is_unreadable_with_the_file_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let view = Env::from_pairs(&[]).with_mark_dir(tmp.path().to_str().unwrap());
+        assert!(read_lock(&view).is_none());
+        std::fs::write(lock_path(&view), "").unwrap();
+        assert!(matches!(read_lock(&view), Some(Lock::Unreadable { .. })));
+        std::fs::write(lock_path(&view), "1\nh\nsoon\nhost\n").unwrap();
+        assert!(matches!(read_lock(&view), Some(Lock::Unreadable { .. })));
+        std::fs::write(lock_path(&view), "12\nh\n1.5\nhost\n").unwrap();
+        assert!(matches!(read_lock(&view), Some(Lock::Held(h)) if h.pid == 12));
+    }
+
+    #[test]
+    fn create_exclusive_leaves_a_whole_file_and_no_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("l");
+        create_exclusive(&path, "1\nh\n2.0\nhost\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\nh\n2.0\nhost\n");
+        let again = create_exclusive(&path, "other");
+        assert_eq!(again.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        // The one that lost did not touch what the winner wrote.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\nh\n2.0\nhost\n");
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
 }

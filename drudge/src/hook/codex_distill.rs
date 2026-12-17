@@ -113,20 +113,23 @@ fn clamp_limit(data: &Map<String, Value>, own: i64) -> Result<i64, Crash> {
 /// The text an assistant row carries, as `_has_substantive_assistant_turn` reads it.
 fn assistant_text(obj: &Map<String, Value>) -> Result<String, Crash> {
     let empty = Map::new();
-    let payload = match obj.get("payload") {
-        None => &empty,
-        Some(Value::Object(p)) => p,
-        Some(v) if !truthy(v) => &empty,
-        Some(_) => {
-            return Err(Crash(
+    // `payload = obj.get("payload") or {}` costs nothing in Python; it is `payload.get` on a row
+    // of the right type that dies on a payload that is not an object, so the check waits for it.
+    let payload_of = || -> Result<&Map<String, Value>, Crash> {
+        match obj.get("payload") {
+            None => Ok(&empty),
+            Some(Value::Object(p)) => Ok(p),
+            Some(v) if !truthy(v) => Ok(&empty),
+            Some(_) => Err(Crash(
                 "AttributeError: payload has no attribute 'get'".to_owned(),
-            ));
+            )),
         }
     };
     let kind = obj.get("type").and_then(Value::as_str);
     let text = if kind == Some("response_item")
-        && payload.get("role").and_then(Value::as_str) == Some("assistant")
+        && payload_of()?.get("role").and_then(Value::as_str) == Some("assistant")
     {
+        let payload = payload_of()?;
         match payload.get("content") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(parts)) => {
@@ -153,8 +156,9 @@ fn assistant_text(obj: &Map<String, Value>) -> Result<String, Crash> {
             _ => String::new(),
         }
     } else if kind == Some("event_msg")
-        && payload.get("type").and_then(Value::as_str) == Some("agent_message")
+        && payload_of()?.get("type").and_then(Value::as_str) == Some("agent_message")
     {
+        let payload = payload_of()?;
         let picked = ["last_agent_message", "message"]
             .iter()
             .filter_map(|k| payload.get(*k))
@@ -175,6 +179,7 @@ fn assistant_text(obj: &Map<String, Value>) -> Result<String, Crash> {
 fn has_substantive_assistant_turn(path: &str) -> Result<bool, Crash> {
     let mut total = 0usize;
     for line in transcript::read_lines(path)? {
+        let line = line?;
         let Some(row) = parse_line(&line) else {
             continue;
         };
@@ -207,11 +212,33 @@ fn should_retry_short_extract(data: &Map<String, Value>, path: &str) -> Result<b
 
 /// `distill_core._mark(session_id, retry=True, reason=…)` — a retry marker, unless the launcher
 /// asked for none or there is no session to mark.
-fn mark_retry(env: &Env, session_id: &str, reason: &str, out: &mut Outcome) -> Result<(), Crash> {
+pub(super) fn mark_retry(
+    env: &Env,
+    session_id: &str,
+    reason: &str,
+    out: &mut Outcome,
+) -> Result<(), Crash> {
     if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
         return Ok(());
     }
     markers::mark_retry(env, session_id, reason, out).map(|_| ())
+}
+
+/// A transcript that cannot be read (cut in the middle of a character, no permission, a row that
+/// is not an object) used to end the run with exit 1 and no marker, so the next run took the very
+/// same session first and everything behind it waited for ever. It is a failed attempt like any
+/// other: a retry marker with the reason, a dead letter after the fifth, which `--strict` reports.
+fn unreadable(env: &Env, session_id: &str, crash: &Crash, out: &mut Outcome) -> Result<i32, Crash> {
+    out.warn(&format!(
+        "[omb-distill-codex] crashed: {crash}; marked for retry"
+    ));
+    mark_retry(
+        env,
+        session_id,
+        &format!("unreadable transcript: {crash}"),
+        out,
+    )?;
+    Ok(1)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -256,7 +283,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
 
     let cwd = str_or_empty(&data, "cwd")?;
     let (origin, repo) = repo_table::origin_and_repo(env, cwd, &mut out.stderr).await;
-    let read = transcript::extract_codex(transcript_path, env)?;
+    let read = match transcript::extract_codex(transcript_path, env) {
+        Ok(read) => read,
+        Err(crash) => return unreadable(env, &session_id, &crash, out),
+    };
     if read.skipped_lines > 0 {
         out.warn(&format!(
             "[omb-distill-codex] skipped {} unreadable transcript line(s)",
@@ -265,7 +295,11 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
     }
     let text = read.text;
     if text.chars().count() < MIN_CHARS {
-        if should_retry_short_extract(&data, transcript_path)? {
+        let retry = match should_retry_short_extract(&data, transcript_path) {
+            Ok(retry) => retry,
+            Err(crash) => return unreadable(env, &session_id, &crash, out),
+        };
+        if retry {
             out.warn(
                 "[omb-distill-codex] extracted text too short for large transcript; marked for retry",
             );
@@ -303,7 +337,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
     )
     .await;
 
-    let until = transcript::last_timestamp(transcript_path, None)?;
+    let until = match transcript::last_timestamp(transcript_path, None) {
+        Ok(until) => until,
+        Err(crash) => return unreadable(env, &session_id, &crash, out),
+    };
     #[allow(clippy::cast_precision_loss)]
     let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
     let item = QueueItem {

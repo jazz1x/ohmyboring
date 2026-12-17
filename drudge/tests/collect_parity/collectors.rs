@@ -280,10 +280,10 @@ fn codex_scenes() -> Vec<Scene> {
             .file(long_session("a1", 5000.0))
             .file(lock("$ALIVE_PID", "other-host", "host", 30.0, 30.0)),
         codex("codex_lock_ttl_env_not_a_number").env("CODEX_COLLECTOR_LOCK_TTL", "soon"),
-        codex("codex_lock_file_is_garbage_is_taken_over")
+        codex("codex_fresh_lock_file_that_is_garbage_answers_lost_race")
             .file(long_session("a1", 5000.0))
             .file(aged(&format!("{MARKS}/codex-collector.lock"), "garbage", 10.0)),
-        codex("codex_lock_file_is_empty_is_taken_over")
+        codex("codex_fresh_lock_file_that_is_empty_answers_lost_race")
             .file(long_session("a1", 5000.0))
             .file(aged(&format!("{MARKS}/codex-collector.lock"), "", 10.0)),
         codex("codex_lock_with_two_lines_uses_the_file_time_fresh")
@@ -292,11 +292,15 @@ fn codex_scenes() -> Vec<Scene> {
         codex("codex_lock_with_two_lines_uses_the_file_time_old")
             .file(long_session("a1", 5000.0))
             .file(aged(&format!("{MARKS}/codex-collector.lock"), "$ALIVE_PID\nother-host\n", 1000.0)),
-        codex("codex_lock_start_time_unreadable_is_taken_over")
+        codex("codex_fresh_lock_with_an_unreadable_start_answers_lost_race")
             .file(long_session("a1", 5000.0))
             .file(aged(&format!("{MARKS}/codex-collector.lock"), "$ALIVE_PID\nh\nsoon\nhost\n", 10.0)),
         codex("codex_lock_without_a_batch_is_never_taken")
             .file(aged(&format!("{MARKS}/codex-collector.lock"), "$ALIVE_PID\nh\n1.0\nhost\n", 10.0)),
+        // Another collector took the lock over while this one ran: ours to leave, not to delete.
+        codex("codex_lock_taken_over_while_running_is_not_deleted")
+            .file(long_session("a1", 5000.0))
+            .script(json!({"health": {"steal_lock": true}})),
         // --- the write door ---
         codex("codex_door_says_db_unhealthy")
             .file(long_session("a1", 5000.0))
@@ -567,12 +571,18 @@ fn claude_scenes() -> Vec<Scene> {
     ]
 }
 
+/// A status scene has a session folder (an empty one unless it brings sessions): a folder that is
+/// not there is a case of its own, where Rust says "not measured" and Python says nothing.
 fn status(name: &'static str) -> Scene {
-    codex(name).args(&["--status"])
+    codex(name)
+        .args(&["--status"])
+        .file(file(".codex/sessions/.keep", ""))
 }
 
 fn strict(name: &'static str) -> Scene {
-    codex(name).args(&["--status", "--strict"])
+    codex(name)
+        .args(&["--status", "--strict"])
+        .file(file(".codex/sessions/.keep", ""))
 }
 
 /// The hermes cron file with the codex worker in it (and one that is not).
@@ -626,9 +636,6 @@ fn status_scenes() -> Vec<Scene> {
     };
     vec![
         status("status_nothing_at_all").file(file(".codex/sessions/.keep", "")),
-        status("status_no_source_dir"),
-        status("status_no_source_dir_with_now").args(&["--status", "--now"]),
-        strict("status_strict_no_source_dir"),
         status("status_with_now_still_runs_the_collector")
             .args(&["--status", "--now"])
             .file(long_session("a1", 5000.0)),
@@ -853,11 +860,11 @@ fn status_scenes() -> Vec<Scene> {
             .file(note("wiki-1.md", &front("codex-sl"), 100.0)),
         status("status_note_with_a_replacement_character")
             .host_loaded()
-            .file(File {
-                path: "vault/wiki/wiki-1.md".to_owned(),
-                body: "---\nomb_session_id: codex-\u{fffd}\n---\n".to_owned(),
-                ago: Some(100.0),
-            }),
+            .file(aged(
+                "vault/wiki/wiki-1.md",
+                "---\nomb_session_id: codex-\u{fffd}\n---\n",
+                100.0,
+            )),
         // --- the event ---
         strict("status_event_failed_when_strict_and_not_ready").file(long_session("a1", 5000.0)),
         status("status_event_sink_down")
@@ -920,4 +927,319 @@ async fn rust_claude_collector_answers_like_the_python_one() {
     let all = claude_scenes();
     assert!(all.len() >= 40, "{} scenes", all.len());
     check(all).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where Rust is deliberately not Python. Each of these is a fault of the Python collector that the
+// owner's standing rule (「버그까지 고친 옳은 답」) says to correct, not copy. Python's side is run
+// too, so the table in the commit message is measured and not remembered.
+// ---------------------------------------------------------------------------------------------
+
+async fn pair(scene: Scene) -> (super::Out, super::Out) {
+    let (engine, door, dead) = super::fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    super::both(&scene, &engine, &door, &dead, work.path()).await
+}
+
+fn queued(out: &super::Out, sid: &str) -> bool {
+    out.files.contains_key(&format!("queue/{sid}.json"))
+}
+
+fn session_bytes(sid: &str, ago: f64, tail: &[u8]) -> File {
+    let mut bytes = body(
+        &session(sid, ago, &long_rows())
+            .body
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    )
+    .into_bytes();
+    bytes.extend_from_slice(tail);
+    aged(&format!("{SESSIONS}/{sid}.jsonl"), "", ago).raw(&bytes)
+}
+
+/// A lock file that does not read as a lock, older than the TTL. Python never expires it: it reads
+/// it as "no lock", fails to create its own and answers "lost race" for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_lock_older_than_the_ttl_expires() {
+    for (name, text) in [
+        ("garbage", "garbage"),
+        ("empty", ""),
+        ("start_unreadable", "$ALIVE_PID\nh\nsoon\nhost\n"),
+    ] {
+        let scene = codex("unreadable_old_lock")
+            .file(long_session("a1", 5000.0))
+            .file(aged(&format!("{MARKS}/codex-collector.lock"), text, 5000.0));
+        let (py, rs) = pair(scene).await;
+        assert!(
+            !queued(&py, "codex-a1"),
+            "{name}: python queued {:?}",
+            py.stdout
+        );
+        assert!(
+            py.stdout.contains("lost race") || py.stderr.contains("lost race"),
+            "{name}: {:?}",
+            py.stdout
+        );
+        assert_eq!(rs.code, 0, "{name}: {:?}", rs.stderr);
+        assert!(
+            queued(&rs, "codex-a1"),
+            "{name}: {:?} {:?}",
+            rs.stdout,
+            rs.stderr
+        );
+        assert!(
+            rs.stderr.contains("reclaiming stale collector lock"),
+            "{name}: {:?}",
+            rs.stderr
+        );
+        assert!(
+            !rs.files.contains_key("codex-collector.lock"),
+            "{name}: lock left behind"
+        );
+    }
+}
+
+/// The lock file is made whole before it exists: the collector asks the host name (a process that
+/// can be killed, or slow) while there is still no file at the lock path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lock_is_not_a_file_while_the_host_name_is_asked() {
+    let scene = codex("lock_gap").file(long_session("a1", 5000.0)).env(
+        "STUB_UNAME_LOCK",
+        "$HOME/.cache/boring-distill/codex-collector.lock",
+    );
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stderr);
+    assert_eq!(
+        rs.files
+            .get("codex-collector.lock.seen")
+            .and_then(Value::as_str),
+        Some("absent\n"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    // And the other implementation can still read what was written: the same four lines.
+    assert!(
+        rs.locks.iter().flatten().all(|l| l.lines().count() == 4),
+        "{:?}",
+        rs.locks
+    );
+}
+
+/// A session some other collector finished between this one's walk and its lock is not queued
+/// twice (the stub `uname` leaves its done marker at the moment the lock is being taken).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_finished_while_waiting_for_the_lock_is_not_queued_again() {
+    let racing = codex("race_marked").file(long_session("a1", 5000.0)).env(
+        "STUB_UNAME_TOUCH",
+        "$HOME/.cache/boring-distill/codex-a1.ts",
+    );
+    let (_, rs) = pair(racing).await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stderr);
+    assert!(
+        !queued(&rs, "codex-a1"),
+        "queued twice: {:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(rs.stdout.contains("nothing to do"), "{:?}", rs.stdout);
+    // The control: nobody finished it, so it is queued.
+    let (_, rs) = pair(codex("race_control").file(long_session("a1", 5000.0))).await;
+    assert!(
+        queued(&rs, "codex-a1"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+}
+
+/// No `kill` to ask whether a lock's holder lives: the holder counts as alive until the TTL. Python
+/// asks the kernel and cannot be in this position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_kill_command_a_live_looking_lock_waits_for_the_ttl() {
+    let scene = codex("no_kill")
+        .env("PATH", "/nonexistent")
+        .file(long_session("a1", 5000.0))
+        .file(lock("$DEAD_PID", "other-host", "host", 10.0, 10.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stderr);
+    assert!(!queued(&rs, "codex-a1"));
+    assert!(
+        rs.stdout.contains("locked by") || rs.stderr.contains("locked by"),
+        "{:?} {:?}",
+        rs.stdout,
+        rs.stderr
+    );
+    assert!(
+        rs.files.contains_key("codex-collector.lock"),
+        "the other holder's lock was deleted"
+    );
+}
+
+/// A session that cannot be read steps aside (a retry marker with its reason) and the sessions
+/// behind it are still collected. Python exits 1 with no marker and takes the same session first
+/// on every run after, so it never gets past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_cannot_be_read_steps_aside() {
+    let cases: Vec<(&str, File)> = vec![
+        (
+            "cut_mid_character",
+            session_bytes("bad", 4000.0, &[0xEA, 0xB0]),
+        ),
+        (
+            "no_permission",
+            aged(
+                &format!("{SESSIONS}/bad.jsonl"),
+                &body(&long_rows()),
+                4000.0,
+            )
+            .mode(0o000),
+        ),
+        (
+            "null_first_row",
+            aged(
+                &format!("{SESSIONS}/bad.jsonl"),
+                &format!("null\n{}", body(&long_rows())),
+                4000.0,
+            ),
+        ),
+    ];
+    for (name, bad) in cases {
+        let scene = codex("unreadable")
+            .env("COLLECT_LIMIT", "2")
+            .file(bad)
+            .file(long_session("good", 6000.0));
+        let (py, rs) = pair(scene).await;
+        let retry = |o: &super::Out| o.files.keys().any(|k| k == "codex-bad.retry");
+        assert!(
+            !retry(&py),
+            "{name}: python marked it {:?}",
+            py.files.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(rs.code, 1, "{name}: {:?} {:?}", rs.stdout, rs.stderr);
+        assert!(
+            retry(&rs),
+            "{name}: no marker {:?} {:?}",
+            rs.files.keys().collect::<Vec<_>>(),
+            rs.stderr
+        );
+        assert!(
+            queued(&rs, "codex-good"),
+            "{name}: the next session was not collected {:?}",
+            rs.stdout
+        );
+        let marker = rs.files["codex-bad.retry"].as_str().unwrap();
+        // The marker holds the clock and the attempt count; the reason is in what is said.
+        assert!(marker.ends_with("\n1"), "{name}: {marker:?}");
+        assert!(
+            rs.stderr.contains("crashed:") && rs.stderr.contains("marked for retry"),
+            "{name}: {:?}",
+            rs.stderr
+        );
+        assert!(
+            rs.stdout.contains("fail  bad") && rs.stdout.contains("ok  good"),
+            "{name}: {:?}",
+            rs.stdout
+        );
+    }
+}
+
+/// A first row whose payload is `null` (the hook itself reads that as an empty payload): Python's
+/// walk dies on it with the whole run, Rust's walk goes on and the session is collected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_null_payload_in_the_header_does_not_stop_the_walk() {
+    let scene = codex("null_payload")
+        .env("COLLECT_LIMIT", "2")
+        .file(aged(
+            &format!("{SESSIONS}/odd.jsonl"),
+            &format!(
+                "{}\n{}",
+                json!({"type": "session_meta", "payload": null}),
+                body(&long_rows())
+            ),
+            4000.0,
+        ))
+        .file(long_session("good", 6000.0));
+    let (py, rs) = pair(scene).await;
+    assert_eq!(py.code, 1, "{:?}", py.stderr);
+    assert!(!queued(&py, "codex-good"));
+    assert_eq!(rs.code, 0, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(
+        queued(&rs, "codex-odd") && queued(&rs, "codex-good"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+}
+
+/// After the fifth failed attempt the unreadable session is a dead letter, which `--strict` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_session_ends_as_a_dead_letter_that_strict_reports() {
+    let scene = codex("unreadable_fifth")
+        .file(session_bytes("bad", 4000.0, &[0xEA, 0xB0]))
+        .file(mark("codex-bad", "retry", "1.0\n4", 3600.0));
+    let (_, rs) = pair(scene).await;
+    assert_eq!(rs.code, 1, "{:?}", rs.stderr);
+    assert!(
+        rs.files.contains_key("codex-bad.dead"),
+        "{:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
+    assert!(!rs.files.contains_key("codex-bad.retry"));
+    let strict_scene = strict("unreadable_dead").host_loaded().file(mark(
+        "codex-bad",
+        "dead",
+        "1.0\n5\nunreadable transcript: UnicodeDecodeError",
+        100.0,
+    ));
+    let (_, rs) = pair(strict_scene).await;
+    assert_eq!(rs.code, 1, "{:?}", rs.stdout);
+    assert!(rs.stdout.contains("dead_letter=1"), "{:?}", rs.stdout);
+}
+
+/// A session folder that is not there (or not a folder) is not "no sessions": `--strict` is red
+/// and names it. The plain collector keeps its exit code and says why. Python says nothing of it
+/// to `--strict` and exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_folder_that_cannot_be_walked_is_not_measured() {
+    // The violation (`strict()` brings a folder; these scenes have none).
+    let bare = |name: &'static str| codex(name).args(&["--status", "--strict"]).host_loaded();
+    let (py, rs) = pair(bare("no_folder_strict")).await;
+    assert_eq!(py.code, 0, "{:?}", py.stdout);
+    assert_eq!(rs.code, 1, "{:?} {:?}", rs.stdout, rs.stderr);
+    assert!(rs.stdout.contains("readiness_issue"), "{:?}", rs.stdout);
+    assert!(
+        rs.stdout.contains(".codex/sessions") || rs.stdout.contains("<HOME>/.codex/sessions"),
+        "{:?}",
+        rs.stdout
+    );
+    assert!(rs.stdout.contains("not found"), "{:?}", rs.stdout);
+    // Not a folder.
+    let (_, rs) = pair(bare("file_not_folder").file(file(".codex/sessions", "x"))).await;
+    assert_eq!(rs.code, 1, "{:?}", rs.stdout);
+    assert!(rs.stdout.contains("is not a directory"), "{:?}", rs.stdout);
+    // The plain status still answers 0 without strict.
+    let (_, rs) = pair(codex("no_folder_plain_status").args(&["--status"])).await;
+    assert_eq!(rs.code, 0, "{:?}", rs.stdout);
+    assert!(rs.stdout.contains("readiness_issue"), "{:?}", rs.stdout);
+    // The plain collector keeps its exit code and says which folder.
+    let (py, rs) = pair(codex("no_folder_collect")).await;
+    assert_eq!((py.code, rs.code), (0, 0));
+    assert!(
+        rs.stderr.contains("source dir not found") && rs.stderr.contains(".codex/sessions"),
+        "{:?}",
+        rs.stderr
+    );
+    // The control: a folder is there and everything else is in order, so strict is green.
+    let (py, rs) = pair(
+        strict("folder_control")
+            .host_loaded()
+            .file(long_session("a1", 5000.0)),
+    )
+    .await;
+    assert_eq!(
+        (py.code, rs.code),
+        (0, 0),
+        "{:?} {:?}",
+        py.stdout,
+        rs.stdout
+    );
+    assert!(!rs.stdout.contains("readiness_issue"), "{:?}", rs.stdout);
 }

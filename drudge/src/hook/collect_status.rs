@@ -424,6 +424,7 @@ pub fn print_status(
     knobs: &Knobs,
     source: &str,
     scan: &Scan,
+    unmeasured: Option<&str>,
     out: &mut Outcome,
 ) -> Result<bool, Crash> {
     let marker = marker_status(view, &knobs.settings)?;
@@ -551,6 +552,11 @@ pub fn print_status(
     let mut issues = ownership_issues(&host, &hermes);
     issues.extend(worker_issues(&hermes));
     issues.extend(marker_issues(&marker));
+    // Not measured is not zero: a session folder that could not be read says so, in red.
+    issues.extend(unmeasured.map(str::to_owned));
+    // A lock nobody released and nobody reclaimed: the next run takes it over, but a collector
+    // that never runs leaves it for ever, and green would hide that.
+    issues.extend(super::collect_codex::stale_lock_issue(view, knobs.lock_ttl));
     for issue in &issues {
         say(out, &format!("[codex-status] readiness_issue {issue}"));
     }

@@ -94,6 +94,16 @@ fn marker(suffix: &str, body: &str, ago: f64) -> super::File {
     aged(&format!("{MARKS}/codex-s1.{suffix}"), body, ago)
 }
 
+/// `rows` and one more row of `kind` whose payload is `payload`.
+#[allow(clippy::needless_pass_by_value)]
+fn odd_row(rows: &[String], kind: &str, payload: Value) -> Vec<String> {
+    // First: the check that looks for a real answer stops at the first one it finds, so a row
+    // after the answer is never looked at.
+    let mut out = rows.to_vec();
+    out.insert(0, json!({"type": kind, "payload": payload}).to_string());
+    out
+}
+
 fn one_user_turn(chars: usize) -> Vec<String> {
     // "[user] " is seven characters of the extracted text.
     vec![turn("user", &ko(chars - 7), "2026-12-01T10:00:00Z")]
@@ -166,6 +176,32 @@ fn scenes() -> Vec<Scene> {
             .stdin(&payload("s1", "SessionEnd", &json!({"distill_clamp": 600}))),
         hook("clamp_limit_as_text", &very_long)
             .stdin(&payload("s1", "SessionEnd", &json!({"distill_clamp": "4000"}))),
+        // A row of a type the hook does not read has a payload of any shape: Python looks at the
+        // type first and never touches it (the first Rust port read the payload first and died).
+        hook("odd_payload_string_on_unrelated_row", &odd_row(&answered, "world_state", json!("xxx")))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_number_on_unrelated_row", &odd_row(&answered, "world_state", json!(7)))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_null_on_unrelated_row", &odd_row(&answered, "world_state", Value::Null))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_list_on_unrelated_row", &odd_row(&answered, "world_state", json!([1, "a"])))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_bool_on_unrelated_row", &odd_row(&answered, "compacted", json!(true)))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_string_on_turn_context", &odd_row(&answered, "turn_context", json!("xxx")))
+            .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_payload_missing_on_unrelated_row", &{
+            let mut rows = answered.clone();
+            rows.insert(0, json!({"type": "world_state"}).to_string());
+            rows
+        })
+        .stdin(&payload("s1", "SessionEnd", &large)),
+        hook("odd_row_without_a_type", &{
+            let mut rows = answered.clone();
+            rows.insert(0, json!({"payload": "xxx"}).to_string());
+            rows
+        })
+        .stdin(&payload("s1", "SessionEnd", &large)),
         hook("short_marks_done", &one_user_turn(300)),
         hook("short_499_chars", &one_user_turn(499)),
         hook("exactly_500_chars", &one_user_turn(500)),
@@ -325,6 +361,40 @@ fn scenes() -> Vec<Scene> {
         hook("boring_json_unknown_note_lang", &long_rows())
             .boring_json(r#"{"note_lang": "xx", "repos": []}"#),
     ]
+}
+
+/// A payload that is not an object on a row type the hook does read (`response_item`,
+/// `event_msg`): both crash with exit 1. Python leaves no marker and is taken first again on every
+/// run, so Rust marks the session for retry so it steps aside (and ends as a dead letter).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payload_of_the_wrong_kind_on_a_read_row_crashes_and_marks_a_retry() {
+    let (engine, door, dead) = super::fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let large = json!({"raw_bytes": 30000, "min_raw_bytes_for_retry": 20480});
+    let answered = vec![
+        turn("user", "고쳐줘", "2026-12-01T10:00:00Z"),
+        turn("assistant", &ko(300), "2026-12-01T10:00:30Z"),
+    ];
+    for kind in ["response_item", "event_msg"] {
+        let scene = hook(
+            "wrong_kind_payload",
+            &odd_row(&answered, kind, json!("xxx")),
+        )
+        .stdin(&payload("s1", "SessionEnd", &large));
+        let (py, rs) = super::both(&scene, &engine, &door, &dead, work.path()).await;
+        assert_eq!((py.code, rs.code), (1, 1), "{kind}: {:?}", rs.stderr);
+        assert!(!py.files.contains_key("codex-s1.retry"), "{kind}");
+        assert!(
+            rs.files.contains_key("codex-s1.retry"),
+            "{kind}: {:?}",
+            rs.files
+        );
+        assert!(
+            rs.stderr.contains("marked for retry"),
+            "{kind}: {:?}",
+            rs.stderr
+        );
+    }
 }
 
 /// The one place the hook says more than Python: a row it cannot read is left out and counted on
