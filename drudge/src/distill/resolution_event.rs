@@ -11,6 +11,15 @@ use crate::hook::{Crash, Env, Outcome, events};
 use crate::workflow::{MEMORY_INGEST_GRAPH, WorkflowNode, WorkflowOutcome};
 use serde_json::{Value, json};
 
+/// The `reason`s of [`log_unfinished`]'s rows. Doctor's d4 skips them when it picks a session's
+/// last verdict (`events.UNFINISHED_REASONS` in Python is the same list).
+pub const UNFINISHED_REASONS: [&str; 4] = [
+    "draft_unusable",
+    "note_unusable",
+    "budget_stopped",
+    "run_crashed",
+];
+
 /// Who a row is about.
 #[derive(Debug, Clone, Copy)]
 pub struct Subject<'a> {
