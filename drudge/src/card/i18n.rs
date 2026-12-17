@@ -95,6 +95,8 @@ pub struct Strings {
     /// Rust only (the plugin never leaves a press half done): the line a row shows when a press
     /// ended before its end and the next press gives the buttons back.
     pub press_unfinished_reason: &'static str,
+    /// Rust only: the line a 더보기 shows when its page was posted but never recorded.
+    pub more_unrecorded_reason: &'static str,
     pub pressed_line: &'static str,
     pub more_sent: &'static str,
 }
@@ -232,7 +234,8 @@ static EN: Strings = Strings {
     comment_modal_close: "Close",
     row_unread_reason: "could not read this row's details",
     comment_open_failed_reason: "could not open the comment window",
-    press_unfinished_reason: "the press did not finish — press again",
+    press_unfinished_reason: "the press stopped half way — it may already have been done, so check before pressing again",
+    more_unrecorded_reason: "the page may already be posted but was not recorded — check the thread",
     pressed_line: "✅ {name} · {label} · {time} (KST)",
     more_sent: "↓ Sent the rest below ({n})",
 };
@@ -329,7 +332,8 @@ static KO: Strings = Strings {
     comment_modal_close: "닫기",
     row_unread_reason: "줄 정보를 못 읽었어요",
     comment_open_failed_reason: "코멘트 창을 못 열었어요",
-    press_unfinished_reason: "누름이 끝나지 않았어요 — 다시 눌러 주세요",
+    press_unfinished_reason: "처리하다가 멈췄어요. 이미 처리됐을 수도 있으니 확인한 뒤에 다시 눌러 주세요",
+    more_unrecorded_reason: "더보기 글이 이미 올라갔을 수 있는데 기록이 없어요. 스레드를 확인해 주세요",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 이어서 보냈어요 ({n}건)",
 };
@@ -426,7 +430,8 @@ static JA: Strings = Strings {
     comment_modal_close: "閉じる",
     row_unread_reason: "行の情報を読めませんでした",
     comment_open_failed_reason: "コメント画面を開けませんでした",
-    press_unfinished_reason: "押下が終わりませんでした — もう一度押してください",
+    press_unfinished_reason: "処理の途中で止まりました。すでに処理済みかもしれないので、確認してからもう一度押してください",
+    more_unrecorded_reason: "「もっと見る」の投稿は済んでいるかもしれませんが記録がありません。スレッドを確認してください",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 続きを送りました（{n}件）",
 };

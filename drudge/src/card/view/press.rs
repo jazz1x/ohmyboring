@@ -329,6 +329,19 @@ pub fn mark_pressed(
     Err(format!("row {idx} is not pressable"))
 }
 
+/// Does the card show row `idx` as 「진행 중」, the line a press draws first and a dead press leaves?
+#[must_use]
+pub fn row_is_pending(blocks: &[J], idx: i64, lang: &str) -> bool {
+    let want = status_text(&Outcome::Pending, strings(lang));
+    let id = status_id(idx);
+    blocks.iter().any(|b| {
+        block_id(b) == Some(id.as_str())
+            && elements(b)
+                .iter()
+                .any(|el| get(el, "text").and_then(text) == Some(want.as_str()))
+    })
+}
+
 /// `row_progress`: row `idx`'s own blocks once `outcome` shows — the status line alone, or, for a
 /// failure or a received comment, above the buttons so the owner can press again.
 pub fn row_progress(

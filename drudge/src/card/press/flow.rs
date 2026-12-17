@@ -26,7 +26,7 @@ use crate::card::py::Py;
 use crate::card::pyjson::loads;
 use crate::card::view::press::{
     MoreOutcome, comment_modal, fit_page, mark_pressed, more_progress, page_rows, page_title,
-    received_outcome, replace_row, row_pressed, row_progress,
+    received_outcome, replace_row, row_is_pending, row_pressed, row_progress,
 };
 use crate::card::wire::decode;
 use crate::hook::pyfmt::{J, collapse, dumps};
@@ -63,7 +63,14 @@ pub fn state_dir(env: &Env) -> Result<PathBuf, String> {
     if !home.is_empty() && dir.components().eq(Path::new(&home).components()) {
         return Err("BORING_PRESS_STATE_DIR is the home folder itself".to_owned());
     }
-    Ok(dir.join(OWN_DIR))
+    let own = dir.join(OWN_DIR);
+    if std::fs::symlink_metadata(&own).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "{} is a link — the press keeps its files in a folder of its own",
+            own.display()
+        ));
+    }
+    Ok(own)
 }
 
 /// What a claim file saved for the next press: the row as it was (pressable again) and the row as
@@ -125,7 +132,9 @@ impl Claim {
         if file.try_lock().is_err() {
             return Ok(Taken::Busy);
         }
-        for (suffix, settled) in [(SETTLED, true), (DONE, false)] {
+        // `.done` first: a row whose effects ran and that is not yet drawn settled still has a
+        // line to draw, whatever else is lying beside it
+        for (suffix, settled) in [(DONE, false), (SETTLED, true)] {
             let at = dir.join(format!("{name}{suffix}"));
             if at.exists() {
                 // a press still running holds the lock of the file it renamed
@@ -306,6 +315,9 @@ struct Handler<'a> {
     /// The last redraw of the card was refused, after its retries; cleared by a redraw that went
     /// through.
     redraw_failed: Option<String>,
+    /// The card's lock was not given in time at some point: the press's record says so at its end,
+    /// with what the press had done by then (not what it had done when the lock first failed).
+    lock_failed: Option<String>,
 }
 
 /// How many times a refused `chat.update` is tried, and the pause before the n-th retry.
@@ -369,6 +381,10 @@ impl Handler<'_> {
         if let Some(why) = panicked {
             let effect = if self.effect_done { "done" } else { "not run" };
             self.failed("panic", &card, &format!("effects {effect}; {why}"))
+                .await;
+        } else if let Some(why) = self.lock_failed.take() {
+            let effect = if self.effect_done { "done" } else { "not run" };
+            self.failed("card_lock", &card, &format!("effects {effect}; {why}"))
                 .await;
         } else if let Some(why) = self.redraw_failed.take() {
             let effect = if self.effect_done { "done" } else { "not run" };
@@ -536,13 +552,7 @@ impl Handler<'_> {
                 self.log(&format!(
                     "card {card_ts} lock not given in {secs}s — nothing is written to the card"
                 ));
-                let effects = if self.effect_done { "done" } else { "not run" };
-                self.failed(
-                    "card_lock",
-                    card,
-                    &format!("effects {effects}; the card's lock was not given in {secs}s"),
-                )
-                .await;
+                self.lock_failed = Some(format!("the card's lock was not given in {secs}s"));
                 return Held::TimedOut;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -846,10 +856,15 @@ impl Handler<'_> {
             Ok(Ok(_)) if claim.is_none() => {
                 // taken up again, but no page was ever recorded as sent: nothing to draw, and
                 // nothing to post a second time
+                // (the page may be up and the owner cannot tell: the line says so, once)
                 self.log(&format!(
-                    "more press card_ts={} lane={} refused — already taken, no page recorded",
+                    "more press card_ts={} lane={} — taken, no page recorded",
                     press.card_ts, press.lane
                 ));
+                let reason = self.strings().more_unrecorded_reason.to_owned();
+                self.failed("more_unrecorded", &card, &reason).await;
+                self.settle_more(&press, &MoreOutcome::Failed(reason), snapshot)
+                    .await;
                 return;
             }
             Ok(Err(sent)) => {
@@ -1326,7 +1341,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
             out.warn(&format!("{TAG}: {why}"));
             record_failure(env, now, "", &Py::None, "event_unreadable", &why, &mut out).await;
             drop(held);
-            let _ = std::fs::remove_file(file);
+            drop_event(env, file);
             out.exit = 1;
             return out;
         }
@@ -1345,7 +1360,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
         )
         .await;
         drop(held);
-        let _ = std::fs::remove_file(file);
+        drop_event(env, file);
         out.exit = 1;
         return out;
     };
@@ -1353,7 +1368,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
     if !is_ours(&event, &owner) {
         out.warn(&format!("{TAG}: not the owner's card press — ignored"));
         drop(held);
-        let _ = std::fs::remove_file(file);
+        drop_event(env, file);
         return out;
     }
     let state = match state_dir(env) {
@@ -1371,7 +1386,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
             )
             .await;
             drop(held);
-            let _ = std::fs::remove_file(file);
+            drop_event(env, file);
             out.exit = 1;
             return out;
         }
@@ -1412,7 +1427,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
                     )
                     .await;
                     drop(held);
-                    let _ = std::fs::remove_file(file);
+                    drop_event(env, file);
                     out.exit = 1;
                     return out;
                 }
@@ -1443,7 +1458,8 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
             }
         ));
     }
-    for (path, text) in super::tidy::unfinished_events(&state, std::time::SystemTime::now()) {
+    for (path, text, found) in super::tidy::unfinished_events(&state, std::time::SystemTime::now())
+    {
         if path == file {
             continue;
         }
@@ -1464,6 +1480,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
         out.warn(&format!("{TAG}: {} — {why}", path.display()));
         record_failure(env, now, &kind, &payload, "killed", why, &mut out).await;
         let _ = std::fs::remove_file(&path);
+        drop(found);
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let row_window = (answerable_hours.ceil() as i64 + 1).to_string();
@@ -1485,6 +1502,7 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
         closed: false,
         effect_done: false,
         redraw_failed: None,
+        lock_failed: None,
     };
     let payload = event.payload;
     handler.log(&format!(
@@ -1517,8 +1535,18 @@ pub async fn run(env: &Env, file: &Path, clock: Clock, seat: &Seat) -> Outcome {
     handler.close(panicked).await;
     handler.log("end");
     drop(held);
-    let _ = std::fs::remove_file(file);
+    drop_event(env, file);
     handler.out
+}
+
+/// The press's event file is removed when the press ends — and only when it is one of ours, in
+/// our own `events` folder; a path somebody typed is never deleted.
+fn drop_event(env: &Env, file: &Path) {
+    if let Ok(state) = state_dir(env)
+        && super::tidy::is_own_event(&state, file)
+    {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// The event file, locked for the press's whole life; `None` when another press holds it.
@@ -1651,8 +1679,13 @@ impl Handler<'_> {
                 && !is_more_action(&click)
                 && !is_comment_action(&click)
                 && !is_unclear_action(&click);
+            // another press's row is not this press's failure: what the heal could not do is a log
+            // line, and this press's own record stays as it was
+            let (redraw, lock) = (self.redraw_failed.take(), self.lock_failed.take());
             self.heal(&channel, &card_ts, if own_row { idx } else { -1 })
                 .await;
+            self.redraw_failed = redraw;
+            self.lock_failed = lock;
         }
     }
 
@@ -1684,6 +1717,29 @@ impl Handler<'_> {
             if row.is_empty() {
                 continue;
             }
+            let card = Card {
+                channel,
+                card_ts,
+                idx,
+            };
+            // Only a row the card still shows as 「진행 중」 is drawn over: one that shows anything
+            // else was pressed again or settled since, and is Slack's to say. A card that cannot
+            // be read says nothing, so nothing is touched.
+            let current = self.current_blocks(&card, &[]).await;
+            if current.is_empty() {
+                continue;
+            }
+            if !row_is_pending(&current, idx, &self.lang) {
+                self.log(&format!(
+                    "card_ts={card_ts} idx={idx} left half done, but its row is not in progress — left as it is"
+                ));
+                if done {
+                    Claim::settle_named(&dir, &name[..name.len() - DONE.len()]);
+                } else {
+                    let _ = file.set_len(0);
+                }
+                continue;
+            }
             self.log(&format!(
                 "card_ts={card_ts} idx={idx} was left half done ({}) — drawing its row {}",
                 if done {
@@ -1693,11 +1749,6 @@ impl Handler<'_> {
                 },
                 if done { "settled" } else { "pressable again" }
             ));
-            let card = Card {
-                channel,
-                card_ts,
-                idx,
-            };
             if self.push(&card, &[], Ok(row)).await {
                 if done {
                     Claim::settle_named(&dir, &name[..name.len() - DONE.len()]);

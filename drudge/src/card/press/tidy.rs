@@ -70,17 +70,57 @@ pub fn event_file(pid: u32, nanos: u128) -> String {
     format!("{pid}-{nanos}.json")
 }
 
-fn plain(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+/// A card's ts as the names carry it: digits, dots (and the `_` that [`safe`] puts for the rest).
+fn ts_part(p: &str) -> bool {
+    !p.is_empty()
+        && p.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
 }
 
+/// `press-<ts>-<idx>` or `more-<ts>-<lane>`, with `.done` or `.settled` after it, as
+/// [`press_claim`] and [`more_claim`] make them; nothing else is ours.
 fn is_claim(name: &str) -> bool {
-    (name.starts_with("press-") || name.starts_with("more-")) && plain(name)
+    let base = name
+        .strip_suffix(DONE)
+        .or_else(|| name.strip_suffix(SETTLED))
+        .unwrap_or(name);
+    if let Some(rest) = base.strip_prefix("press-") {
+        return rest.split_once('-').is_some_and(|(ts, idx)| {
+            ts_part(ts) && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())
+        });
+    }
+    if let Some(rest) = base.strip_prefix("more-") {
+        return rest.split_once('-').is_some_and(|(ts, lane)| {
+            ts_part(ts) && !lane.is_empty() && lane.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    }
+    false
 }
 
+/// `card-<ts>.lock`, as [`card_lock`] makes it.
 fn is_lock(name: &str) -> bool {
-    name.starts_with("card-") && name.strip_suffix(".lock").is_some() && plain(name)
+    name.strip_prefix("card-")
+        .and_then(|rest| rest.strip_suffix(".lock"))
+        .is_some_and(ts_part)
+}
+
+/// Is `file` an event file of ours: named as [`event_file`] names it, a plain file, in the
+/// `events` folder of `state`? A press removes its event file only then.
+#[must_use]
+pub fn is_own_event(state: &Path, file: &Path) -> bool {
+    let named = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_event);
+    let plain_file = std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file());
+    let there = match (
+        file.parent().map(std::fs::canonicalize),
+        std::fs::canonicalize(state.join("events")),
+    ) {
+        (Some(Ok(a)), Ok(b)) => a == b,
+        _ => false,
+    };
+    named && plain_file && there
 }
 
 /// `<digits>-<digits>.json`, as [`event_file`] makes it.
@@ -246,16 +286,26 @@ pub fn tidy(state: &Path, now: SystemTime, keep: Duration) -> Tidied {
 
 /// Event files that no press holds and that are old enough to be a press that never ended: the
 /// press took the file's lock at its start and held it to its end, so a free lock on an old file
-/// is a press that was killed. Each comes back with its text; the caller records it and removes it.
-pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String)> {
+/// is a press that was killed. Each comes back with its text and with the file still locked: the
+/// caller records it, removes it, and only then lets go — so presses that come together find a
+/// dead press once. A file that was removed after it was opened is not handed out.
+pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String, File)> {
+    use std::os::unix::fs::MetadataExt as _;
     old_files(&state.join("events"), is_event, UNFINISHED_AFTER, now)
         .into_iter()
         .filter_map(|path| {
             let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
             file.try_lock().ok()?;
+            let same = std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                file.metadata()
+                    .is_ok_and(|f| (m.dev(), m.ino()) == (f.dev(), f.ino()))
+            });
+            if !same {
+                return None;
+            }
             let mut text = String::new();
             let _ = file.read_to_string(&mut text);
-            Some((path, text))
+            Some((path, text, file))
         })
         .collect()
 }
@@ -403,6 +453,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, old);
         assert!(held.exists() && young.exists());
+        // while the first finder holds it, nobody else is handed the file
+        assert!(unfinished_events(tmp.path(), now()).is_empty());
     }
 
     #[test]
@@ -515,8 +567,20 @@ mod tests {
         assert!(is_lock(&card_lock("1790000000.000100")));
         assert!(is_event(&event_file(123, 456_789)));
         // what a hostile ts cannot do: climb out or break the pattern
-        assert!(is_claim(&press_claim("../../etc/x", 0)));
+        assert!(is_claim(&press_claim("../../1.2", 0)));
         assert!(!press_claim("../../etc/x", 0).contains('/'));
+        // and names that only look like ours are not ours
+        for name in [
+            "press-release.pdf",
+            "press-2024-report",
+            "more-notes-2024",
+            "more-1.2-advice.bak",
+            "press-1.2-3.done.old",
+            "press-1.2-",
+        ] {
+            assert!(!is_claim(name), "{name}");
+        }
+        assert!(!is_lock("card-photo.lock") && !is_lock("card-1.2.lock.bak"));
         assert!(!is_event("1-2-3.json") && !is_event("a-b.json") && !is_event("1-2.jsonx"));
     }
 }
