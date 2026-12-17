@@ -463,8 +463,13 @@ impl Model {
 }
 
 /// The SDK carries the key as `Bearer <key>`, and its HTTP layer refuses a header value that ends in
-/// a blank or holds a control character — so a key that is empty, only blanks, or ends in one is
+/// a blank or holds some control characters — so a key that is empty, only blanks, or ends in one is
 /// never sent. (A blank at the front is legal and goes out.)
+///
+/// Only some control characters are refused there: Python sends a key holding `\x01`, `\x1c` or
+/// `\x7f`, and this check refuses every control character but a tab. That is a known difference and
+/// the behaviour is kept: a key with a control character in it is a typo, and not sending it is the
+/// safer way to be wrong.
 fn key_cannot_be_sent(key: &str) -> bool {
     key.is_empty()
         || key.ends_with([' ', '\t'])
