@@ -1653,7 +1653,7 @@ pub fn leak_scenes() {
 fn section_min_flows() -> Vec<Flow> {
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let draft = headings_note_of("## Problem\nok\n## Result\nok");
-    ["1", "2", "3", "20", "0", "-5", " 3 ", "+3", "3_0", "٣"]
+    let single = ["1", "2", "3", "20", "0", "-5", " 3 ", "+3", "3_0", "٣"]
         .iter()
         .map(|raw| {
             flow(
@@ -1664,8 +1664,24 @@ fn section_min_flows() -> Vec<Flow> {
             )
             .env("BORING_DISTILL_RESOLUTION", "compact")
             .env("BORING_SECTION_MIN_CONTENT_CHARS", raw)
-        })
-        .collect()
+        });
+    // The chunk path judges the merged note with the same limit: three chunks that each answer with
+    // two-character sections pass at 1 and 2 and fail at 3 and up. Pinning the limit to 1 on this
+    // path shows as the scene at 20 ending in a note where Python gives none.
+    let text6 = turns(6);
+    let chunked = ["1", "2", "3", "20"].iter().map(|raw| {
+        flow(
+            leak(format!("section-min/chunks/{raw:?}")),
+            "section-min-chunks",
+            vec![reply(&draft), reply(&draft), reply(&draft)],
+            vec![remembered()],
+        )
+        .text(&text6)
+        .env("DISTILL_CLAMP", "260")
+        .env("BORING_DISTILL_RESOLUTION", "compact")
+        .env("BORING_SECTION_MIN_CONTENT_CHARS", raw)
+    });
+    single.chain(chunked).collect()
 }
 
 /// A value `int()` cannot read stops Python before it does anything (the module that holds it fails

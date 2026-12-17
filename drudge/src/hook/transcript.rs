@@ -274,6 +274,45 @@ pub(crate) fn read_lines(path: &str) -> Result<Lines, Crash> {
     })
 }
 
+/// The file stops inside a character — its last bytes are the start of a multi-byte one — and was
+/// written to within the last `stable_age` seconds: a line still being written. A scanner that sees
+/// it leaves the session alone this time and writes nothing; a cut that has stayed longer than the
+/// stable age is final, and is only one unreadable line. Asked after the read, so a write that
+/// landed during it is seen.
+#[must_use]
+pub fn still_being_written(path: &std::path::Path, stable_age: f64) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let recent = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|t| t.as_secs_f64() > crate::hook::collect::now() - stable_age)
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    let take = len.min(4);
+    let mut tail = vec![0u8; usize::try_from(take).unwrap_or(0)];
+    if file.seek(SeekFrom::Start(len - take)).is_err() || file.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    // The last byte that starts a character, and how many bytes that character needs.
+    let Some(from) = tail.iter().rposition(|b| b & 0xC0 != 0x80) else {
+        return false;
+    };
+    let need = match tail[from] {
+        b if b >= 0xF0 => 4,
+        b if b >= 0xE0 => 3,
+        b if b >= 0xC0 => 2,
+        _ => 1,
+    };
+    tail.len() - from < need && recent(path)
+}
+
 /// The lines of a transcript, one read at a time; see [`read_lines`].
 pub(crate) struct Lines {
     reader: std::io::BufReader<std::fs::File>,
@@ -924,6 +963,42 @@ mod tests {
             assert_eq!(read.skipped_lines, counted, "{name}");
             assert_eq!(read.text, "[user] hello\n[user] hello", "{name}");
         }
+    }
+
+    /// A file that stops inside a character and was written to a moment ago is still being written;
+    /// the same bytes older than the stable age, or a whole file, are not.
+    #[test]
+    fn a_file_cut_inside_a_character_a_moment_ago_is_still_being_written() {
+        let half = &"나".as_bytes()[..2];
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, bytes: &[u8], age: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
+        };
+        let cut = [b"{\"a\": \"".as_slice(), half].concat();
+        assert!(still_being_written(&put("cut", &cut, 5), 1800.0));
+        assert!(!still_being_written(&put("old", &cut, 5000), 1800.0));
+        assert!(!still_being_written(
+            &put("whole", "{\"a\": \"나\"}".as_bytes(), 5),
+            1800.0
+        ));
+        assert!(!still_being_written(
+            &put("ends", &[cut.as_slice(), b"\n"].concat(), 5),
+            1800.0
+        ));
+        assert!(!still_being_written(&put("empty", b"", 5), 1800.0));
+        let one = [b"x".as_slice(), &"나".as_bytes()[..1]].concat();
+        assert!(still_being_written(&put("one", &one, 5), 1800.0));
+        let three = [b"x".as_slice(), &"😀".as_bytes()[..3]].concat();
+        assert!(still_being_written(&put("three", &three, 5), 1800.0));
     }
 
     #[test]

@@ -65,11 +65,11 @@ impl QueueItem {
     }
 }
 
-fn queue_dir(env: &Env) -> PathBuf {
+pub(crate) fn queue_dir(env: &Env) -> PathBuf {
     mark_dir(env).join("queue")
 }
 
-fn item_path(env: &Env, session_id: &str) -> PathBuf {
+pub(crate) fn item_path(env: &Env, session_id: &str) -> PathBuf {
     queue_dir(env).join(format!("{}.json", safe_id(session_id)))
 }
 

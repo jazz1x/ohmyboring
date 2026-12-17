@@ -21,7 +21,7 @@ use std::time::Duration;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn mark_dir(env: &Env) -> String {
-    env.under_home(".cache/boring-distill")
+    super::markers::mark_dir(env).to_string_lossy().into_owned()
 }
 
 fn entry_path(env: &Env, cwd: &str) -> PathBuf {
@@ -70,6 +70,67 @@ pub fn write(env: &Env, cwd: &str, origin: &str, repo: &str) -> std::io::Result<
     std::fs::rename(&tmp, entry_path(env, cwd)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// `repo_table.read` — `(origin, repo)` for `cwd`, or `None` when the table has no entry or an
+/// unreadable one.
+#[must_use]
+pub fn read(env: &Env, cwd: &str) -> Option<(String, String)> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(entry_path(env, cwd)).ok()?;
+    let entry: Value = serde_json::from_str(&text).ok()?;
+    Some((
+        pyfmt::py_str(entry.get("origin")?),
+        pyfmt::py_str(entry.get("repo")?),
+    ))
+}
+
+/// `repo_table.read_nearest` — the exact entry for `cwd`, else the entry of the longest table
+/// folder `cwd` sits under. A subagent worktree appears mid-session and no host hook runs inside
+/// it, so only its main root is in the table. The match is on path components: `/a/b` is not a
+/// prefix of `/a/bc`, and a sibling folder (`x.worktrees/c21`) is not under the root.
+///
+/// An entry that is not a table entry (not an object, no `cwd`) is stepped over; Python raises on
+/// a file that holds a list and the whole worker tick dies with it.
+#[must_use]
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+pub fn read_nearest(env: &Env, cwd: &str) -> Option<(String, String)> {
+    if cwd.is_empty() {
+        return None;
+    }
+    if let Some(exact) = read(env, cwd) {
+        return Some(exact);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(mark_dir(env))
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("repo-") && n.ends_with(".json"))
+        .collect();
+    names.sort();
+    let mut best: Option<(usize, (String, String))> = None;
+    for name in names {
+        let Ok(text) = std::fs::read_to_string(Path::new(&mark_dir(env)).join(&name)) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let (Some(folder), Some(origin), Some(repo)) =
+            (entry.get("cwd"), entry.get("origin"), entry.get("repo"))
+        else {
+            continue;
+        };
+        let folder = pyfmt::py_str(folder);
+        let folder = folder.trim_end_matches('/');
+        let under = !folder.is_empty() && cwd.starts_with(&format!("{folder}/"));
+        if under && best.as_ref().is_none_or(|(len, _)| folder.len() > *len) {
+            best = Some((folder.len(), (pyfmt::py_str(origin), pyfmt::py_str(repo))));
+        }
+    }
+    best.map(|(_, found)| found)
 }
 
 struct Rule {

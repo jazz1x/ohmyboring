@@ -148,7 +148,7 @@ impl Child {
 }
 
 /// `str(OSError)` the way Python words it: `[Errno 2] No such file or directory: '/x'`.
-fn py_oserror(e: &io::Error, path: Option<&Path>) -> String {
+pub(crate) fn py_oserror(e: &io::Error, path: Option<&Path>) -> String {
     let text = e.to_string();
     let Some(errno) = e.raw_os_error() else {
         return text;

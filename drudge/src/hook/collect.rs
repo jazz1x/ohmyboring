@@ -361,7 +361,7 @@ pub fn new_run_id(component: &str) -> String {
 }
 
 /// `workflow_contract.fields(node, outcome)`.
-fn workflow(node: WorkflowNode, outcome: WorkflowOutcome) -> Vec<(&'static str, Value)> {
+pub(crate) fn workflow(node: WorkflowNode, outcome: WorkflowOutcome) -> Vec<(&'static str, Value)> {
     vec![
         ("workflow", json!(MEMORY_INGEST_GRAPH.name)),
         ("workflow_node", json!(node.as_str())),
@@ -411,7 +411,17 @@ pub async fn event(
 /// `engine.check_drudge_writable(DrudgeClient())` — `None` when the door can take a write, else why
 /// not (the text after `write door closed: `).
 pub async fn write_door_closed(env: &Env) -> Result<Option<String>, Crash> {
-    let health = match Client::new(&env.door_url(), Duration::from_secs(5), 1) {
+    write_door_closed_with(env, Duration::from_secs(5), 1).await
+}
+
+/// [`write_door_closed`] with the client the caller builds: the ingest worker's is
+/// `DrudgeClient(timeout=15.0, retries=0)`.
+pub async fn write_door_closed_with(
+    env: &Env,
+    timeout: Duration,
+    retries: u32,
+) -> Result<Option<String>, Crash> {
+    let health = match Client::new(&env.door_url(), timeout, retries) {
         Ok(client) => client.get("/health").await,
         Err(failure) => Err(failure),
     };

@@ -480,7 +480,9 @@ fn claude_scenes() -> Vec<Scene> {
             .args(&["--now"])
             .file(csession("-a", "old", 9000.0))
             .file(csession("-b", "new", 4000.0))
-            .file(mark("new", "ts", "1.0", 3600.0)),
+            // Done long before the session's turns: they are new. (A done marker newer than every
+            // turn is the "nothing new" case, which Rust does not queue and Python does.)
+            .file(mark("new", "ts", "1.0", 20_000_000.0)),
         claude("claude_now_throttled_by_a_recent_done_marker")
             .args(&["--now"])
             .file(csession("-a", "c1", 5000.0))
@@ -1136,6 +1138,11 @@ async fn a_hook_that_panics_fails_its_session_and_not_the_batch() {
         "{:?}",
         rs.stdout
     );
+    assert!(
+        rs.files.contains_key("boom.retry"),
+        "a panicked claude hook leaves no retry marker: {:?}",
+        rs.files.keys().collect::<Vec<_>>()
+    );
     assert!(queued(&rs, "good"));
 }
 
@@ -1269,9 +1276,9 @@ async fn a_session_that_cannot_be_read_steps_aside() {
     }
 }
 
-/// One character cut in two at the end of a transcript is one unreadable line, skipped and counted
-/// like any other; Python's text mode loses the whole session over it, and a dead letter is the end
-/// of it. Only a file that cannot be read at all is a failure.
+/// One character cut in two in the middle of a transcript is one unreadable line, skipped and
+/// counted like any other; Python's text mode loses the whole session over it, and a dead letter is
+/// the end of it. Only a file that cannot be read at all is a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_character_costs_one_line_not_the_session() {
     let scene = codex("cut_character").file(session_bytes("cut", 4000.0, &[0xEA, 0xB0]));

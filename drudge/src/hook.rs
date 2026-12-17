@@ -73,6 +73,9 @@ pub struct Env {
     /// Where the markers live when it is not under `$HOME` — the hermes container mirrors the
     /// host's cache at `/host/.cache/boring-distill` (`markers.set_mark_dir`).
     mark_dir: Option<std::path::PathBuf>,
+    /// Where the host's home is mounted inside the hermes container; `/host` unless a test says
+    /// otherwise, since a test cannot make a folder at the root.
+    host_mount: Option<std::path::PathBuf>,
     /// Set by a caller that gave up on this run (a time limit): from then on the run writes
     /// nothing to the queue or the markers, whatever it was still in the middle of reading.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -100,6 +103,7 @@ impl Env {
             vars: std::env::vars().collect(),
             checkout_root,
             mark_dir: None,
+            host_mount: None,
             cancel: None,
         }
     }
@@ -152,8 +156,25 @@ impl Env {
                 .collect(),
             checkout_root: None,
             mark_dir: None,
+            host_mount: None,
             cancel: None,
         }
+    }
+
+    /// This environment with the host's home mounted at `root` instead of `/host`.
+    #[must_use]
+    pub fn with_host_mount(&self, root: &str) -> Self {
+        let mut next = self.clone();
+        next.host_mount = Some(std::path::PathBuf::from(root));
+        next
+    }
+
+    /// Where the host's home is mounted inside the container: `/host`.
+    #[must_use]
+    pub fn host_mount(&self) -> String {
+        self.host_mount
+            .as_ref()
+            .map_or_else(|| "/host".to_owned(), |p| p.to_string_lossy().into_owned())
     }
 
     /// The marker directory set by [`Env::with_mark_dir`], if any.

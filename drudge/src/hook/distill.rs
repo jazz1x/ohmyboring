@@ -14,7 +14,7 @@ use crate::verdict_window::py_repr;
 use crate::workflow::{WorkflowNode, WorkflowOutcome};
 use serde_json::{Map, Value, json};
 
-const MIN_CHARS: usize = 500;
+pub(crate) const MIN_CHARS: usize = 500;
 const AGENT: &str = "claude-code";
 const ALLOWED_RESOLUTIONS: [&str; 4] = ["compact", "standard", "evidence", "forensic"];
 
@@ -113,7 +113,7 @@ struct Imports {
 }
 
 /// The two module-level integers every hook that imports `distill_core` and `transcript` reads.
-pub(super) fn import_knobs(env: &Env) -> Result<i64, Crash> {
+pub(crate) fn import_knobs(env: &Env) -> Result<i64, Crash> {
     let throttle_min = env_int(env, "DISTILL_THROTTLE_MIN", 25)?;
     env_int(env, "CLAUDE_TOOL_ARG_CHARS", 200)?;
     env_int(env, "CODEX_TOOL_ARG_CHARS", 200)?;
@@ -165,15 +165,27 @@ fn shown(data: &Map<String, Value>, key: &str) -> String {
 /// after the fifth (the same as the Codex hook; the collector's `--now` writes no marker).
 fn unreadable(env: &Env, session_id: &str, crash: &Crash, out: &mut Outcome) -> Result<i32, Crash> {
     out.warn(&format!("[omb-distill] crashed: {crash}; marked for retry"));
-    if env.nonempty("BORING_DISTILL_NO_MARK").is_none() && !session_id.is_empty() {
-        markers::mark_retry(
-            env,
-            session_id,
-            &format!("unreadable transcript: {crash}"),
-            out,
-        )?;
-    }
+    mark_retry(
+        env,
+        session_id,
+        &format!("unreadable transcript: {crash}"),
+        out,
+    )?;
     Ok(1)
+}
+
+/// `distill_core._mark(session_id, retry=True, reason=…)` — a retry marker, unless the launcher
+/// asked for none or there is no session to mark.
+pub(super) fn mark_retry(
+    env: &Env,
+    session_id: &str,
+    reason: &str,
+    out: &mut Outcome,
+) -> Result<(), Crash> {
+    if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
+        return Ok(());
+    }
+    markers::mark_retry(env, session_id, reason, out).map(|_| ())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -255,6 +267,19 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
     // Only a dead session needs a new user turn: an assistant-only tail after its death is not new
     // work. A live resumed session keeps sending whatever came after `since`.
     let dead = !session_id.is_empty() && markers::dead_time(env, session_id).is_some();
+    // A session that is in memory up to its end and has no new turn since has nothing to say. The
+    // whole transcript queued again would be paid for a second time and thrown away by the door,
+    // and its queueing would take the done marker away. (A session still waiting in the queue is
+    // another case: the worker sorts that file out.)
+    if since.is_some()
+        && tail.is_empty()
+        && !dead
+        && !queue::item_path(env, session_id).exists()
+        && markers::done_time(env, session_id).is_some()
+    {
+        out.warn("[omb-distill] nothing new since the last note; not queued");
+        return Ok(0);
+    }
     if !tail.is_empty() && (!dead || transcript::has_user_turn(&tail)) {
         text = tail;
     } else {

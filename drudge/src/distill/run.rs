@@ -522,7 +522,20 @@ pub async fn distill_and_remember(
         closed: false,
         unfinished: "run_ended",
     };
-    let result = run.flow().await;
+    // A panic in the middle is an exception like any other: the tokens it spent still get their row.
+    let result =
+        match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run.flow())).await
+        {
+            Ok(result) => result,
+            Err(panic) => {
+                let said = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                Err(Stopped::Crash(Crash(format!("panic: {said}"))))
+            }
+        };
     // Tokens were spent and no row says so: write the one that does, whichever way the run ended.
     if !run.closed {
         let reason = match &result {

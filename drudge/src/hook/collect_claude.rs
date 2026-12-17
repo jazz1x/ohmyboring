@@ -12,7 +12,7 @@ use super::collect::{
     Settings, event, first_lines, flush_live, glob_jsonl_one_down, head, limit, mtime_of,
     new_run_id, now, run_fields, say, session_id_of, size_of, write_door_closed,
 };
-use super::{Crash, Env, Outcome, distill, markers, pyfmt};
+use super::{Crash, Env, Outcome, distill, markers, pyfmt, transcript};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,12 +29,29 @@ fn hook_limit(env: &Env) -> Duration {
         .map_or(HOOK_LIMIT, Duration::from_secs_f64)
 }
 
+/// How one session's hook ended.
+enum Ran {
+    Finished(Outcome),
+    /// The hook thread died before it answered: nobody wrote a marker for this session.
+    Panicked(Outcome),
+    TimedOut,
+}
+
+impl Ran {
+    fn answer(self) -> Option<Outcome> {
+        match self {
+            Self::Finished(out) | Self::Panicked(out) => Some(out),
+            Self::TimedOut => None,
+        }
+    }
+}
+
 /// The hook for one session, given up on after `limit`. A timeout that wraps the hook's future
 /// cannot fire while the hook is reading a transcript (the read never yields), so the hook runs
 /// on a thread of its own and this waits on its answer. When the limit passes, the hook is told
 /// it is cancelled: whatever it is still reading, it writes nothing to the queue or the markers
-/// afterwards. `None` is the timeout.
-async fn run_limited(limit: Duration, payload: String, env: &Env) -> Option<Outcome> {
+/// afterwards.
+async fn run_limited(limit: Duration, payload: String, env: &Env) -> Ran {
     run_limited_joinable(limit, payload, env).await.0
 }
 
@@ -44,7 +61,7 @@ async fn run_limited_joinable(
     limit: Duration,
     payload: String,
     env: &Env,
-) -> (Option<Outcome>, std::thread::JoinHandle<()>) {
+) -> (Ran, std::thread::JoinHandle<()>) {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook_env = env.with_cancel(flag.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -56,21 +73,21 @@ async fn run_limited_joinable(
         let _ = tx.send(outcome);
     });
     let outcome = match tokio::time::timeout(limit, rx).await {
-        Ok(Ok(Ok(outcome))) => Some(outcome),
-        Ok(Ok(Err(e))) => Some(Outcome {
+        Ok(Ok(Ok(outcome))) => Ran::Finished(outcome),
+        Ok(Ok(Err(e))) => Ran::Finished(Outcome {
             stderr: format!("[omb-distill] crashed: cannot start the hook: {e}\n"),
             exit: 1,
             ..Outcome::default()
         }),
         // The thread ended without an answer (it panicked): this session failed, not timed out.
-        Ok(Err(_)) => Some(Outcome {
+        Ok(Err(_)) => Ran::Panicked(Outcome {
             stderr: "[omb-distill] crashed: the hook panicked\n".to_owned(),
             exit: 1,
             ..Outcome::default()
         }),
         Err(_) => {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            None
+            Ran::TimedOut
         }
     };
     (outcome, thread)
@@ -144,7 +161,7 @@ mod tests {
             run_limited_joinable(Duration::from_secs(60), payload(&path), &env_in(tmp.path()))
                 .await;
         thread.join().unwrap();
-        let out = out.unwrap();
+        let out = out.answer().unwrap();
         assert_eq!(out.exit, 0, "{}", out.stderr);
         assert_eq!(
             left_behind(tmp.path()).len(),
@@ -168,7 +185,10 @@ mod tests {
         )
         .await;
         let waited = began.elapsed();
-        assert!(out.is_none(), "the hook answered inside 5 ms: {out:?}");
+        assert!(
+            matches!(out, Ran::TimedOut),
+            "the hook answered inside 5 ms"
+        );
         assert!(waited < Duration::from_secs(1), "waited {waited:?}");
         thread.join().unwrap();
         assert_eq!(left_behind(tmp.path()), Vec::<String>::new());
@@ -192,7 +212,7 @@ fn expand_user(env: &Env, raw: &str) -> String {
 
 /// `boring_config.source_dirs(adapter="session-end")` — enabled agents' folders, `~` expanded,
 /// each once.
-fn source_dirs(env: &Env, stderr: &mut String) -> Result<Vec<String>, Crash> {
+pub(crate) fn source_dirs(env: &Env, stderr: &mut String) -> Result<Vec<String>, Crash> {
     let cfg = match super::repo_table::load_doc(env, stderr) {
         None => serde_json::Map::new(),
         Some(Value::Object(m)) => m,
@@ -249,7 +269,7 @@ fn marked(env: &Env, session_id: &str, pending_ttl: f64) -> bool {
 
 /// `transcript_cwd` — the real working directory Claude Code records on a line among the first
 /// fifty; empty when there is none, which is better than the mangled folder name.
-fn transcript_cwd(path: &Path) -> Value {
+pub(crate) fn transcript_cwd(path: &Path) -> Value {
     let Ok(lines) = first_lines(path, 50) else {
         return json!("");
     };
@@ -399,6 +419,7 @@ async fn main(
         env.clone()
     };
     let (mut done, mut failed, mut timed_out) = (0usize, 0usize, 0usize);
+    let mut waiting = 0usize;
     for tp in batch {
         // The encoded folder name is for the log label only.
         let proj = tp
@@ -407,6 +428,14 @@ async fn main(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let sid = session_id_of(tp);
+        if transcript::still_being_written(tp, settings.stable_age_seconds) {
+            waiting += 1;
+            say(
+                out,
+                &format!("[{label}] waiting (still being written)  {proj}"),
+            );
+            continue;
+        }
         // The real cwd from the transcript, not the mangled folder name, so a backfilled note
         // gets the right repo and origin.
         let payload = json!({
@@ -415,7 +444,13 @@ async fn main(
             "session_id": sid,
             "hook_event_name": "Backfill",
         });
-        match run_limited(hook_limit(env), payload.to_string(), &hook_env).await {
+        let ran = run_limited(hook_limit(env), payload.to_string(), &hook_env).await;
+        if matches!(ran, Ran::Panicked(_))
+            && let Err(crash) = distill::mark_retry(&hook_env, &sid, "the hook panicked", out)
+        {
+            out.warn(&format!("[claude-collect] {sid}: no retry marker: {crash}"));
+        }
+        match ran.answer() {
             Some(hook) => {
                 out.stderr.push_str(&hook.stderr);
                 if hook.exit == 0 {
@@ -447,7 +482,11 @@ async fn main(
             todo.len() - done
         ),
     );
-    let status = if done == batch.len() { "ok" } else { "failed" };
+    let status = if done + waiting == batch.len() {
+        "ok"
+    } else {
+        "failed"
+    };
     let fields = vec![
         ("run_id", json!(run_id)),
         ("agent", json!("claude-code")),
