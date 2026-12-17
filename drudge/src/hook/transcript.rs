@@ -262,10 +262,50 @@ pub(crate) fn parse_line(line: &str) -> Option<Value> {
 
 /// The lines of a transcript file as Python's text mode yields them (`\r\n` and `\r` are line
 /// ends too). A file that cannot be read or is not UTF-8 is the `OSError` / `UnicodeDecodeError`.
-pub(crate) fn read_lines(path: &str) -> Result<Vec<String>, Crash> {
-    let bytes = std::fs::read(path).map_err(|e| Crash(format!("OSError: {e}")))?;
-    let text = String::from_utf8(bytes).map_err(|e| Crash(format!("UnicodeDecodeError: {e}")))?;
-    Ok(crate::ledger_probe::file_lines(&text))
+///
+/// The file is read a line at a time, as Python's iterator does: a 200 MB transcript costs one
+/// line of memory, not the file twice over, and a reader that stops early (the substantive-turn
+/// check) never meets what is further down.
+pub(crate) fn read_lines(path: &str) -> Result<Lines, Crash> {
+    let file = std::fs::File::open(path).map_err(|e| Crash(format!("OSError: {e}")))?;
+    Ok(Lines {
+        reader: std::io::BufReader::new(file),
+        pending: std::collections::VecDeque::new(),
+    })
+}
+
+/// The lines of a transcript, one read at a time; see [`read_lines`].
+pub(crate) struct Lines {
+    reader: std::io::BufReader<std::fs::File>,
+    pending: std::collections::VecDeque<String>,
+}
+
+impl Iterator for Lines {
+    type Item = Result<String, Crash>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use std::io::BufRead as _;
+        loop {
+            if let Some(line) = self.pending.pop_front() {
+                return Some(Ok(line));
+            }
+            let mut chunk = Vec::new();
+            match self.reader.read_until(b'\n', &mut chunk) {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(e) => return Some(Err(Crash(format!("OSError: {e}")))),
+            }
+            // A chunk ends at `\n`, which is ASCII, so no character is ever cut in two.
+            match String::from_utf8(chunk) {
+                Ok(text) => self.pending.extend(crate::ledger_probe::file_lines(&text)),
+                // One line that is not UTF-8 (a character cut by a crash, a half-written tail) is
+                // one unreadable line: it reads as a row that is not JSON, so it is skipped and
+                // counted like any other. Python's text mode raises on it and loses the whole
+                // session; only a file that cannot be read at all is a failure.
+                Err(_) => self.pending.push_back("\u{fffd}".to_owned()),
+            }
+        }
+    }
 }
 
 /// `transcript._after` — a stamp strictly after `since`; anything unreadable is not after.
@@ -281,6 +321,7 @@ fn after(obj: &Map<String, Value>, since: f64) -> bool {
 pub fn last_timestamp(path: &str, since: Option<f64>) -> Result<Option<f64>, Crash> {
     let mut last = None;
     for line in read_lines(path)? {
+        let line = line?;
         let Some(Value::Object(obj)) = parse_line(&line) else {
             continue;
         };
@@ -293,6 +334,53 @@ pub fn last_timestamp(path: &str, since: Option<f64>) -> Result<Option<f64>, Cra
         }
     }
     Ok(last)
+}
+
+/// `transcript.CODEX_CLAMP_DEFAULT` — how many characters of a codex session a note is made from.
+pub const CODEX_CLAMP_DEFAULT: i64 = 12000;
+
+/// `transcript.codex_distill_clamp()` — `CODEX_DISTILL_CLAMP`, else `INGEST_CLAMP`, else 12000.
+pub fn codex_distill_clamp(env: &Env) -> Result<i64, Crash> {
+    match env
+        .nonempty("CODEX_DISTILL_CLAMP")
+        .or_else(|| env.nonempty("INGEST_CLAMP"))
+    {
+        None => Ok(CODEX_CLAMP_DEFAULT),
+        Some(raw) => strip(raw).parse::<i64>().map_err(|_| {
+            Crash(format!(
+                "ValueError: invalid literal for int() with base 10: {raw:?}"
+            ))
+        }),
+    }
+}
+
+/// `transcript.clamp_text` — the head and the tail of a transcript longer than `limit` (two fifths
+/// from the start, the rest from the end), each cut moved to a line break so no turn is sliced
+/// mid-line; and whether it was shortened. A `limit` of zero or less keeps everything.
+#[must_use]
+pub fn clamp_text(text: &str, limit: i64) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let Ok(limit) = usize::try_from(limit) else {
+        return (text.to_owned(), false);
+    };
+    if limit == 0 || chars.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    let head = limit * 2 / 5;
+    let tail = limit - head;
+    let window = &chars[..(head + 1).min(chars.len())];
+    let head_cut = match window.iter().rposition(|c| *c == '\n') {
+        Some(i) if i > 0 => i,
+        _ => head,
+    };
+    let mut tail_start = chars.len() - tail;
+    if let Some(i) = chars[tail_start..].iter().position(|c| *c == '\n') {
+        tail_start += i + 1;
+    }
+    let mut out: String = chars[..head_cut].iter().collect();
+    out.push_str("\n…(truncated)…\n");
+    out.extend(&chars[tail_start..]);
+    (out, true)
 }
 
 /// `transcript.has_user_turn`.
@@ -421,6 +509,7 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
     for line in read_lines(path)? {
+        let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
             Json::Torn => continue,
@@ -665,6 +754,7 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
     for line in read_lines(path)? {
+        let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
             Json::Torn => continue,
@@ -713,6 +803,11 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
             if ptype == "user_message" {
                 let elements = match payload.get("text_elements") {
                     Some(Value::Array(items)) => items.clone(),
+                    // `or []` leaves a truthy number or bool, and iterating one is a TypeError;
+                    // a truthy string or object iterates to nothing a row can use.
+                    Some(v @ (Value::Number(_) | Value::Bool(_))) if truthy(v) => {
+                        return crash("TypeError: object is not iterable");
+                    }
                     _ => Vec::new(),
                 };
                 for te in &elements {

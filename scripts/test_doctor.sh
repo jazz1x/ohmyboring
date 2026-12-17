@@ -251,6 +251,9 @@ make_case() {
     home="$case_dir/home"
     boring="$case_dir/boring"
 
+    # The Codex session folder is there (empty): a folder that is not there is not "no sessions",
+    # it is not measured, and strict says so (the scenes below remove it on purpose).
+    mkdir -p "$home/.codex/sessions"
     mkdir -p "$home/.claude" "$home/.cache/boring-distill/queue" "$boring/vault/wiki" "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/adapters" "$boring/scripts"
     touch "$boring/agents/codex/collect-sessions.py"
     touch "$boring/agents/shared/agent_wiring.py"
@@ -2011,10 +2014,10 @@ d7_red "(d7c) hooks: settings.json unreadable is no reading" "$TMP/h-unreadable"
 # One strict run makes exactly the Python calls the contract lists as remaining, and no others.
 # The (a1b) sentinel runs through the registered hook command in a sandbox, not through doctor's
 # own `uv run`; with the SessionEnd hook registered as `drudge hook distill` it is a POSIX-sh
-# script and no Python at all, so the list holds two lines.
+# script and no Python at all, and the Codex status is `drudge collect codex --status`, so the list
+# holds one line.
 cat >"$TMP/remaining_python.txt" <<'LIST'
 agent_wiring.py --list-hermes-scripts
-collect-sessions.py --status --strict
 LIST
 # The scene needs every moved snippet to run: a hermes home with an enabled morning-card job and
 # today's output file (card-job, card-judge), and an enabled job with three output files
@@ -2042,7 +2045,9 @@ make_rp_hermes() { # <hermes-dir>
     done
 }
 rp_executed() { # <out> — the three hermes-side moved snippets really ran
-    for want in "✓ morning card: posted at" "✓ hermes jobs: 0 of 1 judged (of 2 enabled)"; do
+    # The last line is the Codex status the host CLI printed: the call ran, and it read the stubbed
+    # launchd/crontab as a loaded worker.
+    for want in "✓ morning card: posted at" "✓ hermes jobs: 0 of 1 judged (of 2 enabled)" "[codex-status] host_worker found=true loaded=true"; do
         grep -qF "$want" "$1" || {
             cat "$1"
             echo "FAIL: the remaining-python scene did not execute its snippets — '$want' missing" >&2
@@ -2064,7 +2069,7 @@ if ! diff "$TMP/remaining_python.txt" "$TMP/rp.calls.sorted"; then
     echo "FAIL: strict doctor's uv/python calls differ from the contract's remaining_python (diff above: < expected, > ran)" >&2
     exit 1
 fi
-echo "ok - strict doctor runs exactly the 2 remaining python calls, with every snippet executed"
+echo "ok - strict doctor runs exactly the 1 remaining python call, with every snippet executed"
 
 # Violation: each call moved this slice (and one from the last) put back to Python must show up in
 # that list, so the assertion can go red for every one of them.
@@ -2113,6 +2118,9 @@ back_to_python hook-registrations \
 back_to_python midpoint \
     '"\$DRUDGE_BIN" doctor-probe midpoint 2>&1' \
     'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/scripts/uptake-verdict.py" --midpoint 2>\&1'
+back_to_python codex-status \
+    '"\$DRUDGE_BIN" collect codex \$codex_args' \
+    'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/agents/codex/collect-sessions.py" $codex_args'
 back_to_python ingest-queue \
     '"\$DRUDGE_BIN" doctor-probe ingest-queue --url "\$ingest_url" --hours "\$ingest_window_h" 2>/dev/null' \
     'uv run --locked --project "$BORING_HOME" python "$BORING_HOME/ingest.py" "$ingest_url" 2>/dev/null'
@@ -2224,6 +2232,71 @@ esac"
     ( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$c" "$c.out" ) && { cat "$c.out"; echo "FAIL: strict doctor passed with $old exiting 2" >&2; exit 1; }
     not_measurable "an exit 2 of $old is red as cannot-measure" "$c" "drudge doctor-probe $old exited 2" any failed_hooks
 done
+
+# The Codex status moved to `drudge collect codex --status`: a host CLI that predates `collect` is
+# red as cannot-measure (never a skipped check), and a status that says "not ready" is red with its
+# own flag, whatever else is green.
+make_case "$TMP/nm-collect-old" yes
+write_host_cli "$TMP/nm-collect-old/boring/drudge/target/release/drudge" '[ "${1:-}" = collect ] && { echo "error: unrecognized subcommand collect" >&2; exit 2; }
+case "${1:-}" in
+  version) exit 0 ;;
+  vector-check) echo "backend=pgvector — 해당 없음 (boring.json does not ask for surreal)"; exit 0 ;;
+esac'
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/nm-collect-old" "$TMP/nm-collect-old.out" ) && { cat "$TMP/nm-collect-old.out"; echo "FAIL: strict doctor passed with a host CLI that has no collect subcommand" >&2; exit 1; }
+not_measurable "a host CLI without the collect subcommand is red, not a skipped check" "$TMP/nm-collect-old" "cannot measure Codex session ingestion — host CLI too old" any failed_codex
+make_case "$TMP/codex-no-worker" yes
+( DOCTOR_HOST_WORKER_RC=1 DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-no-worker" "$TMP/codex-no-worker.out" ) && { cat "$TMP/codex-no-worker.out"; echo "FAIL: strict doctor passed with no Codex ingestion scheduler loaded" >&2; exit 1; }
+grep -qF "[codex-status] readiness_issue no codex ingestion scheduler active" "$TMP/codex-no-worker.out" || {
+    cat "$TMP/codex-no-worker.out"
+    echo "FAIL: the Codex status did not say that no scheduler is active" >&2
+    exit 1
+}
+not_measurable "a Codex status that is not ready is red with its own flag" "$TMP/codex-no-worker" "Codex session ingestion status failed" any failed_codex
+
+# What failed is said, not "too old": a CLI that cannot even print `collect codex --help` for another
+# reason (a missing library, say) is red with its own exit code and first line.
+make_case "$TMP/nm-collect-broken" yes
+write_host_cli "$TMP/nm-collect-broken/boring/drudge/target/release/drudge" '[ "${1:-}" = collect ] && { echo "dyld: Library not loaded: libssl.dylib" >&2; exit 3; }
+case "${1:-}" in
+  version) exit 0 ;;
+  vector-check) echo "backend=pgvector — 해당 없음 (boring.json does not ask for surreal)"; exit 0 ;;
+esac'
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/nm-collect-broken" "$TMP/nm-collect-broken.out" ) && { cat "$TMP/nm-collect-broken.out"; echo "FAIL: strict doctor passed with a host CLI whose collect --help fails" >&2; exit 1; }
+not_measurable "a collect --help that fails for another reason says what failed" "$TMP/nm-collect-broken" "collect codex --help' exited 3: dyld: Library not loaded: libssl.dylib" any failed_codex
+! grep -qF "host CLI too old" "$TMP/nm-collect-broken.out" || { cat "$TMP/nm-collect-broken.out"; echo "FAIL: a broken collect --help was reported as too old" >&2; exit 1; }
+
+# A Codex session folder that is not there is not measured: strict is red and names the folder. The
+# control is the same fixture with the folder present, which is green on this check.
+make_case "$TMP/codex-no-folder" yes
+rmdir "$TMP/codex-no-folder/home/.codex/sessions"
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-no-folder" "$TMP/codex-no-folder.out" ) && { cat "$TMP/codex-no-folder.out"; echo "FAIL: strict doctor passed with no Codex session folder" >&2; exit 1; }
+grep -qF "[codex-status] readiness_issue codex session folder not measured:" "$TMP/codex-no-folder.out" || {
+    cat "$TMP/codex-no-folder.out"
+    echo "FAIL: the Codex status did not say that the session folder was not measured" >&2
+    exit 1
+}
+grep -F "codex session folder not measured" "$TMP/codex-no-folder.out" | grep -qF "$TMP/codex-no-folder/home/.codex/sessions" || {
+    cat "$TMP/codex-no-folder.out"
+    echo "FAIL: the Codex status did not name the folder" >&2
+    exit 1
+}
+not_measurable "a missing Codex session folder is red with its own flag" "$TMP/codex-no-folder" "Codex session ingestion status failed" any failed_codex
+# A machine without Codex (no ~/.codex at all) has nothing to measure: green with an info line, even
+# with no ingestion scheduler loaded. ~/.codex present and its sessions folder gone is the red case above.
+make_case "$TMP/codex-not-applicable" yes
+rmdir "$TMP/codex-not-applicable/home/.codex/sessions" "$TMP/codex-not-applicable/home/.codex"
+( DOCTOR_HOST_WORKER_RC=1 DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-not-applicable" "$TMP/codex-not-applicable.out" ) || { cat "$TMP/codex-not-applicable.out"; echo "FAIL: strict doctor was red on a machine without Codex" >&2; exit 1; }
+grep -qF "[codex-status] not_applicable" "$TMP/codex-not-applicable.out" || {
+    cat "$TMP/codex-not-applicable.out"
+    echo "FAIL: a machine without Codex did not say not_applicable" >&2
+    exit 1
+}
+! grep -qF "readiness_issue" "$TMP/codex-not-applicable.out" || { cat "$TMP/codex-not-applicable.out"; echo "FAIL: a machine without Codex raised a readiness issue" >&2; exit 1; }
+echo "ok - a machine without ~/.codex is not applicable, not red"
+make_case "$TMP/codex-folder-control" yes
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-folder-control" "$TMP/codex-folder-control.out" ) || { cat "$TMP/codex-folder-control.out"; echo "FAIL: strict doctor was red with the Codex session folder present" >&2; exit 1; }
+! grep -qF "codex session folder not measured" "$TMP/codex-folder-control.out" || { cat "$TMP/codex-folder-control.out"; echo "FAIL: the control said the folder was not measured" >&2; exit 1; }
+echo "ok - a present Codex session folder is measured and green"
 
 # Every no-host-CLI branch raises the flag of the check it speaks for: each note_no_drudge is
 # followed, within two lines, by a failed_* assignment (or shared_bad, which becomes failed_shared). A run with no binary cannot write the

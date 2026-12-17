@@ -221,6 +221,9 @@ fn create_temp(dir: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File
 /// `distill_queue.enqueue` — write `item` atomically over any earlier item of the same session and
 /// mark it pending. `false` when a dead session has no tail to offer.
 pub async fn enqueue(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<bool, Crash> {
+    if env.cancelled() {
+        return Ok(false);
+    }
     if markers::is_dead(env, &item.session_id) {
         if item.since.is_none() {
             dead_event(env, item, "skipped", "dead_no_new_turns", out).await;

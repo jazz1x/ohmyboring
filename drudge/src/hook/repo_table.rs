@@ -82,7 +82,7 @@ struct Rule {
 /// same loud stderr line Python prints for a file that is there and broken. Python reads the file
 /// on every call, so a caller that wants the same number of lines calls this the same number of
 /// times.
-fn load_doc(env: &Env, stderr: &mut String) -> Option<Value> {
+pub(crate) fn load_doc(env: &Env, stderr: &mut String) -> Option<Value> {
     let path = discover_config(env)?;
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
@@ -109,14 +109,17 @@ fn load_doc(env: &Env, stderr: &mut String) -> Option<Value> {
     }
 }
 
-/// What the distill hook's imports do before it reads stdin: `note_lang()` and
-/// `agent_config("claude-code")` each load `boring.json`. Returns the transcript format.
-pub(crate) fn import_time_format(env: &Env, stderr: &mut String) -> Result<String, String> {
-    let object_or_empty = |doc: Option<Value>| match doc {
+fn object_or_empty(doc: Option<Value>) -> Result<Map<String, Value>, String> {
+    match doc {
         None => Ok(Map::new()),
         Some(Value::Object(m)) => Ok(m),
         Some(_) => Err("AttributeError: boring.json is not an object".to_owned()),
-    };
+    }
+}
+
+/// What both distill hooks' imports do before they read stdin: the LLM adapter's module constants
+/// and `note_lang()` each load `boring.json`.
+pub(crate) fn import_time_notes(env: &Env, stderr: &mut String) -> Result<(), String> {
     // The LLM adapter's module constants read the `llm` block first: base url, model, api key,
     // each only when no environment variable answers before the file does.
     let answered = |names: &[&str]| names.iter().any(|n| env.nonempty(n).is_some());
@@ -140,6 +143,13 @@ pub(crate) fn import_time_format(env: &Env, stderr: &mut String) -> Result<Strin
             pyfmt::py_repr_value(raw)
         );
     }
+    Ok(())
+}
+
+/// What the Claude distill hook's imports do before it reads stdin: the shared ones, then
+/// `agent_config("claude-code")` loads `boring.json` once more. Returns the transcript format.
+pub(crate) fn import_time_format(env: &Env, stderr: &mut String) -> Result<String, String> {
+    import_time_notes(env, stderr)?;
     let cfg = object_or_empty(load_doc(env, stderr))?;
     let agents = match cfg.get("agents") {
         None => Vec::new(),
@@ -339,7 +349,7 @@ static REMOTE_SLUG: LazyLock<Result<Regex, regex::Error>> =
 
 /// `distill_core.repo_slug` — the canonical repo name, or "" when there is no repo to name.
 /// `canonical` is `boring_config.canonical_repo`, called at the two places Python calls it.
-async fn repo_slug(canonical: &mut dyn FnMut(&str) -> String, cwd: &str) -> String {
+async fn repo_slug(canonical: &mut (dyn FnMut(&str) -> String + Send), cwd: &str) -> String {
     let url = git_remote_url(cwd).await;
     if !url.is_empty()
         && let Ok(re) = &*REMOTE_SLUG
