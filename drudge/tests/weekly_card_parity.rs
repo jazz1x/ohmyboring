@@ -384,6 +384,14 @@ fn scenes() -> Vec<Scene> {
             |c| c.token = false,
             ((2, 0), (2, 0)),
         ),
+        // hermes's multi-workspace setting is a comma list; the weekly card sends the whole value
+        // (the press path alone takes the first token), on both sides.
+        s(
+            "token-list-goes-whole",
+            FULL_ONLY,
+            |c| c.env.push(("SLACK_BOT_TOKEN", "xoxb-a, xoxb-b".to_owned())),
+            ((0, 1), (0, 1)),
+        ),
         s(
             "channel-missing",
             FULL_ONLY,

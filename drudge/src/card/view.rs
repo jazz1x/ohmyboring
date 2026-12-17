@@ -8,6 +8,7 @@
 //! a posting run reads (`Card::pairs`, by note); a render-only run reads none, and every row is
 //! the plain look Python draws for a row with no pairs.
 
+pub mod press;
 mod rows;
 mod text;
 

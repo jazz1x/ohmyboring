@@ -12,6 +12,7 @@
 pub mod distill;
 pub mod engine;
 pub mod events;
+pub mod hermes_card;
 pub mod hermes_memory;
 pub mod ledger;
 pub mod markers;

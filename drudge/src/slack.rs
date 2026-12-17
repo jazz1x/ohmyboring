@@ -192,12 +192,52 @@ fn judge(url: &str, status: u16, body: &str) -> Result<Map<String, Value>, Slack
 enum Body {
     Json(String),
     Empty,
+    /// A GET with its query string (`conversations.history`).
+    Query(String),
+}
+
+/// Which part of `SLACK_BOT_TOKEN` a call sends. The morning and weekly cards hand the whole value
+/// to `WebClient(token=…)`; the press plugin (`boring-card`) reads a comma list as hermes's
+/// multi-workspace setting and sends its first token. Each keeps what its Python does.
+#[derive(Clone, Copy)]
+enum Token {
+    Whole,
+    First,
+}
+
+/// The first non-empty, trimmed token of a comma list (`""` when there is none).
+fn first_token(raw: &str) -> &str {
+    raw.split(',')
+        .map(str::trim)
+        .find(|t| !t.is_empty())
+        .unwrap_or("")
 }
 
 /// One Web API call: the retry-once-on-a-connection-error, the wording of a refusal, the class of
 /// every failure. The callers have checked the token.
-async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>, SlackError> {
-    let token = env.get("SLACK_BOT_TOKEN").unwrap_or_default();
+async fn call(
+    env: &Env,
+    token: Token,
+    method: &str,
+    body: Body,
+) -> Result<Map<String, Value>, SlackError> {
+    call_text(env, token, method, body)
+        .await
+        .map(|(data, _)| data)
+}
+
+/// [`call`], and the answer's own text as well, for the caller that keeps the order of its keys.
+async fn call_text(
+    env: &Env,
+    which: Token,
+    method: &str,
+    body: Body,
+) -> Result<(Map<String, Value>, String), SlackError> {
+    let raw = env.get("SLACK_BOT_TOKEN").unwrap_or_default();
+    let token = match which {
+        Token::Whole => raw,
+        Token::First => first_token(raw),
+    };
     let api = env.nonempty("BORING_SLACK_API_URL").unwrap_or(DEFAULT_API);
     let url = format!("{}/{method}", api.trim_end_matches('/'));
     let client = reqwest::Client::builder()
@@ -207,14 +247,18 @@ async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>,
         .map_err(|e| SlackError::of(Class::Other, e.to_string()))?;
     let mut attempt = 0;
     let response = loop {
-        let request = client.post(&url).bearer_auth(token);
         let request = match &body {
-            Body::Json(text) => request
+            Body::Json(text) => client
+                .post(&url)
+                .bearer_auth(token)
                 .header("content-type", "application/json;charset=utf-8")
                 .body(text.clone()),
-            Body::Empty => request
+            Body::Empty => client
+                .post(&url)
+                .bearer_auth(token)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(String::new()),
+            Body::Query(query) => client.get(format!("{url}?{query}")).bearer_auth(token),
         };
         match request.send().await {
             Ok(r) => break r,
@@ -235,7 +279,83 @@ async fn call(env: &Env, method: &str, body: Body) -> Result<Map<String, Value>,
         .map_err(|e| SlackError::of(Class::Os, e.to_string()))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| SlackError::of(Class::Value, utf8_error_text(&bytes, &e)))?;
-    judge(&url, status, text)
+    judge(&url, status, text).map(|data| (data, text.to_owned()))
+}
+
+/// `chat_update(channel=, ts=, blocks=)`: the blocks as given, in the order given.
+pub async fn chat_update(
+    env: &Env,
+    channel: &str,
+    ts: &str,
+    blocks: &[J],
+) -> Result<(), SlackError> {
+    let body = J::obj([
+        ("channel", J::str(channel)),
+        ("ts", J::str(ts)),
+        ("blocks", J::Arr(blocks.to_vec())),
+    ]);
+    call(
+        env,
+        Token::First,
+        "chat.update",
+        Body::Json(dumps(&body, true, false)),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `views_open(trigger_id=, view=)`.
+pub async fn views_open(env: &Env, trigger_id: &str, view: &J) -> Result<(), SlackError> {
+    let body = J::obj([("trigger_id", J::str(trigger_id)), ("view", view.clone())]);
+    call(
+        env,
+        Token::First,
+        "views.open",
+        Body::Json(dumps(&body, true, false)),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `chat_postMessage(channel=, blocks=, text=)` to the channel the press came from; the answer's
+/// `ts`.
+pub async fn post_to(
+    env: &Env,
+    channel: &str,
+    blocks: &[J],
+    text: &str,
+) -> Result<Value, SlackError> {
+    let body = J::obj([
+        ("channel", J::str(channel)),
+        ("text", J::str(text)),
+        ("blocks", J::Arr(blocks.to_vec())),
+    ]);
+    let data = call(
+        env,
+        Token::First,
+        "chat.postMessage",
+        Body::Json(dumps(&body, true, false)),
+    )
+    .await?;
+    Ok(data.get("ts").cloned().unwrap_or(Value::Null))
+}
+
+/// `conversations_history(channel=, latest=ts, inclusive=True, limit=1)`: the answer's own text,
+/// for a reader that keeps the order of its keys.
+pub async fn history_text(env: &Env, channel: &str, latest: &str) -> Result<String, SlackError> {
+    let query = format!(
+        "channel={}&inclusive=1&limit=1&latest={}",
+        crate::card::door::quote_but(channel, ""),
+        crate::card::door::quote_but(latest, "")
+    );
+    call_text(
+        env,
+        Token::First,
+        "conversations.history",
+        Body::Query(query),
+    )
+    .await
+    .map(|(_, text)| text)
 }
 
 /// Post one payload to `SLACK_CARD_CHANNEL`; the callers have checked the token and the channel.
@@ -253,19 +373,31 @@ pub async fn post_payload(env: &Env, payload: &Map<String, Value>) -> Result<Val
 pub async fn post_ordered(env: &Env, payload: &[(String, J)]) -> Result<Value, SlackError> {
     let channel = env.get("SLACK_CARD_CHANNEL").unwrap_or_default();
     let body = dumps(&body_of(channel, payload), true, false);
-    let data = call(env, "chat.postMessage", Body::Json(body)).await?;
+    let data = call(env, Token::Whole, "chat.postMessage", Body::Json(body)).await?;
     Ok(data.get("ts").cloned().unwrap_or(Value::Null))
 }
 
 /// `WebClient(token=…).auth_test()`: the token is good, or the call says why not.
 pub async fn auth_test(env: &Env) -> Result<(), SlackError> {
-    call(env, "auth.test", Body::Empty).await.map(|_| ())
+    call(env, Token::Whole, "auth.test", Body::Empty)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_token_list_sends_its_first_non_empty_token() {
+        assert_eq!(first_token("xoxb-a"), "xoxb-a");
+        assert_eq!(first_token(" xoxb-a , xoxb-b"), "xoxb-a");
+        // the plugin sends an empty token here; sending the next one is the better answer
+        assert_eq!(first_token(" , xoxb-b"), "xoxb-b");
+        assert_eq!(first_token(",,"), "");
+        assert_eq!(first_token(""), "");
+    }
 
     #[test]
     fn the_body_puts_unnamed_keys_first_and_drops_nulls() {
