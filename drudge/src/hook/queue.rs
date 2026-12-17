@@ -254,3 +254,49 @@ pub async fn enqueue(env: &Env, item: &QueueItem, out: &mut Outcome) -> Result<b
     markers::mark_pending(env, &item.session_id)?;
     Ok(true)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const BASE: &str =
+        r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t"}"#;
+
+    #[test]
+    fn an_item_with_only_the_required_keys_reads() {
+        let item = parse_item(BASE).unwrap();
+        assert_eq!((item.session_id.as_str(), item.text.as_str()), ("s", "t"));
+        assert!(item.since.is_none() && item.until.is_none());
+    }
+
+    #[test]
+    fn since_and_until_read_as_numbers_or_null() {
+        let full = r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t",
+                        "enqueued_at": 5.5, "since": 7, "until": null}"#;
+        let item = parse_item(full).unwrap();
+        assert_eq!(item.enqueued_at.to_bits(), 5.5_f64.to_bits());
+        assert_eq!(
+            item.since.map(|s| s.secs.to_bits()),
+            Some(7.0_f64.to_bits())
+        );
+        assert!(item.until.is_none());
+    }
+
+    #[test]
+    fn a_missing_unknown_or_mistyped_key_is_no_item() {
+        for bad in [
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r"}"#,
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t", "x": 1}"#,
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": 5}"#,
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t", "since": "1"}"#,
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t", "until": "1"}"#,
+            r#"{"session_id": "s", "agent": "a", "origin": "o", "repo": "r", "text": "t", "enqueued_at": "1"}"#,
+            "[1]",
+            "not json",
+            "",
+        ] {
+            assert!(parse_item(bad).is_none(), "{bad}");
+        }
+    }
+}
