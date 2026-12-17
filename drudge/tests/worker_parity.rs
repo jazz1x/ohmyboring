@@ -168,6 +168,11 @@ async fn the_offer_scan_is_pythons() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drain_is_pythons() {
+    offer_scenes::run_drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_offer_scan_survives_what_kills_python() {
     offer_scenes::run_faults().await;
 }

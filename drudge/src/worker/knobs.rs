@@ -175,6 +175,8 @@ impl Knobs {
     /// again, as the Python helpers each do, so a file that does not parse is said so as often.
     pub fn load(env: &Env, stderr: &mut String) -> Result<Self, StartError> {
         crate::hook::distill::import_knobs(env).map_err(StartError::Crash)?;
+        // The engine's own module-level read: a value `int()` cannot read stops the worker too.
+        crate::distill::settings::section_min_content_chars(env).map_err(StartError::Crash)?;
         let format =
             import_time_format(env, stderr).map_err(|why| StartError::Crash(Crash(why)))?;
         let collect = Settings::load(env, stderr).map_err(|why| match why {

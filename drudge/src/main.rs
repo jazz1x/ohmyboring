@@ -236,6 +236,14 @@ enum DistillCmd {
         /// a queue item (the JSON file under ~/.cache/boring-distill/queue)
         file: std::path::PathBuf,
     },
+    /// The 20-minute ingest worker: offer finished sessions to the queue, then drain it into notes
+    /// (replaces agents/hermes/ingest-worker.py). stdout stays empty; exit 1 only when it could not
+    /// start or crashed
+    Worker {
+        /// Only drain the queue; offer nothing
+        #[arg(long)]
+        drain_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -708,6 +716,11 @@ async fn main() -> Result<()> {
         let env = drudge::hook::Env::from_process();
         let outcome = match sub {
             DistillCmd::One { file } => drudge::distill::one::run(&env, file).await,
+            DistillCmd::Worker { drain_only } => {
+                let mut out = drudge::hook::Outcome::default();
+                out.exit = drudge::worker::tick(&env, *drain_only, &mut out).await;
+                out
+            }
         };
         finish(&outcome);
     }

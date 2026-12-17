@@ -181,6 +181,22 @@ fn left(home: &Path) -> Value {
                 let mut item: Value = serde_json::from_str(&text).unwrap();
                 item["enqueued_at"] = json!("N");
                 item
+            } else if p.extension().is_some_and(|e| e == "ts") {
+                // A done marker's time is how far into the session the note goes (`upto`), or the
+                // clock of the run: the first is compared, the second is hidden.
+                let secs = std::fs::metadata(&p)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let shown = if secs > 1_000_000_000 {
+                    "now".to_owned()
+                } else {
+                    secs.to_string()
+                };
+                json!({"body": mask_numbers(&text), "time": shown})
             } else {
                 json!(mask_numbers(&text))
             };
@@ -247,13 +263,20 @@ async fn run_rust_in(home: &Path, s: &Scene) -> Ran {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
     );
+    if !s.env.iter().any(|(k, _)| *k == "PROBE_DRAIN") {
+        pairs.push(("DRUDGE_TEST_NO_DRAIN".to_owned(), "1".to_owned()));
+    }
     let refs: Vec<(&str, &str)> = pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let env = Env::from_pairs(&refs);
     let mut out = Outcome::default();
-    let code = drudge::worker::tick(&env, false, &mut out).await;
+    let only = s
+        .env
+        .iter()
+        .any(|(k, v)| *k == "PROBE_ARGV" && v.contains("--drain-only"));
+    let code = drudge::worker::tick(&env, only, &mut out).await;
     Ran {
         code,
         stdout: out.stdout.clone(),
@@ -441,6 +464,198 @@ pub async fn run_all() {
     let short = python_left("too_short_is_done");
     assert!(short["files"].as_object().unwrap().contains_key("short.ts"));
     eprintln!("PASS {} offer scenes against ingest-worker.py", all.len());
+}
+
+/// A queued item for `agent`, enqueued at `at_secs`.
+fn queued_for(sid: &str, agent: &str, at_secs: f64) -> Entry {
+    let item = json!({"session_id": sid, "agent": agent, "origin": "personal", "repo": "r",
+                      "text": "x", "enqueued_at": at_secs, "since": null, "until": null});
+    at(
+        &format!(".cache/boring-distill/queue/{sid}.json"),
+        item.to_string().as_bytes(),
+        0.0,
+    )
+}
+
+/// A scene whose model, budget and sockets say what the arguments say, to both workers.
+fn drained(
+    name: &'static str,
+    files: Vec<Entry>,
+    script: &'static str,
+    budget: &'static str,
+    reachable: &'static str,
+) -> Scene {
+    let mut s = scene(name, files);
+    // An empty script is "everything is distilled": say so, so no side asks the real model.
+    let script = if script.is_empty() { "-=ok" } else { script };
+    s.env = vec![
+        ("PROBE_DRAIN", script),
+        ("DRUDGE_TEST_DISTILL", script),
+        ("PROBE_BUDGET", budget),
+        ("DRUDGE_TEST_BUDGET", budget),
+        ("PROBE_REACHABLE", reachable),
+        ("DRUDGE_TEST_REACHABLE", reachable),
+    ];
+    s
+}
+
+fn drain_only(mut s: Scene) -> Scene {
+    s.env.push(("PROBE_ARGV", "--drain-only"));
+    s
+}
+
+fn drain_scenes() -> Vec<Scene> {
+    let fresh = 9000.0;
+    let three = || vec![queued("q1", 1.0), queued("q2", 2.0), queued("q3", 3.0)];
+    let mut five = three();
+    five.extend([queued("q4", 4.0), queued("q5", 5.0)]);
+    let mut failing = vec![queued("q1", 1.0), queued("q2", 2.0)];
+    failing.push(at(
+        ".cache/boring-distill/q1.retry",
+        b"1700000000.0\n2",
+        7200.0,
+    ));
+    let mut dying = vec![queued("q1", 1.0)];
+    dying.push(at(
+        ".cache/boring-distill/q1.retry",
+        b"1700000000.0\n4",
+        7200.0,
+    ));
+    vec![
+        drain_only(drained("drain_all_ok", three(), "", "within", "yes")),
+        drain_only(drained(
+            "drain_a_failure_marks_retry_and_stays",
+            failing.clone(),
+            "q1=failed:boom;q2=ok",
+            "within",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_the_fifth_failure_is_dead_and_goes",
+            dying,
+            "q1=failed:still broken",
+            "within",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_a_deferred_one_is_left_alone",
+            three(),
+            "q2=deferred:daily budget: $1.00 >= $1.00",
+            "within",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_a_closed_budget_defers_them_all",
+            three(),
+            "",
+            "daily budget: $1.20 >= $1.00",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_an_unmeasured_budget_defers_them_all",
+            three(),
+            "",
+            "daily budget unmeasured: engine events unreadable",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_nothing_reachable_defers_them_all",
+            vec![queued("q1", 1.0), queued_for("q2", "codex", 2.0)],
+            "",
+            "within",
+            "door 127.0.0.1:7710 unreachable: [Errno 61] Connection refused",
+        )),
+        drain_only(drained(
+            "drain_what_is_done_already_is_only_removed",
+            vec![queued("q1", 1.0), marker("q1.ts")],
+            "q1=failed:never asked",
+            "within",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_takes_a_tick_worth_and_no_more",
+            five,
+            "",
+            "within",
+            "yes",
+        )),
+        drain_only(drained(
+            "drain_with_nothing_queued_says_nothing",
+            vec![session("-a", "waiting", fresh)],
+            "",
+            "closed for the day",
+            "yes",
+        )),
+        // The whole tick: offered this tick, distilled this tick, and no idle event.
+        drained(
+            "a_whole_tick_offers_then_drains",
+            vec![
+                session("-a", "s1", fresh + 20.0),
+                session("-a", "s2", fresh + 10.0),
+                queued("q0", 0.5),
+            ],
+            "s1=failed:model said no",
+            "within",
+            "yes",
+        ),
+    ]
+}
+
+pub async fn run_drain() {
+    let work = tempfile::tempdir().unwrap();
+    let all = drain_scenes();
+    let mut failures = Vec::new();
+    for s in &all {
+        let py = run_python(work.path(), s);
+        let rs = run_rust(work.path(), s).await;
+        if py.code != 0 || py.code != rs.code || !py.stdout.is_empty() || !rs.stdout.is_empty() {
+            failures.push(format!(
+                "{}: exit {}/{} stdout {:?}/{:?} python said {:?}, rust said {:?}",
+                s.name, py.code, rs.code, py.stdout, rs.stdout, py.stderr, rs.stderr
+            ));
+            continue;
+        }
+        if py.stderr != rs.stderr {
+            failures.push(format!(
+                "{}: stderr {:?} != {:?}",
+                s.name, py.stderr, rs.stderr
+            ));
+        }
+        if py.left != rs.left {
+            failures.push(format!(
+                "{}: left\n  python {}\n  rust   {}",
+                s.name,
+                serde_json::to_string_pretty(&py.left).unwrap(),
+                serde_json::to_string_pretty(&rs.left).unwrap()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Not two empty answers: what Python itself did.
+    let ran =
+        |name: &str| run_python(work.path(), all.iter().find(|s| s.name == name).unwrap()).left;
+    let ok = ran("drain_all_ok");
+    let files = ok["files"].as_object().unwrap();
+    assert!(
+        files.contains_key("q1.ts") && !files.contains_key("queue/q1.json"),
+        "{files:?}"
+    );
+    let failed = ran("drain_a_failure_marks_retry_and_stays");
+    let files = failed["files"].as_object().unwrap();
+    assert!(
+        files.contains_key("queue/q1.json") && files.contains_key("q2.ts"),
+        "{files:?}"
+    );
+    let dead = ran("drain_the_fifth_failure_is_dead_and_goes");
+    let files = dead["files"].as_object().unwrap();
+    assert!(
+        files.contains_key("q1.dead") && !files.contains_key("queue/q1.json"),
+        "{files:?}"
+    );
+    let closed = ran("drain_a_closed_budget_defers_them_all");
+    let files = closed["files"].as_object().unwrap();
+    assert_eq!(files.len(), 3, "{files:?}");
+    eprintln!("PASS {} drain scenes against ingest-worker.py", all.len());
 }
 
 /// What Python dies on, and what the worker does instead. The Python side is run too, so the
