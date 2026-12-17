@@ -666,10 +666,10 @@ async fn a_note_with_two_spellings_of_one_slot_collapses_to_one_row() {
     v.forget().await;
 }
 
-/// Without the owner's standing an owner-written note is left as it is — the decision is still
-/// kept, so the note joins the merged spelling the day it is read again.
+/// Without the owner's standing an owner-written note is left as it is — and no alias is written,
+/// because it is global: the note would take the new spelling on its next read, past the rule.
 #[tokio::test]
-async fn an_owner_held_note_keeps_its_rows_but_the_decision_is_kept() {
+async fn an_owner_held_note_keeps_its_spelling_and_no_alias_is_written() {
     let Some(dsn) = dsn() else {
         eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
         return;
@@ -701,7 +701,31 @@ async fn an_owner_held_note_keeps_its_rows_but_the_decision_is_kept() {
     for path in v.paths.iter().filter(|p| **p != held) {
         v.ingest(path).await;
     }
-    assert_eq!(v.alias().await, Some((dashed.clone(), dotted.clone())));
-    assert_eq!(v.subjects().await, [(dashed, 1), (dotted, 2)].into());
+    assert_eq!(
+        v.alias().await,
+        None,
+        "a merge that held an owner note writes no alias"
+    );
+    assert_eq!(
+        v.subjects().await,
+        [(dashed.clone(), 1), (dotted.clone(), 2)].into()
+    );
+    v.db.execute(
+        "update document set sha = '' where source_path = $1",
+        &[&held],
+    )
+    .await
+    .unwrap();
+    v.ingest(&held).await;
+    assert_eq!(
+        v.subjects().await,
+        [(dashed, 1), (dotted.clone(), 2)].into(),
+        "the owner's note keeps its spelling when read again"
+    );
+    // control: the owner's own merge writes the alias, and then the note follows
+    v.merge(&dotted).await;
+    assert!(v.alias().await.is_some(), "an owner merge writes the alias");
+    v.reread_all().await;
+    assert_eq!(v.subjects().await, [(dotted, 3)].into());
     v.forget().await;
 }

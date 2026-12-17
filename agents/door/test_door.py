@@ -2269,8 +2269,12 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
 
         for token in (None, "wrong"):
             self._fetch_calls = 0
+            self.touched.pop("alias", None)
             status, body, _ = self._post("foodspring-front", token)
             self.assertEqual(status, 202)
+            # the alias is global: with an owner note held back, writing it would carry the new
+            # spelling to that note on its next read, past the owner-held rule
+            self.assertNotIn("alias", self.touched, f"token={token}")
             out = json.loads(body)
             self.assertEqual(self.touched["delete"], ["/b.md"], f"token={token}")
             self.assertEqual(self.touched["update"], ["/b.md"], f"token={token}")
@@ -2285,6 +2289,11 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
             self.touched["delete"], ["/a.md", "/b.md"], "control: the owner token merges owner rows"
         )
         self.assertEqual(json.loads(body)["owner_held"], [])
+        self.assertEqual(
+            self.touched["alias"],
+            ("foodspring-front", "foodspring-front"),
+            "control: the owner's merge writes it",
+        )
 
     def test_unknown_subject_and_answer_before_reread(self):
         # (a) unknown canon form — 404, nothing was touched

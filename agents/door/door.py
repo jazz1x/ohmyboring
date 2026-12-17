@@ -2080,8 +2080,11 @@ def _merge_split_subject(
             owner_held = _owner_held(cur, standing, notes)
             touched = [path for path in notes if path not in owner_held]
             # the decision is written before the rows go, in the same transaction: the engine's
-            # reread then writes the group under `representative`, whatever spelling a note carries
-            cur.execute(_SPLIT_ALIAS_SQL, (_group_key_py(representative), representative))
+            # reread then writes the group under `representative`, whatever spelling a note carries.
+            # The alias is global: with an owner-held note left as it is, none is written, else that
+            # note's next read would take the new spelling past the owner-held rule.
+            if not owner_held:
+                cur.execute(_SPLIT_ALIAS_SQL, (_group_key_py(representative), representative))
             cur.execute(_SPLIT_DELETE_SQL, (variants, touched))
             deleted_rows = cur.rowcount
             cur.execute(_SPLIT_UPDATE_SQL, (touched,))

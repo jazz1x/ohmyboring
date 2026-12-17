@@ -441,7 +441,7 @@ fn split_sql(
          {SLOTS_UNCHANGED}
          {BUMP_GUARDS}
          {owner}
-         UPSERT type::record('subject_alias', {key}) SET group_key = {key}, representative = {representative};
+         IF array::len($owner) = 0 {{ UPSERT type::record('subject_alias', {key}) SET group_key = {key}, representative = {representative}; }};
          LET $touched = array::complement({notes}, $owner);
          LET $gone = SELECT VALUE cid FROM claim_row WHERE subject INSIDE {v} AND source_path INSIDE $touched AND superseded_us = NONE;
          FOR $c IN $gone {{ UPSERT type::record('claim_gone', $c) SET cid = $c, via = 'surreal'; }};

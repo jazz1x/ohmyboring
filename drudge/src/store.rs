@@ -3688,13 +3688,17 @@ impl Store {
             .filter(|path| !owner_held.contains(path))
             .collect();
         // The decision is written before the rows go: the reread the blanked sha brings back
-        // writes the group under `representative`, whatever spelling its note carries.
-        tx.execute(
-            crate::split_subjects::ALIAS_UPSERT_SQL,
-            &[&crate::ingest::group_key(&representative), &representative],
-        )
-        .await
-        .context("write the merge's subject alias")?;
+        // writes the group under `representative`, whatever spelling its note carries. The alias
+        // is global, so a merge that left an owner-written note as it is writes none — else that
+        // note's next read would take the new spelling past the owner-held rule.
+        if owner_held.is_empty() {
+            tx.execute(
+                crate::split_subjects::ALIAS_UPSERT_SQL,
+                &[&crate::ingest::group_key(&representative), &representative],
+            )
+            .await
+            .context("write the merge's subject alias")?;
+        }
         let deleted_rows = tx
             .execute(crate::split_subjects::DELETE_SQL, &[&variants, &touched])
             .await
