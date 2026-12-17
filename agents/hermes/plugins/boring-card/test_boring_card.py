@@ -732,7 +732,7 @@ def test_an_owner_review_hold_press_leaves_no_edge_and_marks_the_row():
     )
     progress, final = _updates(calls)
     _assert_single_row_marked(BLOCKS, final[3], 3)
-    assert "⏸ 보류 — 이레 뒤에 다시 올려요" in json.dumps(final[3], ensure_ascii=False)
+    assert "⏸ 보류 — 7일 뒤에 다시 올려요" in json.dumps(final[3], ensure_ascii=False)
 
 
 def test_every_lane_shows_progress_first_and_only_that_row_changes():
@@ -1681,7 +1681,7 @@ def test_a_page_that_still_overflows_carries_its_own_more_button_and_keeps_the_r
         _more_press("advice", calls)
     (post,) = _posts(calls)
     (line,) = [b for b in post["blocks"] if "accessory" in b]
-    assert line["accessory"]["action_id"] == "card:more:advice" and "+1건" in line["text"]["text"]
+    assert line["accessory"]["action_id"] == "card:more:advice" and "1건 더 있어요" in line["text"]["text"]
     rows = [e["attributes"] for e in _page_entries(calls)]
     assert [(r["idx"], r["card_ts"], r["shown"]) for r in rows] == [(4, PAGE_TS, False)]
     assert next(c for c in _records(calls) if c[1] == "card_more")[2]["n"] == 1
