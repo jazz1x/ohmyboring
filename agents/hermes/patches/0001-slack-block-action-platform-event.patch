@@ -12,7 +12,7 @@ index cca7c7b2b0..2e8f874572 100644
      # contracts; no inert VALID_HOOKS surface is registered ahead of implementation.
      "gateway_platform_event",
 diff --git a/plugins/platforms/slack/adapter.py b/plugins/platforms/slack/adapter.py
-index 82ff19058b..1adad11f06 100644
+index 82ff19058b..a2844ad12c 100644
 --- a/plugins/platforms/slack/adapter.py
 +++ b/plugins/platforms/slack/adapter.py
 @@ -1675,7 +1675,7 @@ class SlackAdapter(BasePlatformAdapter):
@@ -24,13 +24,15 @@ index 82ff19058b..1adad11f06 100644
          self._app.action("hermes_clarify_other")(self._handle_clarify_action)
          # Register Block Kit action handlers for the model picker
          # (provider/model static_select + Back/Cancel buttons).
-@@ -1685,6 +1685,39 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -1685,6 +1685,43 @@ class SlackAdapter(BasePlatformAdapter):
          # ctx.register_platform_handler("slack", ...) factories get the full
          # AsyncApp surface (event/action/command), wired before Socket Mode starts.
          self._wire_plugin_handlers(self._app)
 +        # gateway_platform_event "block_action": catch-all, registered LAST. slack_bolt runs only the
-+        # first listener that matches (async_app.py:648-649 ``if listener_response is not None: return
-+        # listener_response``), so every named handler above keeps its clicks. The matcher also leaves
++        # first listener that matches AND acks (async_app.py:648-649 ``if listener_response is not None:
++        # return listener_response``; a listener that does not ack within ack_timeout, 3s, returns None
++        # and dispatch falls through, asyncio_runner.py:152-157), so every named handler above keeps its
++        # clicks as long as it acks in time. The matcher also leaves
 +        # claimed ids alone for plugin action listeners wired AFTER this one (late rewire); factory
 +        # listeners wired late are handled by ``_keep_catch_all_listeners_last``.
 +        self._app.action(re.compile(r".*"), matchers=[self._block_action_unclaimed])(
@@ -40,7 +42,9 @@ index 82ff19058b..1adad11f06 100644
 +        # gateway_platform_event "view_submission": the same shape for modal submits, registered right
 +        # after it (also LAST). No built-in handler owns a view callback_id and the plugin API has no
 +        # view registry (only ``register_platform_handler`` factories calling ``native.view``), so a
-+        # callback_id a plugin owns is skipped by listener order alone: its listener sits before this one.
++        # callback_id a plugin owns is skipped by listener order alone: its listener sits before this one,
++        # and is skipped ONLY if it acks within 3s (one that does not ack falls through to this catch-all,
++        # which then also runs: known behaviour, pinned by a test).
 +        self._app.view_submission(re.compile(r".*"))(self._handle_view_submission_event)
 +        listeners = getattr(self._app, "_async_listeners", None)
 +        self._view_submission_listener = listeners[-1] if isinstance(listeners, list) and listeners else None
@@ -64,7 +68,7 @@ index 82ff19058b..1adad11f06 100644
  
      def _register_plugin_action_handlers(self) -> None:
          """Wire ``ctx.register_slack_action_handler`` callbacks; each is wrapped so a plugin
-@@ -1699,6 +1732,7 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -1699,6 +1736,7 @@ class SlackAdapter(BasePlatformAdapter):
              _plugin_handlers = []
          if self._plugin_actions_app is not self._app:
              self._plugin_actions_app, self._plugin_actions_wired = self._app, set()
@@ -72,7 +76,7 @@ index 82ff19058b..1adad11f06 100644
          _plugin_handlers = [(a, cb, n) for a, cb, n in _plugin_handlers
                              if (repr(a), n) not in self._plugin_actions_wired]
          # Closure factory: slack_bolt passes ``None`` for unrecognised listener params, so loop
-@@ -1722,6 +1756,7 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -1722,6 +1760,7 @@ class SlackAdapter(BasePlatformAdapter):
          for _action_id, _cb, _plugin_name in _plugin_handlers:
              self._app.action(_action_id)(_make_wrapper(_cb, _plugin_name))
              self._plugin_actions_wired.add((repr(_action_id), _plugin_name))
@@ -80,7 +84,7 @@ index 82ff19058b..1adad11f06 100644
              logger.debug(
                  "[Slack] Registered plugin action handler %s (from %s)", _action_id, _plugin_name)
          if _plugin_handlers:
-@@ -1730,6 +1765,9 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -1730,6 +1769,9 @@ class SlackAdapter(BasePlatformAdapter):
      # ``(repr(action_id), plugin)`` pairs registered on ``_plugin_actions_app``; reset per AsyncApp.
      _plugin_actions_app: Any = None
      _plugin_actions_wired: set = frozenset()
@@ -90,7 +94,7 @@ index 82ff19058b..1adad11f06 100644
  
      def rewire_plugin_handlers(self) -> None:
          """Late plugin loads carry both registries: action handlers and ``register_platform_handler``
-@@ -1737,6 +1775,7 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -1737,6 +1779,7 @@ class SlackAdapter(BasePlatformAdapter):
          if self._app is not None and self._plugin_actions_app is self._app:
              self._register_plugin_action_handlers()
          super().rewire_plugin_handlers()
@@ -98,7 +102,7 @@ index 82ff19058b..1adad11f06 100644
  
      @staticmethod
      def _new_web_client(token: str, proxy_url: Optional[str]) -> Any:
-@@ -5507,6 +5546,204 @@ class SlackAdapter(BasePlatformAdapter):
+@@ -5507,6 +5550,211 @@ class SlackAdapter(BasePlatformAdapter):
              body.get("channel", {}).get("id", ""), body.get("user", {}).get("name", "unknown"),
              body.get("user", {}).get("id", ""))
  
@@ -267,17 +271,24 @@ index 82ff19058b..1adad11f06 100644
 +        return {"platform": "slack", "event_type": "view_submission", "payload": payload}, source
 +
 +    async def _handle_view_submission_event(self, ack, body, view) -> None:
-+        """Catch-all modal submit: ack first (empty response, the modal closes; Slack's 3s limit), then
-+        emit one ``gateway_platform_event`` envelope. Never raises into Bolt."""
-+        await ack()
++        """Catch-all modal submit. Ack (empty response, the modal closes; Slack's 3s limit) ONLY when the
++        event is going to be dispatched, and before it is: with no gateway callback, no
++        ``gateway_platform_event`` subscriber, or a submit without a user or callback_id nothing acks, so
++        Slack shows its own error in the modal as it did before this patch (a silent ack would swallow the
++        user's input with no sign of it). Never raises into Bolt."""
 +        handler = getattr(self, "_platform_event_handler", None)
 +        if handler is None or not self._block_action_subscribed():
 +            return
 +        try:
 +            built = self._normalize_view_submission(
 +                body if isinstance(body, dict) else {}, view if isinstance(view, dict) else {})
-+            if built is None:
-+                return
++        except Exception:
++            logger.debug("[Slack] view_submission normalize error", exc_info=True)
++            return
++        if built is None:
++            return
++        await ack()
++        try:
 +            event, source = built
 +            await handler(event, source)
 +        except Exception:
@@ -367,10 +378,10 @@ index 31155d845d..c01fd83b7a 100644
              pattern.fullmatch("hermes_clarify_choice_0")
 diff --git a/tests/gateway/test_slack_platform_events.py b/tests/gateway/test_slack_platform_events.py
 new file mode 100644
-index 0000000000..91633f1bbe
+index 0000000000..2bd7cca0f6
 --- /dev/null
 +++ b/tests/gateway/test_slack_platform_events.py
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,794 @@
 +"""Slack ``gateway_platform_event`` fire-sites: Block Kit ``block_action`` and modal ``view_submission``.
 +
 +Guardrails owned here:
@@ -882,10 +893,12 @@ index 0000000000..91633f1bbe
 +        (_view_body(), _view(callback_id="")), (_view_body(), _view(callback_id=None)),
 +        (_view_body(), {}),
 +    ])
-+    async def test_missing_user_or_callback_id_emits_nothing_but_still_acks(self, subscribed, body, view):
++    async def test_dropped_submit_emits_nothing_and_is_not_acked(self, subscribed, body, view):
++        # no ack: Slack shows its own error in the modal (as before the patch), the input is not
++        # swallowed silently
 +        adapter, ack = _adapter(), AsyncMock()
 +        await adapter._handle_view_submission_event(ack, body, view)
-+        ack.assert_awaited_once()
++        ack.assert_not_awaited()
 +        adapter._platform_event_handler.assert_not_awaited()
 +
 +    @pytest.mark.asyncio
@@ -897,7 +910,7 @@ index 0000000000..91633f1bbe
 +        assert order == ["ack", "handler"]
 +
 +    @pytest.mark.asyncio
-+    async def test_no_subscriber_or_gateway_callback_means_no_normalization_but_an_ack(self):
++    async def test_no_subscriber_or_gateway_callback_means_no_normalization_and_no_ack(self):
 +        for subscribed_hook, wired in ((False, True), (True, False)):
 +            adapter, ack = _adapter(), AsyncMock()
 +            if not wired:
@@ -905,8 +918,17 @@ index 0000000000..91633f1bbe
 +            with patch("hermes_cli.lifecycle.has_hook", return_value=subscribed_hook), \
 +                    patch.object(SlackAdapter, "_normalize_view_submission") as normalize:
 +                await adapter._handle_view_submission_event(ack, _view_body(), _view())
-+            ack.assert_awaited_once()
++            ack.assert_not_awaited()  # Slack's own error shows; nothing swallows the submit silently
 +            normalize.assert_not_called()
++            if wired:
++                adapter._platform_event_handler.assert_not_awaited()
++
++    @pytest.mark.asyncio
++    async def test_ack_only_when_the_event_is_dispatched(self, subscribed):
++        adapter, ack = _adapter(), AsyncMock()
++        await adapter._handle_view_submission_event(ack, _view_body(), _view())
++        ack.assert_awaited_once()
++        adapter._platform_event_handler.assert_awaited_once()
 +
 +    @pytest.mark.asyncio
 +    async def test_dispatch_error_never_escapes(self, subscribed):
@@ -1117,6 +1139,43 @@ index 0000000000..91633f1bbe
 +        await asyncio.sleep(0.05)
 +        event, _ = adapter._platform_event_handler.await_args.args
 +        assert event["payload"]["message_blocks"] == _CARD_BLOCKS
++
++    @pytest.mark.asyncio
++    async def test_plugin_view_listener_that_does_not_ack_falls_through_to_the_catch_all(self, subscribed):
++        """Known behaviour: Bolt stops at the first matching listener only when its response is
++        non-None (async_app.py:648-649); one that never acks returns None after ack_timeout
++        (asyncio_runner.py:152-157) and dispatch reaches the catch-all, which then fires too. A plugin
++        listener is skipped ONLY if it acks in time."""
++        factories: list = []
++        calls: list = []
++
++        async def _silent(ack, body, view):  # never acks
++            calls.append(("plugin-view", view["callback_id"]))
++
++        factories.append((lambda native, _a: native.view("card:comment")(_silent), "boring"))
++        adapter, _ = self._wired(self._manager(factories=factories))
++        for listener in adapter._app._async_listeners:
++            listener.ack_timeout = 0.2  # keep the scene fast; the mechanism is the same
++        await self._submit(adapter._app, "card:comment")
++        assert calls == [("plugin-view", "card:comment")]
++        adapter._platform_event_handler.assert_awaited_once()  # the catch-all ran as well
++        assert adapter._platform_event_handler.await_args.args[0]["payload"]["callback_id"] == "card:comment"
++
++    @pytest.mark.asyncio
++    async def test_real_unacked_submit_is_a_404_when_nothing_is_dispatched(self):
++        """Without a subscriber the catch-all leaves the submit unacked, so Slack shows its own error
++        (a 404 from Bolt), as before the patch; with a subscriber the same submit is a 200."""
++        adapter, _ = self._wired(self._manager())
++        with patch("hermes_cli.lifecycle.has_hook", return_value=False):
++            for listener in adapter._app._async_listeners:
++                listener.ack_timeout = 0.2
++            resp = await self._submit(adapter._app, "other:modal")
++        assert resp.status == 404
++        adapter._platform_event_handler.assert_not_awaited()
++        with patch("hermes_cli.lifecycle.has_hook", return_value=True):
++            resp = await self._submit(adapter._app, "other:modal")
++        assert resp.status == 200
++        adapter._platform_event_handler.assert_awaited_once()
 diff --git a/tests/gateway/test_slack_plugin_action_handlers.py b/tests/gateway/test_slack_plugin_action_handlers.py
 index 836330e308..90c0622d59 100644
 --- a/tests/gateway/test_slack_plugin_action_handlers.py
@@ -1140,7 +1199,7 @@ index 836330e308..90c0622d59 100644
                  registered_actions.append((action_id, fn))
                  return fn
 diff --git a/website/docs/user-guide/features/hooks.md b/website/docs/user-guide/features/hooks.md
-index c867d976e8..e33d769eeb 100644
+index c867d976e8..bd0efdf111 100644
 --- a/website/docs/user-guide/features/hooks.md
 +++ b/website/docs/user-guide/features/hooks.md
 @@ -1464,7 +1464,7 @@ def register(ctx):
@@ -1156,8 +1215,8 @@ index c867d976e8..e33d769eeb 100644
  | `message_deleted` | discord | `chat_id: str`, `message_id: str`, `thread_id: str \| None`, `author_id: str \| None`. Discord's delete event does not identify the deleter; the authorized source is the deleted message's author, and uncached deletions never fire. |
  | `thread_created` | discord | `thread_id: str`, `parent_chat_id: str \| None`, `name: str \| None`, `owner_id: str \| None`. |
  | `thread_renamed` | discord | `thread_id: str`, `parent_chat_id: str \| None`, `old_name: str \| None`, `new_name: str`. Fired only when the name actually changed; other thread updates (archive, slowmode, tags) are dropped. Discord's thread-update event carries no actor, so the thread owner is the authorized source. |
-+| `block_action` | slack | `action_id: str`, `block_id: str \| None`, `user_id: str`, `team_id: str \| None`, `channel_id: str`, `message_ts: str \| None`, `thread_ts: str \| None`, `trigger_id: str \| None`, plus `value: str` and `selected_option: str` (the chosen option's value) only when the click carries them, and `message_blocks: list[dict]` (the pressed message's `blocks`, verbatim; the key is absent when the message has none). Over 256 KiB of compact JSON (UTF-8) the blocks are not sent, never truncated: the key is absent and `message_blocks_oversize: true` is present instead. Fired for Block Kit button and select clicks whose `action_id` no built-in handler (approval, slash-confirm, clarify, feedback, model picker) or plugin `register_slack_action_handler` owns. The click is acknowledged before the event fires; a click without a user or a channel is dropped. |
-+| `view_submission` | slack | `callback_id: str`, `user_id: str`, `team_id: str \| None`, `view_id: str \| None`, `private_metadata: str \| None`, `values: dict[str, dict[str, str \| list[str] \| None]]`. `values` is the modal's `state.values` flattened to `{block_id: {action_id: value}}`: a text input, date, time, user, channel or conversation picker gives a `str`; a single select or radio gives the chosen option's value; a multi-select or checkbox group gives a `list[str]`; nothing chosen gives `None` (`[]` for a list element); element types without a plain value (rich text, file) are left out. Strings are cut at 3000 chars, `values` holds at most 100 blocks and lists at most 100 entries (Slack's own limits). Fired for modal submits whose `callback_id` no plugin `register_platform_handler` factory (`native.view(...)`) owns. The submit is acknowledged (empty response, the modal closes) before the event fires; a submit without a user or a `callback_id` is dropped. The authorized source is the submitter's DM scope: a view carries no channel, so only user allowlists admit it. |
++| `block_action` | slack | `action_id: str`, `block_id: str \| None`, `user_id: str`, `team_id: str \| None`, `channel_id: str`, `message_ts: str \| None`, `thread_ts: str \| None`, `trigger_id: str \| None`, plus `value: str` and `selected_option: str` (the chosen option's value) only when the click carries them, and `message_blocks: list[dict]` (the pressed message's `blocks`, verbatim; the key is absent when the message has none). Over 256 KiB of compact JSON (UTF-8) the blocks are not sent, never truncated: the key is absent and `message_blocks_oversize: true` is present instead. Fired for Block Kit button and select clicks whose `action_id` no built-in handler (approval, slash-confirm, clarify, feedback, model picker) or plugin `register_slack_action_handler` owns (an owning handler is skipped only if it acknowledges within Slack's 3 seconds). The click is acknowledged before the event fires; a click without a user or a channel is dropped. |
++| `view_submission` | slack | `callback_id: str`, `user_id: str`, `team_id: str \| None`, `view_id: str \| None`, `private_metadata: str \| None`, `values: dict[str, dict[str, str \| list[str] \| None]]`. `values` is the modal's `state.values` flattened to `{block_id: {action_id: value}}`: a text input, date, time, user, channel or conversation picker gives a `str`; a single select or radio gives the chosen option's value; a multi-select or checkbox group gives a `list[str]`; nothing chosen gives `None` (`[]` for a list element); element types without a plain value (rich text, file) are left out. Strings are cut at 3000 chars, `values` holds at most 100 blocks and lists at most 100 entries (Slack's own limits). Fired for modal submits whose `callback_id` no plugin `register_platform_handler` factory (`native.view(...)`) owns; an owning listener is skipped only if it acknowledges within Slack's 3 seconds (one that does not lets the submit fall through, and this event fires as well). The submit is acknowledged (empty response, the modal closes) before the event fires, and only when it fires: with no `gateway_platform_event` subscriber, or for a submit without a user or a `callback_id` (dropped), nothing is acknowledged and Slack shows its own error in the modal. The authorized source is the submitter's DM scope: a view carries no channel, so only user allowlists admit it. |
  
  The bot's own progressive message edits (streaming) never fire `message_edited` on Discord — bot-authored events are dropped at the fire-site.
  
