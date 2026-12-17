@@ -167,6 +167,22 @@ pub fn mark_retry(
     Ok(attempts)
 }
 
+/// A transcript that stops inside a character is a session still being written, and what was read
+/// of it is not the session. Whether to read it again later: `true` leaves the session unmarked as
+/// done and costs it a retry (so a collector waits out the retry TTL before it looks again);
+/// `false` once four such tries are spent, when the cut is taken as final and the session goes on
+/// without that line. A launcher that writes no markers gets `true` and no marker.
+pub fn defer_torn_tail(env: &Env, session_id: &str, out: &mut Outcome) -> Result<bool, Crash> {
+    if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
+        return Ok(true);
+    }
+    if read_retry_count(env, session_id)? + 1 >= retry_max_attempts(env) {
+        return Ok(false);
+    }
+    mark_retry(env, session_id, "transcript ends inside a character", out)?;
+    Ok(true)
+}
+
 /// `markers.is_done`.
 #[must_use]
 pub fn is_done(env: &Env, session_id: &str) -> bool {

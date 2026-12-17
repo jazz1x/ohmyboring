@@ -131,11 +131,16 @@ fn unreadable_subfolder(source: &Path) -> Option<String> {
 }
 
 /// There is no Codex on this machine at all: the folder that holds its sessions has no parent
-/// (`~/.codex`). That is "not applicable", where a `~/.codex` with no sessions folder is not.
+/// (`~/.codex`). That is "not applicable", where a `~/.codex` with no sessions folder is not. A
+/// broken link or a folder nobody may look into is Codex that cannot be read, and only a name that
+/// is not there counts as absent (`exists` says false for those too).
 fn codex_home_absent(source: &str) -> bool {
-    Path::new(source)
-        .parent()
-        .is_some_and(|home| !home.exists())
+    Path::new(source).parent().is_some_and(|home| {
+        matches!(
+            std::fs::symlink_metadata(home),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 /// `_source_dir`.

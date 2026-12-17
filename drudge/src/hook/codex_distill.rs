@@ -288,6 +288,10 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
         Ok(read) => read,
         Err(crash) => return unreadable(env, &session_id, &crash, out),
     };
+    let Some(read) = distill::settle_torn_tail(env, &session_id, "omb-distill-codex", read, out)?
+    else {
+        return Ok(0);
+    };
     if read.skipped_lines > 0 {
         out.warn(&format!(
             "[omb-distill-codex] skipped {} unreadable transcript line(s)",

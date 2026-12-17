@@ -85,6 +85,29 @@ pub(super) fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
     markers::mark_done(env, session_id, None)
 }
 
+/// A read whose last line stops inside a character is a session still being written: it is read
+/// again later (`None`, nothing queued, no done marker) until the cut has stayed for four tries,
+/// then it is taken as final and counted as an unreadable line.
+pub(crate) fn settle_torn_tail(
+    env: &Env,
+    session_id: &str,
+    tag: &str,
+    mut read: transcript::Read,
+    out: &mut Outcome,
+) -> Result<Option<transcript::Read>, Crash> {
+    if !read.torn_tail {
+        return Ok(Some(read));
+    }
+    if markers::defer_torn_tail(env, session_id, out)? {
+        out.warn(&format!(
+            "[{tag}] transcript ends inside a character (still being written); read again later"
+        ));
+        return Ok(None);
+    }
+    read.skipped_lines += 1;
+    Ok(Some(read))
+}
+
 /// `distill_core.is_automated_run` — the first `[user]` turn opens like a tool driving itself.
 fn is_automated_run(text: &str) -> bool {
     for line in super::pyfmt::splitlines(text) {
@@ -165,15 +188,27 @@ fn shown(data: &Map<String, Value>, key: &str) -> String {
 /// after the fifth (the same as the Codex hook; the collector's `--now` writes no marker).
 fn unreadable(env: &Env, session_id: &str, crash: &Crash, out: &mut Outcome) -> Result<i32, Crash> {
     out.warn(&format!("[omb-distill] crashed: {crash}; marked for retry"));
-    if env.nonempty("BORING_DISTILL_NO_MARK").is_none() && !session_id.is_empty() {
-        markers::mark_retry(
-            env,
-            session_id,
-            &format!("unreadable transcript: {crash}"),
-            out,
-        )?;
-    }
+    mark_retry(
+        env,
+        session_id,
+        &format!("unreadable transcript: {crash}"),
+        out,
+    )?;
     Ok(1)
+}
+
+/// `distill_core._mark(session_id, retry=True, reason=…)` — a retry marker, unless the launcher
+/// asked for none or there is no session to mark.
+pub(super) fn mark_retry(
+    env: &Env,
+    session_id: &str,
+    reason: &str,
+    out: &mut Outcome,
+) -> Result<(), Crash> {
+    if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
+        return Ok(());
+    }
+    markers::mark_retry(env, session_id, reason, out).map(|_| ())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -217,6 +252,9 @@ async fn main(stdin: &str, env: &Env, known: &Imports, out: &mut Outcome) -> Res
     let read = match transcript::extract(transcript_path, &known.format, env) {
         Ok(read) => read,
         Err(crash) => return unreadable(env, session_id, &crash, out),
+    };
+    let Some(read) = settle_torn_tail(env, session_id, "omb-distill", read, out)? else {
+        return Ok(0);
     };
     if read.skipped_lines > 0 {
         out.warn(&format!(

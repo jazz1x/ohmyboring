@@ -22,6 +22,10 @@ use std::sync::LazyLock;
 pub struct Read {
     pub text: String,
     pub skipped_lines: usize,
+    /// The file ends inside a character: a line still being written. It is left out of `text` and
+    /// not in `skipped_lines`; a caller that marks the session finished must read it again later
+    /// instead (see `distill::settle_torn_tail`).
+    pub torn_tail: bool,
 }
 
 /// `datetime.fromisoformat(text).timestamp()` — a stamp without an offset is local time, as in
@@ -271,6 +275,7 @@ pub(crate) fn read_lines(path: &str) -> Result<Lines, Crash> {
     Ok(Lines {
         reader: std::io::BufReader::new(file),
         pending: std::collections::VecDeque::new(),
+        torn_tail: false,
     })
 }
 
@@ -278,6 +283,8 @@ pub(crate) fn read_lines(path: &str) -> Result<Lines, Crash> {
 pub(crate) struct Lines {
     reader: std::io::BufReader<std::fs::File>,
     pending: std::collections::VecDeque<String>,
+    /// The last line of the file stopped inside a character. Known once the iterator has ended.
+    pub(crate) torn_tail: bool,
 }
 
 impl Iterator for Lines {
@@ -296,8 +303,14 @@ impl Iterator for Lines {
                 Err(e) => return Some(Err(Crash(format!("OSError: {e}")))),
             }
             // A chunk ends at `\n`, which is ASCII, so no character is ever cut in two.
+            let ended = matches!(chunk.last(), Some(b'\n' | b'\r'));
             match String::from_utf8(chunk) {
                 Ok(text) => self.pending.extend(crate::ledger_probe::file_lines(&text)),
+                // The end of the file, inside a character and with nothing wrong before it: a
+                // write that has not finished. Not a line yet, and not an unreadable one.
+                Err(e) if !ended && e.utf8_error().error_len().is_none() => {
+                    self.torn_tail = true;
+                }
                 // One line that is not UTF-8 (a character cut by a crash, a half-written tail) is
                 // one unreadable line: it reads as a row that is not JSON, so it is skipped and
                 // counted like any other. Python's text mode raises on it and loses the whole
@@ -508,7 +521,8 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     let cap = tool_arg_chars(env, "CLAUDE_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
-    for line in read_lines(path)? {
+    let mut lines = read_lines(path)?;
+    for line in lines.by_ref() {
         let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
@@ -542,6 +556,7 @@ pub fn extract_claude(path: &str, since: Option<f64>, env: &Env) -> Result<Read,
     Ok(Read {
         text: out.join("\n"),
         skipped_lines,
+        torn_tail: lines.torn_tail,
     })
 }
 
@@ -753,7 +768,8 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     let cap = tool_arg_chars(env, "CODEX_TOOL_ARG_CHARS")?;
     let mut out: Vec<String> = Vec::new();
     let mut skipped_lines = 0usize;
-    for line in read_lines(path)? {
+    let mut lines = read_lines(path)?;
+    for line in lines.by_ref() {
         let line = line?;
         let row = match read_json(&line) {
             Json::Value(row) => row,
@@ -835,6 +851,7 @@ pub fn extract_codex(path: &str, env: &Env) -> Result<Read, Crash> {
     Ok(Read {
         text: out.join("\n"),
         skipped_lines,
+        torn_tail: lines.torn_tail,
     })
 }
 
@@ -924,6 +941,42 @@ mod tests {
             assert_eq!(read.skipped_lines, counted, "{name}");
             assert_eq!(read.text, "[user] hello\n[user] hello", "{name}");
         }
+    }
+
+    /// A last line that stops inside a character is a write that has not finished: not a row, not
+    /// an unreadable line, and the reader says so. A bad byte anywhere else is an unreadable line.
+    #[test]
+    fn a_last_line_cut_inside_a_character_is_flagged_and_not_counted() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
+        let half = &"나".as_bytes()[..2];
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs(&[]);
+        let read = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            extract_claude(path.to_str().unwrap(), None, &env).unwrap()
+        };
+        let tail = [format!("{user}\n").as_bytes(), b"{\"a\": \"", half].concat();
+        let cut = read("cut.jsonl", tail);
+        assert!(cut.torn_tail);
+        assert_eq!((cut.text.as_str(), cut.skipped_lines), ("[user] hello", 0));
+        // The same bytes in the middle of the file are one unreadable line, as before.
+        let middle = read(
+            "middle.jsonl",
+            [format!("{user}\n").as_bytes(), half, b"\n", user.as_bytes()].concat(),
+        );
+        assert!(!middle.torn_tail);
+        assert_eq!(middle.skipped_lines, 1);
+        // A last line with a bad byte before the cut is not a cut line: it is unreadable.
+        let bad = read(
+            "bad.jsonl",
+            [format!("{user}\n").as_bytes(), b"\xff{", half].concat(),
+        );
+        assert!(!bad.torn_tail);
+        assert_eq!(bad.skipped_lines, 1);
+        // A whole file, with or without its last line end, is not cut.
+        assert!(!read("whole.jsonl", user.as_bytes().to_vec()).torn_tail);
+        assert!(!read("whole_nl.jsonl", format!("{user}\n").into_bytes()).torn_tail);
     }
 
     #[test]
