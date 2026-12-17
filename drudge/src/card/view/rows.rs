@@ -14,7 +14,6 @@ use crate::card::config::NoteLink;
 use crate::card::cross_check::Confirmation;
 use crate::card::door::quote_but;
 use crate::card::i18n::{Labels, Strings, fill};
-use crate::card::josa::{self, Kind};
 use crate::card::pytime::kst_minute;
 use crate::card::score::{AGREEMENT_FLOOR, MIN_COMPARED};
 use crate::card::types::{Evidence, Pairs, Proposal, Repair, RepairKind, Review, Score};
@@ -545,36 +544,42 @@ fn repair_judgment_block(r: &Repair, strings: &Strings) -> Option<J> {
 }
 
 fn repair_section_block(r: &Repair, strings: &Strings) -> J {
-    let notes = r.notes.to_string();
     if r.kind == RepairKind::Concept {
         let variant = r.variants.get(1..).unwrap_or_default().join("`, `");
         return section(&fill(
             strings.repair_body_concept,
             &[
                 ("variant", &variant),
-                ("variant_eul", josa::particle(&variant, Kind::Eul)),
-                ("notes", &notes),
+                ("notes", &r.notes.to_string()),
                 ("subject", &r.subject),
-                ("subject_euro", josa::particle(&r.subject, Kind::Euro)),
             ],
         ));
     }
-    // the spelling the group is merged INTO is never the one shown as the spelling that changes
-    let variant = r
+    // the spelling the group is merged INTO is never listed as one that changes
+    let mut changing: Vec<&str> = r
         .variants
         .iter()
-        .find(|v| **v != r.subject)
-        .or(r.variants.first())
-        .map_or("", String::as_str);
+        .filter(|v| **v != r.subject)
+        .map(String::as_str)
+        .collect();
+    if changing.is_empty() {
+        changing.extend(r.variants.first().map(String::as_str));
+    }
+    let variant = changing.join("`, `");
+    let (Some(change_rows), Some(change_notes)) = (r.change_rows, r.change_notes) else {
+        // an older engine never sent what changes, and the total would count rows that stay
+        return section(&fill(
+            strings.repair_body_nocount,
+            &[("variant", &variant), ("subject", &r.subject)],
+        ));
+    };
     section(&fill(
         strings.repair_body,
         &[
-            ("variant", variant),
-            ("variant_ira", josa::particle(variant, Kind::Ira)),
-            ("rows", &thousands(r.rows)),
-            ("notes", &notes),
+            ("variant", &variant),
+            ("rows", &thousands(change_rows)),
+            ("notes", &change_notes.to_string()),
             ("subject", &r.subject),
-            ("subject_euro", josa::particle(&r.subject, Kind::Euro)),
         ],
     ))
 }

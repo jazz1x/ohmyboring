@@ -34,6 +34,9 @@ pub struct Group {
     pub variants: Vec<String>,
     pub rows: i64,
     pub notes: usize,
+    /// Rows (and the notes carrying them) whose spelling is NOT `subject` — what the merge changes.
+    pub change_rows: i64,
+    pub change_notes: usize,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -159,21 +162,33 @@ pub enum Variants {
     Nul,
 }
 
-/// The spelling the group is merged into and named by: the raw spelling with the most rows. A tie
-/// keeps the folded name ([`group_key`]) as the name, as before; with no spelling ahead of the
-/// rest the folded name stands in even if it is not itself one of the spellings.
+/// The spelling the group is merged into and named by: the raw spelling with the most rows. On a
+/// tie the folded name ([`group_key`]) when it is itself one of the tied leaders; otherwise a
+/// leader — those without a space first, then the smallest in code point order — so the name is
+/// always a spelling some row really uses.
 fn representative(folded: &str, spellings: &BTreeMap<&str, i64>) -> String {
     let top = spellings.values().copied().max().unwrap_or(0);
-    let mut leaders = spellings.iter().filter(|(_, rows)| **rows == top);
-    match (leaders.next(), leaders.next()) {
-        (Some((only, _)), None) => (*only).to_owned(),
-        _ => folded.to_owned(),
+    let leaders: Vec<&str> = spellings
+        .iter()
+        .filter(|(_, rows)| **rows == top)
+        .map(|(spelling, _)| *spelling)
+        .collect();
+    if leaders.contains(&folded) {
+        return folded.to_owned();
     }
+    // `spellings` iterates in code point order, so the first match is the smallest.
+    let pick = leaders
+        .iter()
+        .find(|s| !s.contains(' '))
+        .or(leaders.first())
+        .copied()
+        .unwrap_or(folded);
+    pick.to_owned()
 }
 
 /// Buckets by [`group_key`] (`ingest::canon`, a dot counting like `-`); a bucket with 2+ distinct
-/// raw spellings is a repair candidate, named by its most-used raw spelling (a tie: the folded
-/// name). Most rows first; a tie goes to the smaller key in code point order (Rust `str` order is
+/// raw spellings is a repair candidate, named by its most-used raw spelling (a tie: see
+/// `representative`). Most rows first; a tie goes to the smaller key in code point order (Rust `str` order is
 /// the UTF-8 byte order, which is code point order).
 pub fn group_split_subjects(rows: &[(String, String)]) -> Vec<Group> {
     type Bucket<'a> = (BTreeMap<&'a str, i64>, BTreeSet<&'a str>);
@@ -187,11 +202,23 @@ pub fn group_split_subjects(rows: &[(String, String)]) -> Vec<Group> {
     let mut groups: Vec<Group> = buckets
         .into_iter()
         .filter(|(_, (spellings, _))| spellings.len() >= 2)
-        .map(|(folded, (spellings, notes))| Group {
-            subject: representative(&folded, &spellings),
-            rows: spellings.values().sum(),
-            notes: notes.len(),
-            variants: spellings.into_keys().map(str::to_owned).collect(),
+        .map(|(folded, (spellings, notes))| {
+            let subject = representative(&folded, &spellings);
+            let own = spellings.get(subject.as_str()).copied().unwrap_or(0);
+            let changing: BTreeSet<&str> = rows
+                .iter()
+                .filter(|(s, _)| group_key(s) == folded && *s != subject)
+                .map(|(_, path)| path.as_str())
+                .collect();
+            let total: i64 = spellings.values().sum();
+            Group {
+                subject,
+                rows: total,
+                notes: notes.len(),
+                change_rows: total - own,
+                change_notes: changing.len(),
+                variants: spellings.into_keys().map(str::to_owned).collect(),
+            }
         })
         .collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.rows));
@@ -277,9 +304,68 @@ mod tests {
     }
 
     #[test]
-    fn a_tie_between_spellings_keeps_the_folded_name() {
-        let rows = vec![row("Claude_MD", "a"), row("claude md", "b")];
+    fn a_tie_keeps_the_folded_name_when_it_is_one_of_the_leaders() {
+        let rows = vec![
+            row("claude-md", "a"),
+            row("claude md", "b"),
+            row("Claude_MD", "c"),
+        ];
         assert_eq!(group_split_subjects(&rows)[0].subject, "claude-md");
+    }
+
+    // The folded name is no spelling any row writes: never name the group by it.
+    #[test]
+    fn a_tie_never_names_a_spelling_nobody_writes() {
+        let rows = vec![row("Claude_MD", "a"), row("claude md", "b")];
+        assert_eq!(
+            group_split_subjects(&rows)[0].subject,
+            "Claude_MD",
+            "no space first"
+        );
+        let rows = vec![
+            row("sonnet 4.5", "a"),
+            row("sonnet.4.5", "b"),
+            row("sonnet_4_5", "c"),
+        ];
+        assert_eq!(
+            group_split_subjects(&rows)[0].subject,
+            "sonnet.4.5",
+            "smallest without a space"
+        );
+        let rows = vec![row("x y", "a"), row("x  y", "b")];
+        assert_eq!(
+            group_split_subjects(&rows)[0].subject,
+            "x  y",
+            "all spaced: smallest"
+        );
+    }
+
+    #[test]
+    fn the_changing_counts_leave_out_what_is_already_the_representative() {
+        let rows = vec![
+            row("claude.md", "n1"),
+            row("claude.md", "n2"),
+            row("claude.md", "n3"),
+            row("claude-md", "n3"),
+            row("claude md", "n4"),
+            row("claude md", "n4"),
+        ];
+        let groups = group_split_subjects(&rows);
+        assert_eq!(groups[0].subject, "claude.md");
+        assert_eq!((groups[0].rows, groups[0].notes), (6, 4));
+        assert_eq!((groups[0].change_rows, groups[0].change_notes), (3, 2));
+    }
+
+    // A hold or a button written under the folded name still finds a group named by another spelling.
+    #[test]
+    fn the_folded_name_still_finds_a_group_it_does_not_name() {
+        let rows = vec![row("Claude_MD", "a"), row("claude md", "b")];
+        let found = find_group(&rows, "claude-md");
+        assert_eq!(
+            found.as_ref().map(|f| f.representative.as_str()),
+            Some("Claude_MD")
+        );
+        assert_eq!(find_group(&rows, "Claude_MD"), found);
     }
 
     #[test]
@@ -322,9 +408,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tie_with_a_dotted_spelling_is_named_by_the_group_key() {
+    fn a_tie_with_a_dotted_spelling_is_named_by_the_dotted_one() {
         let rows = vec![row("claude.md", "a"), row("claude md", "b")];
-        assert_eq!(group_split_subjects(&rows)[0].subject, "claude-md");
+        assert_eq!(group_split_subjects(&rows)[0].subject, "claude.md");
     }
 
     #[test]

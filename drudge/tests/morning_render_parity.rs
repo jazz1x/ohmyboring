@@ -1027,7 +1027,7 @@ fn repair_scenes() -> Vec<Case> {
             vec![Expect::Has("1,234,567")],
             |c| {
                 c.split = json!({"groups": [
-                    {"subject": "배포 점검", "variants": ["배포 점검", "배포점검"], "rows": "1234567", "notes": 5.0, "extra": [1]}],
+                    {"subject": "배포 점검", "variants": ["배포 점검", "배포점검"], "rows": "7654321", "notes": 9.0, "change_rows": "1234567", "change_notes": 5.0, "extra": [1]}],
                     "total_groups": 1});
             },
         ),
@@ -2624,10 +2624,16 @@ fn particle_scene(
     name: &str,
     subject: &'static str,
     first: &'static str,
+    changing: Option<(i64, i64)>,
     has: Vec<&'static str>,
 ) -> Case {
     with(name, has.into_iter().map(Expect::Has).collect(), move |c| {
-        c.split = json!({"groups": [group(subject, &[first, subject], 9, 2)], "total_groups": 1});
+        let mut g = group(subject, &[first, subject], 9, 2);
+        if let Some((rows, notes)) = changing {
+            g["change_rows"] = json!(rows);
+            g["change_notes"] = json!(notes);
+        }
+        c.split = json!({"groups": [g], "total_groups": 1});
         put(
             c,
             "repair_judged",
@@ -2653,53 +2659,88 @@ fn polish_scenes() -> Vec<Case> {
             ],
             |_| {},
         ),
+        // 「`변종` → `대표`」: no particle after a name, so no name is read by a rule that gets
+        // English wrong (「oh-my-boring 로」); the counts are what changes.
         particle_scene(
-            "polish-particle-after-a-batchim",
+            "polish-an-english-name-takes-no-particle",
+            "oh-my-boring",
+            "Oh My Boring",
+            Some((4, 2)),
+            vec![
+                "`Oh My Boring` → `oh-my-boring`",
+                "기록 4건(노트 2개)의 철자를 바꿉니다",
+            ],
+        ),
+        particle_scene(
+            "polish-a-korean-name-takes-no-particle",
             "배포점",
             "배포 점검",
-            vec!["`배포 점검` 이라고 적힌", "`배포점` 으로 통일"],
+            Some((1_200, 7)),
+            vec![
+                "`배포 점검` → `배포점`",
+                "기록 1,200건(노트 7개)의 철자를 바꿉니다",
+            ],
         ),
+        // an older engine sends no counts: the total would count rows that stay, so none is said
         particle_scene(
-            "polish-particle-after-a-vowel",
-            "릴리스노트",
-            "릴리스",
-            vec!["`릴리스` 라고 적힌", "`릴리스노트` 로 통일"],
-        ),
-        particle_scene(
-            "polish-particle-after-rieul",
-            "서울",
-            "서 울",
-            vec!["`서 울` 이라고 적힌", "`서울` 로 통일"],
-        ),
-        particle_scene(
-            "polish-particle-after-rieul-first-spelling",
-            "서울시",
-            "서울",
-            vec!["`서울` 이라고 적힌", "`서울시` 로 통일"],
-        ),
-        particle_scene(
-            "polish-particle-after-english",
+            "polish-an-older-engine-without-the-counts-says-no-count",
             "deploy",
             "Main-N",
-            vec!["`Main-N` 이라고 적힌", "`deploy` 로 통일"],
+            None,
+            vec!["`Main-N` → `deploy`", "철자를 바꿉니다"],
         ),
-        particle_scene(
-            "polish-particle-after-english-batchim-letter",
-            "main-n",
-            "Deploy",
-            vec!["`Deploy` 라고 적힌", "`main-n` 으로 통일"],
+        with(
+            "polish-a-group-with-many-spellings-lists-all-that-change",
+            vec![
+                Expect::Has("`claude md`, `claude-md` → `claude.md`"),
+                Expect::Has("기록 2건(노트 2개)의 철자를 바꿉니다"),
+                Expect::Lacks("158건"),
+            ],
+            |c| {
+                let mut g = group(
+                    "claude.md",
+                    &["claude md", "claude-md", "claude.md"],
+                    158,
+                    40,
+                );
+                g["change_rows"] = json!(2);
+                g["change_notes"] = json!(2);
+                c.split = json!({"groups": [g], "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "claude.md",
+                        &["claude md", "claude-md", "claude.md"],
+                        "same_name",
+                    )],
+                );
+            },
         ),
-        particle_scene(
-            "polish-particle-after-a-digit",
-            "v6",
-            "V-2",
-            vec!["`V-2` 라고 적힌", "`v6` 으로 통일"],
-        ),
-        particle_scene(
-            "polish-particle-after-a-digit-rieul",
-            "v7",
-            "V-3",
-            vec!["`V-3` 이라고 적힌", "`v7` 로 통일"],
+        // the 7-day rest and the old button still find a group whose name is not the folded name
+        with(
+            "polish-a-hold-under-the-folded-name-rests-a-group-named-by-a-tie-leader",
+            vec![Expect::Lacks("Claude_MD")],
+            |c| {
+                let mut g = group("Claude_MD", &["Claude_MD", "claude md"], 2, 2);
+                g["change_rows"] = json!(1);
+                g["change_notes"] = json!(1);
+                c.split = json!({"groups": [g], "total_groups": 1});
+                put(
+                    c,
+                    "repair_judged",
+                    vec![judged(
+                        "Claude_MD",
+                        &["Claude_MD", "claude md"],
+                        "same_name",
+                    )],
+                );
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(TODAY_AT, &json!({"subject": "claude-md"}))],
+                );
+            },
         ),
         with(
             "polish-evidence-is-a-link-when-a-note-link-is-configured",
@@ -3851,14 +3892,14 @@ fn fit_scenes() -> Vec<Case> {
             "fit-whole-card-with-every-lane",
             0,
             vec![
-                Expect::Fit("chars", 8761),
+                Expect::Fit("chars", 8712),
                 Expect::Fit("samples_shown", 2),
                 Expect::LeftOut(0),
             ],
         ),
         full_scene(
             "fit-second-sample-goes-first",
-            240,
+            289,
             vec![
                 Expect::Fit("chars", 8496),
                 Expect::Fit("text_max", 200),
@@ -3868,7 +3909,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-review-row-goes-next-exactly-9000",
-            1451,
+            1500,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 1),
@@ -3877,7 +3918,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-char-more-and-a-second-review-row-goes",
-            1452,
+            1501,
             vec![
                 Expect::Fit("chars", 8065),
                 Expect::Fit("left_out_reviews", 2),
@@ -3885,7 +3926,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-two-review-rows-exactly-9000",
-            2387,
+            2436,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 2),
@@ -3893,7 +3934,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-every-review-row-exactly-9000",
-            3323,
+            3372,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_reviews", 3),
@@ -3902,7 +3943,7 @@ fn fit_scenes() -> Vec<Case> {
         ),
         full_scene(
             "fit-one-repair-row-exactly-9000",
-            4074,
+            4099,
             vec![
                 Expect::Fit("chars", 9000),
                 Expect::Fit("left_out_repairs", 1),
@@ -3939,7 +3980,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(50),
                 Expect::LeftOut(0),
-                Expect::Fit("chars", 8535),
+                Expect::Fit("chars", 8510),
             ],
             |c| {
                 empty(c);
@@ -3954,7 +3995,7 @@ fn fit_scenes() -> Vec<Case> {
             vec![
                 Expect::Blocks(47),
                 Expect::LeftOut(1),
-                Expect::Fit("chars", 7967),
+                Expect::Fit("chars", 7942),
             ],
             |c| {
                 empty(c);
@@ -3975,7 +4016,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 56));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 128));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);
@@ -3988,7 +4029,7 @@ fn fit_scenes() -> Vec<Case> {
             |c| {
                 empty(c);
                 confirm(c);
-                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 57));
+                put(c, "card_proposal", tiny_advice(5, TODAY_AT, 129));
                 let (split, judgments) = judged_groups(3);
                 c.split = split;
                 put(c, "repair_judged", judgments);

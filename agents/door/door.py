@@ -1711,25 +1711,35 @@ def _group_key_py(s: str) -> str:
 def _group_split_subjects(rows: list[tuple[str, str]]) -> list[dict[str, Any]]:
     """rows: every (subject, source_path) in `claim`. A group bucket is a repair candidate only
     when it still holds 2+ distinct raw spellings — a single spelling is not split. The group is
-    named — and merged into — the raw spelling with the most rows (C-CARD-POLISH1 W7); a tie
-    keeps the folded name (the group key)."""
+    named — and merged into — the raw spelling with the most rows (C-CARD-POLISH1 W7). On a tie:
+    the folded name (the group key) when it is itself one of the tied leaders, otherwise a leader
+    — those without a space first, then the smallest by code point — so the name is always a
+    spelling some row really uses. `change_rows`/`change_notes` count what the merge changes: the
+    rows (and their notes) not already spelled as the group's name."""
     buckets: dict[str, dict[str, Any]] = {}
     for subject, source_path in rows:
-        bucket = buckets.setdefault(_group_key_py(subject), {"variant_rows": {}, "notes": set()})
+        bucket = buckets.setdefault(_group_key_py(subject), {"variant_rows": {}, "notes": set(), "paths": {}})
         bucket["variant_rows"][subject] = bucket["variant_rows"].get(subject, 0) + 1
         bucket["notes"].add(source_path)
+        bucket["paths"].setdefault(subject, set()).add(source_path)
     groups = []
     for norm, bucket in sorted(buckets.items()):
         if len(bucket["variant_rows"]) < 2:
             continue
         top = max(bucket["variant_rows"].values())
-        leaders = [s for s, n in bucket["variant_rows"].items() if n == top]
+        leaders = sorted(s for s, n in bucket["variant_rows"].items() if n == top)
+        if len(leaders) == 1 or norm in leaders:
+            name = leaders[0] if len(leaders) == 1 else norm
+        else:
+            name = next((s for s in leaders if " " not in s), leaders[0])
         groups.append(
             {
-                "subject": leaders[0] if len(leaders) == 1 else norm,
+                "subject": name,
                 "variants": sorted(bucket["variant_rows"]),
                 "rows": sum(bucket["variant_rows"].values()),
                 "notes": len(bucket["notes"]),
+                "change_rows": sum(bucket["variant_rows"].values()) - bucket["variant_rows"][name],
+                "change_notes": len(set().union(*(p for s, p in bucket["paths"].items() if s != name))),
             }
         )
     groups.sort(key=lambda g: -g["rows"])  # stable: buckets came in folded-name order

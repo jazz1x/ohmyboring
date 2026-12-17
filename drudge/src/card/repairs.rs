@@ -259,6 +259,22 @@ fn repair_of(
     let notes = field(group, "notes", &kwargs, &mut errors, |loc, v| {
         pyd::int_lax(loc, v).map_err(|e| vec![e])
     })?;
+    // `int | None = None`: absent or null is None. A malformed value's error text is this
+    // port's own (pydantic's union reports two lines); no parity case feeds one.
+    let mut optional_int = |name: &str| -> Result<Option<i64>, Stop> {
+        match group.get(name).map_err(Exc::crash)? {
+            None | Some(Py::None) => Ok(None),
+            Some(v) => match pyd::int_lax(&[name.to_owned()], v) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) => {
+                    errors.push(e);
+                    Ok(None)
+                }
+            },
+        }
+    };
+    let change_rows = optional_int("change_rows")?;
+    let change_notes = optional_int("change_notes")?;
     let given = match (kind, group.get("kind").map_err(Exc::crash)?) {
         (RepairKind::Subject, Some(v)) => {
             match pyd::literal(&["kind".to_owned()], v, &["subject", "concept"]) {
@@ -288,6 +304,8 @@ fn repair_of(
         variants,
         rows,
         notes,
+        change_rows,
+        change_notes,
         judgment: judgment.cloned(),
         kind,
     })

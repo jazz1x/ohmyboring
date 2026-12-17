@@ -86,7 +86,8 @@ class SplitSubjectsIgnoreSuperseded(unittest.TestCase):
 
         subjects = [g["subject"] for g in door._group_split_subjects(door._fetch_split_subject_rows())]
 
-        self.assertEqual(subjects, [door._canon_py("Live One")])
+        # a tie that does not include the folded name: the one without a space (a spelling someone wrote)
+        self.assertEqual(subjects, ["live_one"])
 
     def test_merge_of_mixed_group_leaves_superseded_row(self) -> None:
         self._claim("Baz Qux", "n3.md", superseded=False)

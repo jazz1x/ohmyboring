@@ -561,6 +561,10 @@ class Repair(BaseModel):
     variants: list[str] = Field(min_length=2)
     rows: int
     notes: int
+    #: What the merge changes: the rows (and their notes) NOT already spelled as `subject`. An
+    #: older engine does not send them; the card then says no count rather than the total.
+    change_rows: int | None = None
+    change_notes: int | None = None
     judgment: RepairJudgment | None = None
     #: "concept" rows come from GET /repairs/concept-variants: `subject` is the canonical's
     #: label, `variants` every member's label (canonical first), `canonical` the key the merge

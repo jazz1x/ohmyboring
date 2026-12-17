@@ -1990,8 +1990,29 @@ class SplitSubjectsGroupOrderTests(unittest.TestCase):
         # C-CARD-POLISH1 W7: the most-used raw spelling, not the folded name; a tie keeps the folded name.
         rows = [("Claude_MD", "a"), ("Claude_MD", "b"), ("Claude_MD", "c"), ("claude md", "d")]
         self.assertEqual(door._group_split_subjects(rows)[0]["subject"], "Claude_MD")
-        tied = [("Claude_MD", "a"), ("claude md", "b")]
+        # a tie: the folded name only when it is one of the leaders
+        tied = [("claude-md", "a"), ("claude md", "b"), ("Claude_MD", "c")]
         self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude-md")
+        # otherwise a spelling somebody writes: no space first, then the smallest by code point
+        tied = [("Claude_MD", "a"), ("claude md", "b")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "Claude_MD")
+        tied = [("sonnet 4.5", "a"), ("sonnet.4.5", "b"), ("sonnet_4_5", "c")]
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "sonnet.4.5")
+        tied = [("x y", "a"), ("x  y", "b")]  # every spelling has a space: the smallest
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "x  y")
+
+    def test_the_changing_counts_leave_out_what_is_already_the_name(self):
+        rows = [
+            ("claude.md", "n1"),
+            ("claude.md", "n2"),
+            ("claude.md", "n3"),
+            ("claude-md", "n3"),
+            ("claude md", "n4"),
+            ("claude md", "n4"),
+        ]
+        group = door._group_split_subjects(rows)[0]
+        self.assertEqual((group["subject"], group["rows"], group["notes"]), ("claude.md", 6, 4))
+        self.assertEqual((group["change_rows"], group["change_notes"]), (3, 2))
 
     def test_the_remaining_count_folds_the_groups_name(self):
         rows = [("Claude_MD", "a"), ("claude md", "b"), ("other", "c")]
@@ -2015,7 +2036,7 @@ class SplitSubjectsGroupOrderTests(unittest.TestCase):
         self.assertEqual(door._count_variants(rows, "claude.md"), 3)
         self.assertEqual(door._count_variants([("claude.md", "a")], "claude.md"), 1)
         tied = [("claude.md", "a"), ("claude md", "b")]
-        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude-md")
+        self.assertEqual(door._group_split_subjects(tied)[0]["subject"], "claude.md")
         self.assertEqual(door._group_split_subjects([("claude.md", "a"), ("claude.md", "b")]), [])
         self.assertEqual(door._canon_py("claude.md"), "claude.md", "the claim slot's canon keeps its dot")
 
@@ -2342,11 +2363,13 @@ class SplitSubjectsPostRouteTests(unittest.TestCase):
         status, _, _ = self._post("claude md")  # any other spelling names nothing
         self.assertEqual(status, 404)
 
-        self._before_rows = [("claude.md", "/a.md"), ("claude md", "/b.md")]  # a tie: the group key
+        # a tie where the folded name is nobody's spelling: merged into the dotted one; the
+        # folded name (an old button, a hold) still finds the group
+        self._before_rows = [("claude.md", "/a.md"), ("claude md", "/b.md")]
         self._fetch_calls = 0
         status, _, _ = self._post("claude-md")
         self.assertEqual(status, 202)
-        self.assertEqual(self.touched["alias"], ("claude-md", "claude-md"))
+        self.assertEqual(self.touched["alias"], ("claude-md", "claude.md"))
 
     def test_the_card_row_rides_to_the_reread_and_a_malformed_one_is_a_400(self):
         row = {"channel": "C1", "card_ts": "1.0", "idx": 2}

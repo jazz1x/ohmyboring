@@ -19,7 +19,6 @@ import card_view as cv  # noqa: E402
 
 from ohmyboring.config import ObsidianLink  # noqa: E402
 from ohmyboring.i18n import card as card_i18n  # noqa: E402
-from ohmyboring.i18n import josa  # noqa: E402
 
 # The happy path's candidate order is: f64_risk (priority) → wiki-0536 → wiki-0576 →
 # essential_mode → draft_wiring (recurrence sources are sorted, so 0536 precedes 0576).
@@ -266,45 +265,40 @@ class CardI18nTests(unittest.TestCase):
         self.assertIsNotNone(_HANGUL.search("今日の提案 오늘"))
 
 
-class JosaTests(unittest.TestCase):
-    """The particle after a quoted name follows the name's last sound (mirrored in josa.rs)."""
+class RepairRowWordsTests(unittest.TestCase):
+    """The repair row says 「`변종` → `대표`」 with no particle after a name: English names are read
+    by letter name and a particle rule gets them wrong (「oh-my-boring 로」)."""
 
-    def test_hangul_by_batchim(self):
-        self.assertEqual(josa.particle("배포 점검", "ira"), "이라고")
-        self.assertEqual(josa.particle("릴리스", "ira"), "라고")
-        self.assertEqual(josa.particle("배포점", "euro"), "으로")
-        self.assertEqual(josa.particle("릴리스", "euro"), "로")
+    @staticmethod
+    def _body(repair: cc.Repair) -> str:
+        return cv._repair_section_block(repair, card_i18n.STRINGS["ko"])["text"]["text"]
 
-    def test_rieul_takes_ro_but_still_has_a_batchim_elsewhere(self):
-        self.assertEqual(josa.particle("서울", "euro"), "로")
-        self.assertEqual(josa.particle("서울", "ira"), "이라고")
-        self.assertEqual(josa.particle("서울", "eul"), "을")
+    def test_the_spelling_row_counts_only_what_changes(self):
+        repair = cc.Repair(
+            subject="claude.md",
+            variants=["claude md", "claude-md", "claude.md"],
+            rows=158,
+            notes=40,
+            change_rows=2,
+            change_notes=2,
+        )
+        self.assertEqual(
+            self._body(repair), "`claude md`, `claude-md` → `claude.md`\n기록 2건(노트 2개)의 철자를 바꿉니다"
+        )
 
-    def test_english_by_letter_name_and_digits_by_korean_reading(self):
-        self.assertEqual(josa.particle("deploy", "euro"), "로")
-        self.assertEqual(josa.particle("claude.md", "euro"), "로")
-        self.assertEqual(josa.particle("kubectl", "euro"), "로")
-        self.assertEqual(josa.particle("main-n", "eun"), "은")
-        self.assertEqual(josa.particle("v2", "i"), "가")
-        self.assertEqual(josa.particle("v3", "i"), "이")
-        self.assertEqual(josa.particle("v6", "euro"), "으로")
-        self.assertEqual(josa.particle("v7", "euro"), "로")
+    def test_an_older_engine_without_the_counts_says_no_count(self):
+        repair = cc.Repair(subject="oh-my-boring", variants=["Oh My Boring", "oh-my-boring"], rows=9, notes=3)
+        self.assertEqual(self._body(repair), "`Oh My Boring` → `oh-my-boring`\n철자를 바꿉니다")
 
-    def test_marks_are_skipped_and_nothing_readable_takes_the_vowel_form(self):
-        self.assertEqual(josa.particle("점검)", "eul"), "을")
-        self.assertEqual(josa.particle("", "eun"), "는")
-        self.assertEqual(josa.particle("!!", "i"), "가")
+    def test_the_concept_row_has_no_particle_either(self):
+        repair = cc.Repair(subject="c", variants=["c", "a", "b"], rows=0, notes=7, kind="concept")
+        self.assertEqual(self._body(repair), "`a`, `b` → `c`\n끝만 다른 개념 이름을 합칩니다 (노트 7개)")
 
-    def test_the_repair_card_uses_it(self):
-        def body(subject: str, variant: str) -> str:
-            repair = cc.Repair(subject=subject, variants=[variant, subject], rows=3, notes=1)
-            return cv._repair_section_block(repair, card_i18n.STRINGS["ko"])["text"]["text"]
-
-        self.assertIn("`배포 점검` 이라고 적힌", body("배포점", "배포 점검"))
-        self.assertIn("철자를 `배포점` 으로 통일", body("배포점", "배포 점검"))
-        self.assertIn("철자를 `deploy` 로 통일", body("deploy", "Deploy"))
-        self.assertIn("`claude.md` 로 통일", body("claude.md", "claude md"))
-        self.assertIn("`v6` 으로 통일", body("v6", "V-6"))
+    def test_no_row_text_carries_a_particle_after_a_name(self):
+        for lang, strings in card_i18n.STRINGS.items():
+            for key in ("repair_body", "repair_body_nocount", "repair_body_concept"):
+                self.assertNotIn("{subject_", strings[key], (lang, key))
+                self.assertNotIn("{variant_", strings[key], (lang, key))
 
 
 class QuoteShownTests(unittest.TestCase):
@@ -541,6 +535,8 @@ class CardV2ShapeTests(unittest.TestCase):
             variants=["foodspring front", "foodspring-front"],
             rows=3218,
             notes=212,
+            change_rows=1100,
+            change_notes=70,
         )
         proposal = self._proposal()
         blocks = cv.build_blocks([proposal], repairs=[repair], repairs_total_groups=1, lang="ko")
@@ -556,10 +552,10 @@ class CardV2ShapeTests(unittest.TestCase):
         # is the plain before→after sentence (no separate bold title)
         repair_tag = next(b for b in blocks if b["type"] == "context" and "🧩" in _blocks_text([b]))
         self.assertEqual(repair_tag["elements"][0]["text"], "🧩 *이름 맞추기* · `foodspring-front` · 1/1")
-        repair_section = next(b for b in blocks if b["type"] == "section" and "3,218" in _blocks_text([b]))
+        repair_section = next(b for b in blocks if b["type"] == "section" and "1,100" in _blocks_text([b]))
         self.assertEqual(
             repair_section["text"]["text"],
-            "`foodspring front` 라고 적힌 기록 3,218건(노트 212개)의\n철자를 `foodspring-front` 로 통일합니다",
+            "`foodspring front` → `foodspring-front`\n기록 1,100건(노트 70개)의 철자를 바꿉니다",
         )
         repair_action_row = next(b for b in blocks if b["type"] == "actions")
         self.assertEqual(

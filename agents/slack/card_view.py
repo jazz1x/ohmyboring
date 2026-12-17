@@ -82,7 +82,6 @@ from card_types import (  # noqa: E402
 
 from ohmyboring.config import FileLink, NoteLink, ObsidianLink  # noqa: E402
 from ohmyboring.i18n import card as card_i18n  # noqa: E402
-from ohmyboring.i18n import josa  # noqa: E402
 
 #: Language-independent register glyphs — the words come from card_i18n.REGISTER_LABELS.
 REGISTER_ICONS: dict[str, str] = {
@@ -496,25 +495,23 @@ def _repair_tag_block(idx: int, total: int, repair: Repair, strings: dict[str, s
 def _repair_section_block(repair: Repair, strings: dict[str, str]) -> dict:
     if repair.kind == "concept":
         # variants[0] is the canonical itself; the names that change are the rest
-        variant = "`, `".join(repair.variants[1:])
         body = strings["repair_body_concept"].format(
-            variant=variant,
-            variant_eul=josa.particle(variant, "eul"),
-            notes=repair.notes,
-            subject=repair.subject,
-            subject_euro=josa.particle(repair.subject, "euro"),
+            variant="`, `".join(repair.variants[1:]), notes=repair.notes, subject=repair.subject
         )
         return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
-    # the spelling the group is merged INTO is never the one shown as the spelling that changes
-    variant = next((v for v in repair.variants if v != repair.subject), repair.variants[0])
-    body = strings["repair_body"].format(
-        variant=variant,
-        variant_ira=josa.particle(variant, "ira"),
-        rows=f"{repair.rows:,}",
-        notes=repair.notes,
-        subject=repair.subject,
-        subject_euro=josa.particle(repair.subject, "euro"),
-    )
+    # the spelling the group is merged INTO is never listed as one that changes
+    changing = [v for v in repair.variants if v != repair.subject] or repair.variants[:1]
+    variant = "`, `".join(changing)
+    if repair.change_rows is None or repair.change_notes is None:
+        # an older engine: it never sent what changes, and the total would count rows that stay
+        body = strings["repair_body_nocount"].format(variant=variant, subject=repair.subject)
+    else:
+        body = strings["repair_body"].format(
+            variant=variant,
+            rows=f"{repair.change_rows:,}",
+            notes=repair.change_notes,
+            subject=repair.subject,
+        )
     return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
 
 

@@ -6,7 +6,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit1",
@@ -15,7 +15,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2}],\"total_groups\":5}"
 ],
 [
 "get_limit2",
@@ -24,7 +24,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2}],\"total_groups\":5}"
 ],
 [
 "get_limit50",
@@ -33,7 +33,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2},{\"subject\":\"zeta\",\"variants\":[\"Zeta\",\"zeta\"],\"rows\":2,\"notes\":2},{\"subject\":\"éclair\",\"variants\":[\"Éclair\",\"éclair\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1},{\"subject\":\"zeta\",\"variants\":[\"Zeta\",\"zeta\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1},{\"subject\":\"éclair\",\"variants\":[\"Éclair\",\"éclair\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit51",
@@ -60,7 +60,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit_plus",
@@ -69,7 +69,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit_plusraw",
@@ -78,7 +78,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit_arab",
@@ -87,7 +87,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit_us",
@@ -96,7 +96,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2},{\"subject\":\"zeta\",\"variants\":[\"Zeta\",\"zeta\"],\"rows\":2,\"notes\":2},{\"subject\":\"éclair\",\"variants\":[\"Éclair\",\"éclair\"],\"rows\":2,\"notes\":2}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2},{\"subject\":\"mid\",\"variants\":[\"Mid\",\"mid\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1},{\"subject\":\"zeta\",\"variants\":[\"Zeta\",\"zeta\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1},{\"subject\":\"éclair\",\"variants\":[\"Éclair\",\"éclair\"],\"rows\":2,\"notes\":2,\"change_rows\":1,\"change_notes\":1}],\"total_groups\":5}"
 ],
 [
 "get_limit_empty",
@@ -123,7 +123,7 @@
 "",
 {},
 200,
-"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3}],\"total_groups\":5}"
+"{\"groups\":[{\"subject\":\"foo-bar\",\"variants\":[\"Foo Bar\",\"foo-bar\",\"foo_bar\"],\"rows\":5,\"notes\":3,\"change_rows\":3,\"change_notes\":2},{\"subject\":\"한-글\",\"variants\":[\"한 글\",\"한-글\",\"한_글\"],\"rows\":3,\"notes\":3,\"change_rows\":2,\"change_notes\":2}],\"total_groups\":5}"
 ],
 [
 "get_limit_neg",
