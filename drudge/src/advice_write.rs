@@ -289,6 +289,9 @@ fn unread<'a>(hits: &'a [Py], read: &[(String, String)]) -> Result<Vec<&'a Py>, 
 
 struct Advise {
     proposals: Vec<Proposal>,
+    /// `advice_records`: per (project, subject) what advise's prompt showed of the hits, in the
+    /// order proposals were made — a later one with the same key wins, as a dict's would.
+    records: Vec<((String, String), Vec<String>)>,
     stats: Stats,
     candidates: usize,
 }
@@ -382,6 +385,7 @@ async fn advise(
 ) -> Result<Advise, Stop> {
     let candidates = merge_candidates(all, priority);
     let mut proposals: Vec<Proposal> = Vec::new();
+    let mut records: Vec<((String, String), Vec<String>)> = Vec::new();
     let mut stats = Stats::default();
     let resting = resting_notes(history, run.clock.now())?;
     let mut warned_empty_vault = false;
@@ -441,6 +445,10 @@ async fn advise(
                         .map(|e| pyd::render("Proposal", &[e]));
                     return Err(Stop::Refused(e.unwrap_or_default()));
                 }
+                records.push((
+                    (project.clone(), subject.clone()),
+                    prompt::hit_records(&hits).map_err(Exc::crash)?,
+                ));
                 proposals.push(Proposal {
                     subject: subject.clone(),
                     note: String::new(),
@@ -460,6 +468,7 @@ async fn advise(
     stats.ungrounded = stats.ungrounded_reasons.len();
     Ok(Advise {
         proposals,
+        records,
         stats,
         candidates: candidates.len(),
     })
@@ -507,7 +516,15 @@ async fn store(
     let day = day_kst(run.clock.now());
     let mut revisions = Vec::new();
     for (rank, proposal) in resolution.kept.iter().enumerate() {
-        let revised = revise(proposal, run.model, run.lang).await?;
+        let records: &[String] = advised
+            .records
+            .iter()
+            .rev()
+            .find(|((project, subject), _)| {
+                *project == proposal.project && *subject == proposal.subject
+            })
+            .map_or(&[], |(_, shown)| shown.as_slice());
+        let revised = revise(proposal, run.model, run.lang, records).await?;
         revisions.push(revised.revise);
         let fields = written_fields(&revised.proposal, &day, &stamp, rank, revised.revise);
         record(run, EVENT, &fields, out).await?;

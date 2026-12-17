@@ -1250,6 +1250,24 @@ fn advise_scenes() -> Vec<Case> {
             |_| {},
         ),
         says(
+            "two-grounded-evidence-items-ride-in-order-in-the-rewrite-prompt",
+            &[
+                json!({"result": {"kind": "proposal",
+                    "bottleneck": "배포 전에 점검표를 훑지 않아 같은 사고가 반복된다",
+                    "advice": "오늘 배포 전에 점검표를 한 번 소리 내어 읽는다",
+                    "evidence": [{"note": NOTE_A, "quote": QUOTE_A},
+                                 {"note": NOTE_B, "quote": QUOTE_B}]}})
+                .to_string(),
+                clean_revision(),
+            ],
+            |c| {
+                c.searches = vec![(
+                    SUBJECT_A.to_owned(),
+                    vec![hit_a(), hit(NOTE_B, QUOTE_B)],
+                )];
+            },
+        ),
+        says(
             "hit-superseded-by-is-carried-into-the-evidence",
             &[std_proposal(), clean_revision()],
             |c| {
@@ -1260,7 +1278,31 @@ fn advise_scenes() -> Vec<Case> {
                 c.searches = vec![(SUBJECT_A.to_owned(), vec![h])];
             },
         ),
-        says("search-hit-with-an-unreadable-note-warns-once", &[not_worth("x"), not_worth("y")], |c| {
+        says(
+            "hit-body-over-600-chars-is-cut-in-the-rewrite-prompt",
+            &[std_proposal(), clean_revision()],
+            |c| {
+                let mut h = hit_a();
+                h["snippet"] = json!(format!("{QUOTE_A}{}", "가".repeat(700)));
+                c.searches = vec![(SUBJECT_A.to_owned(), vec![h])];
+            },
+        ),
+        says(
+            "four-hits-only-three-records-reach-the-rewrite",
+            &[std_proposal(), clean_revision()],
+            |c| {
+                c.searches = vec![(
+                    SUBJECT_A.to_owned(),
+                    vec![
+                        hit_a(),
+                        hit("/vault/wiki/four-2.md", "둘째 기록 본문"),
+                        hit("/vault/wiki/four-3.md", "셋째 기록 본문"),
+                        hit("/vault/wiki/four-4.md", "넷째 기록 본문"),
+                    ],
+                )];
+            },
+        ),
+        says("search-hit-with-an-unreadable-note-warns-once",&[not_worth("x"), not_worth("y")], |c| {
             c.registers = vec![(
                 "alpha",
                 "risks",
