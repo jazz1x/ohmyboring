@@ -10,7 +10,7 @@
 //! tokens), and a one-line heading body is rewritten as prose on every path (not only for chunks).
 
 use super::budget;
-use super::chunks::{self, coverage_line};
+use super::chunks::{self, body_has_content, coverage_line};
 use super::door::{self, SessionRef};
 use super::model::{Model, Settings};
 use super::note::{Note, has_hangul, prepare_note, without_collapsing_heading};
@@ -436,7 +436,9 @@ impl Run<'_> {
                         skipped += 1;
                         continue;
                     }
-                    prepare_note(p, &self.lang, self.out)?
+                    // Headings with nothing under them are no answer: Python's `merge` turned
+                    // them into prose and counted the chunk as covered.
+                    prepare_note(p, &self.lang, self.out)?.filter(|n| body_has_content(&n.body))
                 }
                 _ => None,
             };

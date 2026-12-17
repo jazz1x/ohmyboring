@@ -2,7 +2,7 @@
 //! list lengths capped, claim kinds normalized. The shapes Python raises on (a title that is not
 //! text, a `tags` that is a number) are [`Crash`]es here too.
 
-use super::chunks::as_prose;
+use super::chunks::{as_prose, heading_text_is_content};
 use super::resolution::{ALLOWED_CLAIM_KINDS, body_survives_storage_normalize};
 use crate::hook::pyfmt::{J, py_repr_value, py_type_name, splitlines, strip, truthy};
 use crate::hook::{Crash, Outcome};
@@ -303,9 +303,13 @@ pub fn prepare_note(
 
 /// `body:storage-normalize-empty` — a one-line body that is a heading collapses to nothing at
 /// storage. Python fixes that only for the chunked path (`chunks._as_prose`); the one-shot and
-/// repair paths take the same fix here.
+/// repair paths take the same fix here, but only where the line is the content
+/// ([`heading_text_is_content`]). Headings with nothing under them stay as they are, so the
+/// verifier still sends them to repair.
 pub fn without_collapsing_heading(mut note: Note) -> Result<Note, Crash> {
-    note.body = as_prose(&note.body)?;
+    if heading_text_is_content(&note.body) {
+        note.body = as_prose(&note.body)?;
+    }
     Ok(note)
 }
 

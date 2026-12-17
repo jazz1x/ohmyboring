@@ -5,7 +5,7 @@ use super::note::{Claim, Note};
 use super::resolution::body_survives_storage_normalize;
 use super::text::PyRegex;
 use crate::hook::Crash;
-use crate::hook::pyfmt::strip;
+use crate::hook::pyfmt::{splitlines, strip};
 use std::sync::LazyLock;
 
 /// A turn opens a line with one of these.
@@ -116,6 +116,25 @@ fn union<'a>(
     out
 }
 
+/// The one boundary for heading text: it counts as the note's content only when the body is a single
+/// line that storage would empty (`## 결과 모두 통과`, where the model put its sentence after the
+/// marks). Several headings with nothing under them are a note with no content, not a sentence.
+#[must_use]
+pub fn heading_text_is_content(body: &str) -> bool {
+    !body_survives_storage_normalize(body)
+        && splitlines(body)
+            .iter()
+            .filter(|l| !strip(l).is_empty())
+            .count()
+            == 1
+}
+
+/// A body storage keeps, or one whose single heading line is the content.
+#[must_use]
+pub fn body_has_content(body: &str) -> bool {
+    body_survives_storage_normalize(body) || heading_text_is_content(body)
+}
+
 /// A one-line body is a heading with nothing under it once it ends a note, and storage deletes it.
 /// Such a body only gets its heading marks turned into paragraph breaks.
 pub fn as_prose(body: &str) -> Result<String, Crash> {
@@ -164,6 +183,25 @@ pub fn merge(parts: &[(usize, Note)], total: usize) -> Result<Note, Crash> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heading_text_is_content_only_for_one_line() {
+        // the declared correction: one line, a sentence after the marks
+        assert!(heading_text_is_content("## 결과 모두 통과"));
+        assert!(heading_text_is_content("\n## 결과 모두 통과\n\n"));
+        // several headings, nothing under them: no content
+        assert!(!heading_text_is_content("## 배경\n## 결정\n## 결과"));
+        assert!(!heading_text_is_content("## 결과\n\n## 남은 일"));
+        // a body storage keeps needs no correction
+        assert!(!heading_text_is_content(
+            "## 배경\n실제 내용이 있다\n## 남은 일"
+        ));
+        assert!(!heading_text_is_content("plain"));
+        // what a chunk may carry
+        assert!(body_has_content("## 결과 모두 통과"));
+        assert!(body_has_content("## 배경\n실제 내용이 있다"));
+        assert!(!body_has_content("## 배경\n## 결정"));
+    }
 
     #[test]
     fn the_inline_heading_pattern_compiles() {

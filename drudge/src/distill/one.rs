@@ -17,9 +17,14 @@ fn refuse(mut out: Outcome, why: &str) -> Outcome {
 /// exits 1 only for a failed try (a deferred one is not a failure: the item waits).
 pub async fn run(env: &Env, file: &Path) -> Outcome {
     let mut out = Outcome::default();
-    let text = match std::fs::read(file) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
         Err(e) => return refuse(out, &format!("cannot read {}: {e}", file.display())),
+    };
+    // `json.load(open(path, encoding="utf-8"))` raises on bad bytes, which makes the item unreadable;
+    // replacing them would distill a text nobody wrote.
+    let Ok(text) = String::from_utf8(bytes) else {
+        return refuse(out, &format!("{} is not UTF-8", file.display()));
     };
     let Some(item) = parse_item(&text) else {
         return refuse(out, &format!("{} is not a queue item", file.display()));
@@ -33,7 +38,8 @@ pub async fn run(env: &Env, file: &Path) -> Outcome {
         until: item.until,
     };
     let result = match budget::drain_reason(env, &mut out).await {
-        Err(crash) => DistillResult::Failed(crash.0),
+        // a budget that cannot be read spends no try: the item waits
+        Err(crash) => DistillResult::Deferred(format!("daily budget unmeasured: {}", crash.0)),
         Ok(Some(reason)) => DistillResult::Deferred(reason),
         Ok(None) => distill_session(env, session, &mut out).await,
     };

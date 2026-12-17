@@ -89,6 +89,15 @@ fn rewrite_no_list() -> String {
     json!({"body": body}).to_string()
 }
 
+fn headings_note_of(body: &str) -> String {
+    json!({"title": "수집 정리", "body": body, "tags": ["omb"], "claims": claims()}).to_string()
+}
+
+/// Sound claims, a body that is only headings.
+fn headings_note() -> String {
+    headings_note_of("## 배경 / 문제\n## 결정\n## 근거\n## 결과\n## 남은 일")
+}
+
 fn skip() -> String {
     json!({"skip": true}).to_string()
 }
@@ -475,6 +484,55 @@ fn flows() -> Vec<Flow> {
             "empty-answer-object",
             "ends-early",
             model(&["{}".to_owned()]),
+            door(remembered()),
+        ),
+        // ───────── headings with nothing under them are not a note
+        flow(
+            "headings-only-several",
+            "headings",
+            model(&[headings_note(), headings_note()]),
+            door(remembered()),
+        ),
+        flow(
+            "headings-only-repair-empty",
+            "headings",
+            model(&[headings_note(), "{}".to_owned()]),
+            door(remembered()),
+        ),
+        flow(
+            "headings-only-repair-no-answer",
+            "headings",
+            model(&[headings_note(), "nope".to_owned()]),
+            door(remembered()),
+        ),
+        flow(
+            "headings-only-repair-fixes",
+            "headings",
+            model(&[headings_note(), good()]),
+            door(remembered()),
+        ),
+        flow(
+            "headings-two-lines",
+            "headings",
+            model(&[headings_note_of("## 결과\n## 남은 일"), good()]),
+            door(remembered()),
+        ),
+        flow(
+            "heading-plus-prose",
+            "headings",
+            model(&[
+                headings_note_of("## 배경\n실제 내용이 있다\n## 남은 일"),
+                good(),
+            ]),
+            door(remembered()),
+        ),
+        flow(
+            "heading-plus-prose-twice",
+            "headings",
+            model(&[
+                headings_note_of("## 배경\n실제 내용이 있다\n## 남은 일"),
+                headings_note_of("## 배경\n실제 내용이 있다"),
+            ]),
             door(remembered()),
         ),
         // ───────── the door's answers
@@ -1245,12 +1303,7 @@ fn is_known_difference(f: &Flow, py: &Ran, rs: &Ran) -> bool {
     assert_eq!(extra["verifier_status"], "skipped", "{}", f.name);
     assert_eq!(extra["remember_status"], "skipped", "{}", f.name);
     assert_eq!(extra["workflow_node"], "skipped", "{}", f.name);
-    let known = [
-        "draft_unusable",
-        "note_unusable",
-        "budget_stopped",
-        "run_crashed",
-    ];
+    let known = drudge::distill::resolution_event::UNFINISHED_REASONS;
     assert!(
         known.contains(&extra["reason"].as_str().unwrap_or("")),
         "{}: reason {}",
@@ -1395,6 +1448,78 @@ pub fn leak_scenes() {
         names.len(),
         names.len(),
         reasons.join(", ")
+    );
+}
+
+/// A reply with no `usage`: Python's run fails (`resp.usage.input_tokens`), so Rust fails it too
+/// rather than book the call as free.
+pub fn no_usage_scene() {
+    python_ready();
+    let mut m = message(&good(), IN, OUT);
+    m.as_object_mut().unwrap().remove("usage");
+    let f = flow("no-usage", "faults", vec![ok(&m)], vec![remembered()]);
+    let tmp = tempfile::tempdir().unwrap();
+    let py = run_python(&f, &tmp.path().join("py"));
+    let rs = run_rust(&f, &tmp.path().join("rs"));
+    for (side, r) in [("python", &py), ("rust", &rs)] {
+        assert_eq!(r.ended["status"], "failed", "{side}: {:?}", r.ended);
+        assert!(
+            r.ended["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("AttributeError"),
+            "{side}: {:?}",
+            r.ended
+        );
+        assert!(r.door.is_empty(), "{side}: nothing is remembered");
+    }
+    let extra = rs.spool.last().expect("rust leaves a row");
+    assert_eq!(extra["reason"], "run_crashed");
+    assert_eq!(extra["llm_calls"], 1);
+}
+
+fn remembered_body(r: &Ran) -> String {
+    r.door[0].body["params"]["arguments"]["body"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Python fault 3: a chunk whose body is only headings. `merge` turns it into prose and the note
+/// reads as covering that chunk; Rust counts the chunk as unanswered and says so.
+pub fn chunk_heading_scene() {
+    python_ready();
+    let n = |t: &str| note(t, &rich_body(EVIDENCE));
+    let answers = vec![
+        reply(&headings_note()),
+        reply(&n("second")),
+        reply(&n("third")),
+    ];
+    let f = flow("chunk-headings-only", "faults", answers, vec![remembered()])
+        .text(&turns(6))
+        .env("DISTILL_CLAMP", "260");
+    let tmp = tempfile::tempdir().unwrap();
+    let py = run_python(&f, &tmp.path().join("py"));
+    let rs = run_rust(&f, &tmp.path().join("rs"));
+    let (py_body, rs_body) = (remembered_body(&py), remembered_body(&rs));
+    assert!(
+        py_body.contains("**[조각 1/3] 수집 정리**\n\n배경 / 문제"),
+        "python takes the headings as chunk 1: {py_body}"
+    );
+    assert!(
+        !py_body.contains("만 증류함"),
+        "python says nothing is missing"
+    );
+    assert!(
+        rs_body.contains("조각 2/3 만 증류함 — 모델 답 없음(조각 1)"),
+        "rust: {rs_body}"
+    );
+    assert!(
+        !rs_body.contains("배경 / 문제"),
+        "rust leaves the headings out"
+    );
+    eprintln!(
+        "chunk heading scene: python covers chunk 1 with its headings; rust reports it unanswered"
     );
 }
 

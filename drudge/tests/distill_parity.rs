@@ -35,8 +35,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[path = "distill_parity/flow_scenes.rs"]
 mod flow_scenes;
+#[path = "distill_parity/one_scenes.rs"]
+mod one_scenes;
 #[path = "distill_parity/pure_scenes.rs"]
 mod pure_scenes;
+
+#[test]
+fn distill_one_reads_the_budget_first_and_refuses_what_is_not_an_item() {
+    one_scenes::one_scenes();
+}
 
 #[test]
 fn flow_scenes_match_the_python_worker() {
@@ -51,6 +58,16 @@ fn a_run_that_spent_tokens_always_leaves_a_row_that_counts() {
 #[test]
 fn a_one_line_heading_body_is_not_sent_to_repair_as_empty() {
     flow_scenes::heading_scene();
+}
+
+#[test]
+fn a_reply_with_no_usage_fails_the_run_in_both() {
+    flow_scenes::no_usage_scene();
+}
+
+#[test]
+fn a_chunk_of_headings_only_is_not_counted_as_covered() {
+    flow_scenes::chunk_heading_scene();
 }
 
 #[test]
