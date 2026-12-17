@@ -153,15 +153,30 @@ pub fn from_iso(s: &str) -> Result<Moment, String> {
 /// `datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(KST).date()`. A reading without
 /// an offset is the machine's own time, as `astimezone` takes it. `Err` is the `ValueError` text.
 pub fn kst_date(at: &str) -> Result<NaiveDate, String> {
-    let utc = match from_iso(&at.replace('Z', "+00:00"))? {
-        Moment::Aware(t) => t,
-        Moment::Naive(n) => n
+    let utc = utc_of(from_iso(&at.replace('Z', "+00:00"))?)?;
+    Ok((utc + chrono::Duration::hours(KST_HOURS)).date_naive())
+}
+
+/// `datetime.fromisoformat(at).astimezone(KST).strftime("%Y-%m-%d %H:%M")`: the minute a stored
+/// instant falls in on a Seoul clock. A reading without an offset is the machine's own time.
+pub fn kst_minute(at: &str) -> Result<String, String> {
+    let utc = utc_of(from_iso(at)?)?;
+    Ok((utc + chrono::Duration::hours(KST_HOURS))
+        .format("%Y-%m-%d %H:%M")
+        .to_string())
+}
+
+/// The instant a moment names; one without an offset is read in the machine's own zone, as
+/// `astimezone` does.
+fn utc_of(moment: Moment) -> Result<DateTime<Utc>, String> {
+    match moment {
+        Moment::Aware(t) => Ok(t),
+        Moment::Naive(n) => Ok(n
             .and_local_timezone(chrono::Local)
             .earliest()
             .ok_or_else(|| format!("no local time for {n}"))?
-            .with_timezone(&Utc),
-    };
-    Ok((utc + chrono::Duration::hours(KST_HOURS)).date_naive())
+            .with_timezone(&Utc)),
+    }
 }
 
 #[cfg(test)]

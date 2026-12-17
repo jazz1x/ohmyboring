@@ -105,7 +105,7 @@ fn trace_span(run_key: &str, component: &str, event: &str, status: &str) -> (J, 
 
 /// `datetime.isoformat()` of a UTC instant: the six fractional digits are left out when they are
 /// all zero, which only a pinned clock reaches.
-fn iso(now: DateTime<Utc>) -> String {
+pub(crate) fn iso(now: DateTime<Utc>) -> String {
     let form = if now.timestamp_subsec_micros() == 0 {
         SecondsFormat::Secs
     } else {
@@ -159,7 +159,7 @@ fn payload(
 
 /// [`payload`] for fields that keep the order their caller gave them, nested objects included
 /// (`from_value` sorts those). `run_id` / `session_id` are read as text, which is all a caller of
-/// this has ever put there.
+/// this has ever put there; a `session_id` names its `run_id` as it does in Python.
 fn payload_ordered(
     component: &str,
     event: &str,
@@ -167,19 +167,25 @@ fn payload_ordered(
     fields: &[(&str, J)],
     now: DateTime<Utc>,
 ) -> J {
-    let normalized: Vec<(&str, J)> = fields
+    let mut normalized: Vec<(&str, J)> = fields
         .iter()
         .filter(|(_, v)| !matches!(v, J::Null))
         .map(|(k, v)| (*k, v.clone()))
         .collect();
-    let text_of = |name: &str| {
-        normalized.iter().find_map(|(k, v)| match v {
+    let text_of = |name: &str, rows: &[(&str, J)]| {
+        rows.iter().find_map(|(k, v)| match v {
             J::Str(s) if *k == name && !s.is_empty() => Some(s.clone()),
             _ => None,
         })
     };
-    let run_key = text_of("run_id")
-        .or_else(|| text_of("session_id"))
+    // `if "run_id" not in normalized and normalized.get("session_id"): normalized["run_id"] = …`
+    if !normalized.iter().any(|(k, _)| *k == "run_id")
+        && let Some(session) = text_of("session_id", &normalized)
+    {
+        normalized.push(("run_id", J::Str(session)));
+    }
+    let run_key = text_of("run_id", &normalized)
+        .or_else(|| text_of("session_id", &normalized))
         .unwrap_or_default();
     build(component, event, status, &normalized, &run_key, now)
 }

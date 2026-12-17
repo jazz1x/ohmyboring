@@ -7,7 +7,6 @@
 //! (`card_runner.py`) moves over in S9-5.
 
 pub mod render;
-mod slack;
 pub mod trend;
 
 use crate::briefing::parse::{BriefDocument, parse_brief};
@@ -405,9 +404,9 @@ async fn run_graph(env: &Env, clock: Clock, now: &NaiveDateTime, diag: &mut Outc
         Built::NothingToSay => return Ending::NothingToSay,
         Built::Failed(reason) => return Ending::GenerationFailed(reason),
     };
-    let ts = match slack::post_payload(env, &payload).await {
+    let ts = match crate::slack::post_payload(env, &payload).await {
         Ok(ts) => ts,
-        Err(reason) => return Ending::PostFailed(one_line(&reason)),
+        Err(failed) => return Ending::PostFailed(one_line(&failed.text)),
     };
 
     // The card is out; a ledger row that cannot be written does not undo it.

@@ -651,6 +651,12 @@ fn scenes() -> Vec<Scene> {
             any,
         ),
         s(
+            "slack-answers-a-broken-object",
+            SOME_DAYS,
+            |c| c.slack = (200, b"{broken".to_vec()),
+            ((1, 1), (1, 1)),
+        ),
+        s(
             "slack-answers-a-list",
             SOME_DAYS,
             |c| c.slack = (200, b"[1]".to_vec()),

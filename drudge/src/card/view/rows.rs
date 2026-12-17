@@ -14,12 +14,15 @@ use crate::card::config::NoteLink;
 use crate::card::cross_check::Confirmation;
 use crate::card::door::quote_but;
 use crate::card::i18n::{Labels, Strings, fill};
+use crate::card::pytime::kst_minute;
 use crate::card::score::{AGREEMENT_FLOOR, MIN_COMPARED};
-use crate::card::types::{Proposal, Repair, RepairKind, Review, Score};
+use crate::card::types::{Pairs, Proposal, Repair, RepairKind, Review, Score};
 use crate::hook::pyfmt::{J, dumps_compact};
 
 /// Slack's own hard cap on a button `value`'s length.
 pub const VALUE_CHAR_LIMIT: usize = 2000;
+/// Longest a value shows in its card — the same field cap the kb conflict card keeps.
+const VALUE_CARD_CHARS: usize = 200;
 /// How much of a cited quote shows on the card.
 const EVIDENCE_QUOTE_CHARS: usize = 60;
 /// Evidence lines shown per proposal.
@@ -150,7 +153,10 @@ fn button_label(strings: &Strings, choice: &str) -> &'static str {
     }
 }
 
-fn advice_buttons(idx: i64, p: &Proposal, strings: &Strings) -> Result<Vec<J>, Stop> {
+/// Each button with the choice it stands for.
+type Tagged = Vec<(&'static str, J)>;
+
+fn advice_buttons(idx: i64, p: &Proposal, strings: &Strings) -> Result<Tagged, Stop> {
     let mut out = Vec::new();
     for choice in ["do", "defer", "drop"] {
         let value = button_value(&lane_data("advice", Vec::new(), Some(&p.note))?)?;
@@ -159,9 +165,157 @@ fn advice_buttons(idx: i64, p: &Proposal, strings: &Strings) -> Result<Vec<J>, S
         if let Some(style) = style_of(choice) {
             fields.push(("style".to_owned(), J::str(style)));
         }
-        out.push(J::Obj(fields));
+        out.push((choice, J::Obj(fields)));
     }
     Ok(out)
+}
+
+/// The buttons the two sides of a value carousel carry.
+#[derive(Default)]
+pub struct Cards {
+    new: Option<J>,
+    prior: Option<J>,
+}
+
+/// `button` with its label replaced, every other key where it was.
+fn relabel(button: J, label: &str) -> J {
+    let J::Obj(fields) = button else {
+        return button;
+    };
+    J::Obj(
+        fields
+            .into_iter()
+            .map(|(key, value)| match (key.as_str(), value) {
+                ("text", J::Obj(text)) => (
+                    key,
+                    J::Obj(
+                        text.into_iter()
+                            .map(|(k, v)| {
+                                if k == "text" {
+                                    (k, J::str(label))
+                                } else {
+                                    (k, v)
+                                }
+                            })
+                            .collect(),
+                    ),
+                ),
+                (_, value) => (key, value),
+            })
+            .collect(),
+    )
+}
+
+fn carousel_label(strings: &Strings, lane: &str, choice: &str) -> &'static str {
+    match (lane, choice) {
+        ("review", "do") => strings.carousel_review_do,
+        ("review", _) => strings.carousel_review_drop,
+        (_, "do") => strings.carousel_advice_do,
+        (_, _) => strings.carousel_advice_drop,
+    }
+}
+
+/// `_row_buttons`: a row that draws no carousel keeps every button in its actions block. On a
+/// carousel 채택/맞아요 rides the new value's card and 거절/아니에요 the prior's, relabeled; when the
+/// prior could not be read its card has no button and that choice is offered nowhere on the row.
+fn row_buttons(lane: &str, tagged: Tagged, pairs: &Pairs, strings: &Strings) -> (Cards, Vec<J>) {
+    if !pairs.draws_carousel() {
+        return (
+            Cards::default(),
+            tagged.into_iter().map(|(_, b)| b).collect(),
+        );
+    }
+    let mut cards = Cards::default();
+    let mut rest = Vec::new();
+    for (choice, button) in tagged {
+        if pairs.unread() && choice == "drop" {
+            continue;
+        }
+        let label = carousel_label(strings, lane, choice);
+        match choice {
+            "do" => cards.new = Some(relabel(button, label)),
+            "drop" => cards.prior = Some(relabel(button, label)),
+            _ => rest.push(button),
+        }
+    }
+    (cards, rest)
+}
+
+fn value_card(head: &str, value: &str, reference: &str, button: Option<J>) -> J {
+    let mut fields = vec![
+        ("type".to_owned(), J::str("card")),
+        ("title".to_owned(), mrkdwn(head)),
+        (
+            "body".to_owned(),
+            mrkdwn(&mrkdwn_plain(value, VALUE_CARD_CHARS)),
+        ),
+        ("subtext".to_owned(), mrkdwn(reference)),
+    ];
+    if let Some(button) = button {
+        fields.push(("actions".to_owned(), J::Arr(vec![button])));
+    }
+    J::Obj(fields)
+}
+
+/// `_value_blocks`: new | prior side by side when a pair has a sealed prior (the first such pair —
+/// the engine lists newest first), else the first pair's new value alone, else nothing. A prior
+/// that could not be read is its own card, never drawn as absent; the new value is unknown then,
+/// so the new card names the note being judged.
+fn value_blocks(
+    note: &str,
+    pairs: &Pairs,
+    strings: &Strings,
+    buttons: Cards,
+) -> Result<Vec<J>, Stop> {
+    let label = note_label(note);
+    let new_ref = fill(strings.value_new_ref, &[("note", &label)]);
+    let carousel =
+        |elements: Vec<J>| J::obj([("type", J::str("carousel")), ("elements", J::Arr(elements))]);
+    let found = match pairs {
+        Pairs::Unread => {
+            return Ok(vec![carousel(vec![
+                value_card(strings.value_new_head, &label, &new_ref, buttons.new),
+                value_card(strings.value_prior_head, strings.value_unread, "-", None),
+            ])]);
+        }
+        Pairs::Found(found) => found,
+    };
+    if let Some((pair, prior)) = found
+        .iter()
+        .find_map(|p| p.prior.as_ref().map(|prior| (p, prior)))
+    {
+        let sealed = kst_minute(&prior.superseded_at).map_err(Stop::Refused)?;
+        let prior_ref = fill(
+            strings.value_prior_ref,
+            &[("note", &note_label(&prior.note)), ("at", &sealed)],
+        );
+        return Ok(vec![carousel(vec![
+            value_card(strings.value_new_head, &pair.value, &new_ref, buttons.new),
+            value_card(
+                strings.value_prior_head,
+                &prior.value,
+                &prior_ref,
+                buttons.prior,
+            ),
+        ])]);
+    }
+    Ok(match found.first() {
+        Some(first) => {
+            let text = [
+                strings.value_new_head,
+                &mrkdwn_plain(&first.value, VALUE_CARD_CHARS),
+                &new_ref,
+            ]
+            .join("\n");
+            vec![section(&text)]
+        }
+        None => Vec::new(),
+    })
+}
+
+/// How many blocks a row's value look takes.
+pub fn value_block_count(note: &str, pairs: &Pairs, strings: &Strings) -> Result<usize, Stop> {
+    Ok(value_blocks(note, pairs, strings, Cards::default())?.len())
 }
 
 fn note_link_url(label: &str, link: &NoteLink) -> String {
@@ -264,16 +418,24 @@ pub fn proposal_row(
     total: usize,
     p: &Proposal,
     action_idx: i64,
+    pairs: &Pairs,
 ) -> Result<Vec<J>, Stop> {
     let links_text = note_links_text(&note_label(&p.note), ctx.links, ctx.strings);
-    let buttons = advice_buttons(action_idx, p, ctx.strings)?;
-    Ok(vec![
+    let (cards, rest) = row_buttons(
+        "advice",
+        advice_buttons(action_idx, p, ctx.strings)?,
+        pairs,
+        ctx.strings,
+    );
+    let mut row = vec![
         divider(),
         tag_block(idx, total, p, ctx, &links_text),
         section(&format!("*{}*\n{}", p.advice, p.bottleneck)),
-        quote_block(p, ctx.strings),
-        actions(buttons),
-    ])
+    ];
+    row.extend(value_blocks(&p.note, pairs, ctx.strings, cards)?);
+    row.push(quote_block(p, ctx.strings));
+    row.push(actions(rest));
+    Ok(row)
 }
 
 pub fn confirmation_block(c: &Confirmation, strings: &Strings) -> J {
@@ -523,8 +685,8 @@ pub fn advice_row_value(p: &Proposal) -> Result<J, Stop> {
     lane_data("advice", Vec::new(), Some(&p.note))
 }
 
-fn review_buttons(idx: i64, strings: &Strings) -> Vec<J> {
-    let mut out: Vec<J> = ["do", "drop", "delegate", "defer"]
+fn review_buttons(idx: i64, strings: &Strings) -> Tagged {
+    let mut out: Tagged = ["do", "drop", "delegate", "defer"]
         .into_iter()
         .map(|choice| {
             let label = match choice {
@@ -533,11 +695,17 @@ fn review_buttons(idx: i64, strings: &Strings) -> Vec<J> {
                 "delegate" => strings.review_button_delegate,
                 _ => strings.review_button_defer,
             };
-            bare_button(idx, choice, label)
+            (choice, bare_button(idx, choice, label))
         })
         .collect();
-    out.push(bare_button(idx, "comment", strings.review_button_comment));
-    out.push(bare_button(idx, "unclear", strings.button_unclear));
+    out.push((
+        "comment",
+        bare_button(idx, "comment", strings.review_button_comment),
+    ));
+    out.push((
+        "unclear",
+        bare_button(idx, "unclear", strings.button_unclear),
+    ));
     out
 }
 
@@ -571,14 +739,22 @@ pub fn review_row(
     text_max: usize,
     sample: bool,
     show_work: bool,
+    pairs: &Pairs,
 ) -> Result<Vec<J>, Stop> {
-    let tag = review_tag_block(r, ctx, text_max, show_work);
-    let last = if sample {
-        sample_actions(idx, r, ctx.strings)?
-    } else {
-        actions(review_buttons(idx, ctx.strings))
-    };
-    Ok(vec![divider(), tag, last])
+    let mut row = vec![divider(), review_tag_block(r, ctx, text_max, show_work)];
+    if sample {
+        row.push(sample_actions(idx, r, ctx.strings)?);
+        return Ok(row);
+    }
+    let (cards, rest) = row_buttons(
+        "review",
+        review_buttons(idx, ctx.strings),
+        pairs,
+        ctx.strings,
+    );
+    row.extend(value_blocks(&r.note, pairs, ctx.strings, cards)?);
+    row.push(actions(rest));
+    Ok(row)
 }
 
 /// Per row: does it say its work? A row of the same session(s) as the one before rides under
