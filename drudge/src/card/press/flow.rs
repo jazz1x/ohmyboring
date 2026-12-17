@@ -255,8 +255,34 @@ impl Handler<'_> {
                 card.card_ts, card.idx
             )),
             Ok(row) => {
+                let _held = self.card_lock(card.card_ts);
                 let current = self.current_blocks(card, snapshot).await;
                 self.put(card, &current, &row).await;
+            }
+        }
+    }
+
+    /// One card is read and written back by one press at a time: another row's press in another
+    /// process would otherwise read the card before this one's write and write it back without
+    /// this row's mark. The lock is held until the guard drops; a lock that cannot be taken is
+    /// logged and the press goes on without it (the card edit is not worth a dead press).
+    fn card_lock(&mut self, card_ts: &str) -> Option<File> {
+        let dir = self.state.join("cards");
+        let opened = std::fs::create_dir_all(&dir).and_then(|()| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(format!("card-{card_ts}.lock")))?;
+            file.lock()?;
+            Ok(file)
+        });
+        match opened {
+            Ok(file) => Some(file),
+            Err(e) => {
+                self.log(&format!("card {card_ts} lock not taken — {e}"));
+                None
             }
         }
     }
@@ -264,6 +290,7 @@ impl Handler<'_> {
     /// One outcome on one row of the card as Slack holds it now — the row keeps its buttons for a
     /// failure or a received comment.
     async fn show(&mut self, card: &Card<'_>, outcome: &Mark) {
+        let _held = self.card_lock(card.card_ts);
         let current = self.current_blocks(card, &[]).await;
         match row_progress(&current, card.idx, outcome, &self.lang) {
             Err(reason) => self.log(&format!(
@@ -444,6 +471,7 @@ impl Handler<'_> {
             card_ts: &press.card_ts,
             idx: 0,
         };
+        let _held = self.card_lock(card.card_ts);
         let current = self.current_blocks(&card, snapshot).await;
         let blocks = match more_progress(&current, &press.lane, outcome, &self.lang) {
             Ok(blocks) => blocks,
@@ -610,6 +638,26 @@ impl Handler<'_> {
         if !self.fresh(&card_ts, "press") {
             return;
         }
+        // No card in the click (over 256 KiB, or a hermes without the patch's blocks): the plugin
+        // would refuse the press; here the card is read from Slack. Unreadable stays empty, and an
+        // empty card is refused below — nothing is ever written from blocks that were not read.
+        let fetched;
+        let snapshot: &[J] = if snapshot.is_empty() {
+            let (channel, idx) = match &parsed {
+                Parsed::Press(p) => (p.key.channel.clone(), p.key.idx),
+                Parsed::NeedsRow(k) => (k.channel.clone(), k.idx),
+                Parsed::Rejected(_) => return,
+            };
+            let card = Card {
+                channel: &channel,
+                card_ts: &card_ts,
+                idx,
+            };
+            fetched = self.current_blocks(&card, &[]).await;
+            &fetched
+        } else {
+            snapshot
+        };
         if let Parsed::NeedsRow(key) = &parsed {
             let card = Card {
                 channel: &key.channel,

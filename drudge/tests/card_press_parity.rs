@@ -16,6 +16,33 @@
 //! loopback goes to a proxy nobody listens on, and Python's sockets are shut to anything but
 //! loopback by the shim in `tests/fixtures/card_press_parity`.
 //!
+//! The 62 tests of `test_boring_card.py`, by what became of each (S = a scene here, R = a Rust-only
+//! test below, H = `tests/hermes_card_hook.rs`, — = no Rust counterpart, with the reason):
+//! - import path langchain-free, register without BORING_HOME, plugin reads the card root,
+//!   (3 tests) —: there is no registration and no Python import path; the hook is the entry.
+//! - register without owner id, register hands the handler the `card:` ids, handler acks first
+//!   (3): H (owner id, `card:` filter, hand-off time; the ack is the patch's and precedes the hook).
+//! - old card refused, not-owner/rejected press, raising effect stops the fold, engine down,
+//!   failed effect shows its reason, failed chat.update, merge answered non-done, accepted merge
+//!   stays in progress, bare press reads its row, old-value press, unreadable row (11): S.
+//! - advice do, review do/defer, every lane shows progress first, delegate (agree, flips, model
+//!   dies, malformed, unreadable note, grouped fan-out, comments in the prompt, 모르겠음 signal,
+//!   comments unreadable, 모르겠음 unreadable) (16): S, with the model scripted; the Ollama wire
+//!   itself (no ctx.llm exists in Rust): R.
+//! - delegate without a seat (1): R (Ollama unreachable) — Python's early return has no twin.
+//! - racing second press, claim kept/released (3): R (really concurrent processes, retry).
+//! - row the door settled mid-press, already judged row, comment/unclear open, modal fails, submit
+//!   (empty, other user, repair row, old card, unreadable row), unclear (review, repair, unreadable,
+//!   other user), comment/unclear the door cannot store (19): S.
+//! - more: one message, records and handover, each lane, rows unreadable, Slack refuses, other user
+//!   or old card (7): S; second press on a lane sends nothing (1): R.
+//! - NOT covered, with the reason (the remaining 7): a press on a carousel card button (the fixture
+//!   card has no carousel block), the same failure twice keeps the row, a retry leaves no old
+//!   failure line (the row text of a second press), page-row buttons work as on the first card,
+//!   an advice page row is judged against the page's own session, a page that still overflows
+//!   carries its own more button, a page the card left unopened leaves nothing seen (all four need
+//!   a second, larger card fixture and a page that was itself pressed).
+//!
 //! Python is `$CARD_PRESS_PARITY_PYTHON`, else the checkout's `.venv/bin/python`, else `python3`;
 //! it needs the repo's dependencies. A python that cannot start is a red test, never a skip.
 
@@ -143,6 +170,10 @@ struct Scene {
     age: Option<u64>,
     /// A fake Ollama on the same fake: (status, body, delay in ms) for `/api/chat`. Rust side only.
     ollama: Option<(u16, Value, u64)>,
+    /// Events whose read the door refuses.
+    events_dead: Vec<&'static str>,
+    /// More presses started at the same moment as this one, in the same world (Rust side only).
+    also: Vec<Value>,
     /// `CARD_DELEGATE_TIMEOUT` for the Rust side.
     timeout: Option<&'static str>,
     /// The Rust side's `OLLAMA_HOST` points nowhere that listens.
@@ -205,6 +236,8 @@ fn scenes(card: &Card) -> Vec<Scene> {
         deliberate: false,
         age: None,
         ollama: None,
+        also: Vec::new(),
+        events_dead: Vec::new(),
         timeout: None,
         ollama_dead: false,
     };
@@ -628,6 +661,156 @@ fn scenes(card: &Card) -> Vec<Scene> {
     );
     s.failed_row = true;
     v.push(s);
+
+    // the plugin tests the first sweep left out
+    let reply_ok = "reply:{\"verdict\": \"right\", \"reason\": \"맞다\"}";
+    let grouped = json!({"lane": "review", "session": "sess-agent-1",
+        "sessions": ["sess-agent-1", "sess-agent-2"], "note": "wiki-0700", "kind": "used"});
+    let mut s = by(
+        "delegate, grouped sessions, one model call",
+        "delegate",
+        "card:3:delegate",
+        Some(grouped),
+        "card:3:status",
+    );
+    s.model = Some(reply_ok.to_owned());
+    s.note = true;
+    s.events = vec![(
+        "verdict_proposed",
+        vec![
+            proposed("sess-agent-1", "/vault/wiki/wiki-0700.md", "used"),
+            proposed("sess-agent-2", "/vault/wiki/wiki-0700.md", "used"),
+        ],
+    )];
+    v.push(s);
+    let mut s = delegate(
+        "delegate, owner pressed 모르겠음 on the note",
+        Some(reply_ok),
+        true,
+        "card:3:status",
+    );
+    s.events.push((
+        "card_unclear",
+        vec![json!({"id": 3, "observed_at": "2026-09-21T13:40:00+00:00",
+            "attributes": {"judge": "owner", "lane": "review", "note": "/vault/wiki/wiki-0700.md"}})],
+    ));
+    v.push(s);
+    for dead in ["card_comment", "card_unclear"] {
+        let mut s = delegate(
+            "delegate, an owner read fails",
+            Some(reply_ok),
+            true,
+            "✕ 실패",
+        );
+        s.name = if dead == "card_comment" {
+            "delegate, comments unreadable"
+        } else {
+            "delegate, 모르겠음 record unreadable"
+        };
+        s.events_dead = vec![dead];
+        s.failed_row = true;
+        s.deliberate = true; // the reason carries the fake's port, which differs per side
+        v.push(s);
+    }
+    // a row already judged: its buttons are gone from the card the click carries
+    let mut judged = block_action(card, Which::Plain, "card:3:do", None, OWNER);
+    if let Some(blocks) = judged["message_blocks"].as_array_mut() {
+        blocks.retain(|b| !b.to_string().contains("card:3:"));
+    }
+    let mut s = base(
+        "a row that is already judged",
+        "refused",
+        "block_action",
+        judged,
+        Which::Plain,
+    );
+    s.shows = Some("card_row"); // the row is read, then the press is refused: nothing else is asked
+    v.push(s);
+    // the door settled another row while the owner clicked: Slack's card is not the click's
+    let mut settled = card.plain["blocks"].clone();
+    if let Some(blocks) = settled.as_array_mut() {
+        blocks.retain(|b| !b.to_string().contains("card:0:"));
+    }
+    let mut s = by(
+        "a row the door settled mid-press is kept",
+        "ordinary",
+        "card:3:do",
+        None,
+        "chat.update",
+    );
+    s.over.push((
+        "GET",
+        "/slack/conversations.history",
+        Resp::Json(
+            200,
+            json!({"ok": true, "messages": [{"ts": card.ts, "blocks": settled}]}),
+        ),
+    ));
+    v.push(s);
+    v.push(by(
+        "comment on a repair row",
+        "unclear and comment",
+        "card:0:comment",
+        None,
+        "card:comment",
+    ));
+    let meta0 = json!({"card_ts": card.ts, "channel": CHANNEL, "idx": 0}).to_string();
+    v.push(base(
+        "comment submitted on a repair row",
+        "unclear and comment",
+        "view_submission",
+        submit("이름이 맞다", OWNER, &meta0),
+        Which::Plain,
+    ));
+    let mut s = base(
+        "a comment the door cannot store",
+        "unclear and comment",
+        "view_submission",
+        submit("글", OWNER, &meta),
+        Which::Plain,
+    );
+    s.over.push((
+        "POST",
+        "/events",
+        Resp::Json(500, json!({"detail": "down"})),
+    ));
+    // the event writer swallows a dead door (one `[event-log]` line) in the plugin and here alike,
+    // so a press shows 받았어요 — the plugin test that has the writer raise cannot happen for real
+    s.shows = Some("받았어요");
+    v.push(s);
+    let mut s = by(
+        "a 모르겠음 the door cannot store",
+        "unclear and comment",
+        "card:3:unclear",
+        None,
+        "받았어요",
+    );
+    s.over.push((
+        "POST",
+        "/events",
+        Resp::Json(500, json!({"detail": "down"})),
+    ));
+    v.push(s);
+    let mut s = base(
+        "a comment on a card past its hours",
+        "refused",
+        "view_submission",
+        submit("글", OWNER, &meta),
+        Which::Plain,
+    );
+    s.age = Some(24 * 3600 + 60);
+    s.shows = None;
+    v.push(s);
+    let mut s = base(
+        "more on a card past its hours",
+        "refused",
+        "block_action",
+        block_action(card, Which::More, "card:more:advice", None, OWNER),
+        Which::More,
+    );
+    s.age = Some(24 * 3600 + 60);
+    s.shows = None;
+    v.push(s);
     v
 }
 
@@ -659,7 +842,9 @@ impl World {
         match (method, path) {
             ("GET", "/events") => {
                 let name = query(target, "event");
-                if name == "card_row" && self.scene.rows_dead {
+                if (name == "card_row" && self.scene.rows_dead)
+                    || self.scene.events_dead.contains(&name.as_str())
+                {
                     return Resp::Json(500, json!({"detail": "down"}));
                 }
                 let cards = if self.scene.which == Which::Plain {
@@ -910,7 +1095,54 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
         .env("PRESS_PARITY_PROMPT_OUT", &prompt)
         .current_dir(dir)
         .stdin(Stdio::null());
-    let out = cmd.output().expect("cannot start a side");
+    // more presses started at the same moment against the same world (Rust side only)
+    let mut cmds = vec![cmd];
+    for (i, payload) in scene.also.iter().enumerate() {
+        let file = dir.join(format!("event-also-{i}.json"));
+        std::fs::write(
+            &file,
+            json!({"event_type": scene.event, "payload": payload}).to_string(),
+        )
+        .unwrap();
+        let mut c = Command::new(cmds[0].get_program());
+        c.env_clear();
+        for (k, v) in cmds[0].get_envs() {
+            if let Some(v) = v {
+                c.env(k, v);
+            }
+        }
+        for a in cmds[0].get_args() {
+            if a == event_file.as_os_str() {
+                c.arg(&file);
+            } else {
+                c.arg(a);
+            }
+        }
+        c.current_dir(dir).stdin(Stdio::null());
+        cmds.push(c);
+    }
+    let children: Vec<_> = cmds
+        .iter_mut()
+        .map(|c| {
+            c.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("cannot start a side")
+        })
+        .collect();
+    let outs: Vec<_> = children
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .collect();
+    let out = std::process::Output {
+        status: outs
+            .iter()
+            .map(|o| o.status)
+            .find(|s| !s.success())
+            .unwrap_or(outs[0].status),
+        stdout: outs.iter().flat_map(|o| o.stdout.clone()).collect(),
+        stderr: outs.iter().flat_map(|o| o.stderr.clone()).collect(),
+    };
     let seen = world
         .seen
         .lock()
@@ -1110,6 +1342,164 @@ fn the_card_press_does_what_the_boring_card_plugin_does() {
     );
 }
 
+/// Presses that really run at once. Four copies of one press: one set of effects. Two different
+/// rows of one card: both marks are on the card at the end. (The plugin reads the card, awaits,
+/// and writes it back inside one event loop, so a second row's press can slip in between and its
+/// write is lost; a press here is a process, so the card is held by a lock for read-and-write.)
+#[test]
+fn presses_that_run_at_once_take_effect_once_and_keep_each_others_marks() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let find = |name: &str| all.iter().find(|s| s.name == name).unwrap().clone();
+    let work = std::env::temp_dir().join(format!("card-press-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let count = |s: &Side, path: &str| {
+        s.seen
+            .iter()
+            .filter(|r| r.1 == path && !is_failed_row(&r.3))
+            .count()
+    };
+
+    let one = find("advice do");
+    let single = run_side(false, &one, &card, &work.join("single"));
+    for round in 0..6 {
+        let mut many = one.clone();
+        many.also = vec![one.payload.clone(); 3];
+        let side = run_side(false, &many, &card, &work.join(format!("many-{round}")));
+        assert_eq!(side.code, 0, "{}", side.stderr);
+        for path in ["/events", "/consumption", "/handover"] {
+            assert_eq!(
+                count(&side, path),
+                count(&single, path),
+                "round {round}: {path} ran more than once for one press"
+            );
+        }
+    }
+
+    let first = find("repair do, bare");
+    let second = find("review do, bare");
+    for round in 0..8 {
+        let mut both = first.clone();
+        both.also = vec![second.payload.clone()];
+        let side = run_side(false, &both, &card, &work.join(format!("rows-{round}")));
+        assert_eq!(side.code, 0, "{}", side.stderr);
+        let last = side
+            .seen
+            .iter()
+            .rfind(|r| r.1 == "/slack/chat.update")
+            .expect("no card was written");
+        let blocks: Value = serde_json::from_str(&last.3).unwrap();
+        let text = blocks.to_string();
+        for action in ["card:0:do", "card:3:do"] {
+            assert!(
+                !text.contains(action),
+                "round {round}: the last write of the card still offers {action} — the other press's mark was lost"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A click that carries no card (`message_blocks` left out, or flagged `message_blocks_oversize`
+/// over 256 KiB, or a hermes without the patch's field): the card is read with
+/// `conversations.history` before anything is written, the modal opens first, and a card that
+/// could not be read is never written over. The plugin refuses such a press outright; here it is
+/// done, and what it writes is what the same press with its card in hand writes.
+#[test]
+fn a_click_without_its_card_reads_the_card_and_never_writes_over_one_it_could_not_read() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let find = |name: &str| all.iter().find(|s| s.name == name).unwrap().clone();
+    let work = std::env::temp_dir().join(format!("card-press-blocks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let strip = |mut s: Scene, oversize: bool| {
+        let p = s.payload.as_object_mut().unwrap();
+        p.remove("message_blocks");
+        if oversize {
+            p.insert("message_blocks_oversize".to_owned(), json!(true));
+        }
+        s
+    };
+    let history_dead = |s: &mut Scene| {
+        s.over.push((
+            "GET",
+            "/slack/conversations.history",
+            Resp::Json(200, json!({"ok": false, "error": "ratelimited"})),
+        ));
+    };
+    let updates = |s: &Side| -> Vec<String> {
+        s.seen
+            .iter()
+            .filter(|r| r.1 == "/slack/chat.update")
+            .map(|r| r.3.clone())
+            .collect()
+    };
+    let posts = |s: &Side, path: &str| s.seen.iter().filter(|r| r.1 == path).count();
+    let mut n = 0;
+    let mut run = |s: &Scene| {
+        n += 1;
+        run_side(false, s, &card, &work.join(n.to_string()))
+    };
+
+    for name in ["review do, bare", "more advice", "more review"] {
+        let normal = run(&find(name));
+        for (what, oversize) in [("left out", false), ("oversize", true)] {
+            let bare = run(&strip(find(name), oversize));
+            assert_eq!(bare.code, 0, "{name} {what}: {}", bare.stderr);
+            assert!(
+                !updates(&normal).is_empty(),
+                "{name}: the control wrote nothing"
+            );
+            assert_eq!(
+                updates(&bare),
+                updates(&normal),
+                "{name} {what}: a different card was written"
+            );
+            for path in ["/consumption", "/events", "/slack/chat.postMessage"] {
+                assert_eq!(
+                    posts(&bare, path),
+                    posts(&normal, path),
+                    "{name} {what}: {path}"
+                );
+            }
+            // history is read before the first write
+            let first_read = bare
+                .seen
+                .iter()
+                .position(|r| r.1.starts_with("/slack/conversations.history"));
+            let first_write = bare.seen.iter().position(|r| r.1 == "/slack/chat.update");
+            assert!(first_read.unwrap() < first_write.unwrap(), "{name} {what}");
+        }
+        // history that cannot be read: no write over an unread card
+        let mut dead = strip(find(name), false);
+        history_dead(&mut dead);
+        let side = run(&dead);
+        assert_eq!(side.code, 0, "{name}: {}", side.stderr);
+        assert!(
+            updates(&side).is_empty(),
+            "{name}: the card was overwritten from nothing: {:?}",
+            updates(&side)
+        );
+        if name == "review do, bare" {
+            assert_eq!(
+                posts(&side, "/consumption"),
+                0,
+                "a press on a card nobody could read took effect"
+            );
+        }
+    }
+
+    // the modal opens first, with or without the card
+    let normal = run(&find("comment opens the modal"));
+    let bare = run(&strip(find("comment opens the modal"), true));
+    assert_eq!(
+        bare.seen.first().map(|r| &r.1),
+        Some(&"/slack/views.open".to_owned())
+    );
+    assert_eq!(bare.seen, normal.seen);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// 맡길게요 asks hermes's main model (`gemma4:12b`, Ollama) through drudge's Ollama client: one
 /// call, one user message, no temperature or context size (the plugin passes none), under
 /// `CARD_DELEGATE_TIMEOUT`. Against a fake Ollama: a good reply, an unparseable one, an error
@@ -1266,6 +1656,23 @@ fn a_press_takes_its_effects_once_across_processes_and_a_failed_one_can_be_press
     assert!(
         again.seen.is_empty(),
         "a taken press still asked someone: {:?}",
+        again.seen
+    );
+
+    // a lane is continued once: the second [더보기] press posts nothing more
+    let more = find("more advice");
+    let sent = run_side(false, &more, &card, &work.join("more"));
+    let again = run_side(false, &more, &card, &work.join("more"));
+    assert_eq!(
+        sent.seen
+            .iter()
+            .filter(|r| r.1 == "/slack/chat.postMessage")
+            .count(),
+        1
+    );
+    assert!(
+        again.seen.iter().all(|r| r.1 != "/slack/chat.postMessage"),
+        "a lane was continued twice: {:?}",
         again.seen
     );
 

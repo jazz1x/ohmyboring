@@ -195,6 +195,38 @@ fn what_is_not_the_owners_card_press_starts_nothing_and_asks_nobody() {
     }
 }
 
+/// The plugin registers nothing without `SECRETARY_OWNER_ID`: no press is trustworthy without an
+/// owner check. The hook says so on stderr, hands nothing off, and still exits 0.
+#[test]
+fn without_an_owner_id_no_press_is_handed_off() {
+    let state = scratch("noowner");
+    let (slack, rx) = slow_slack(Duration::ZERO);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drudge"))
+        .args(["hook", "hermes-card"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &state)
+        .env("BORING_PRESS_STATE_DIR", &state)
+        .env("BORING_SLACK_API_URL", &slack)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin(OWNER, "slack", "card:1:do").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SECRETARY_OWNER_ID"));
+    assert!(!state.join("events").exists());
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 #[test]
 fn another_modals_submission_is_not_ours() {
     let state = scratch("view");
