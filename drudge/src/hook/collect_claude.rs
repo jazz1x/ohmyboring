@@ -269,7 +269,7 @@ fn marked(env: &Env, session_id: &str, pending_ttl: f64) -> bool {
 
 /// `transcript_cwd` — the real working directory Claude Code records on a line among the first
 /// fifty; empty when there is none, which is better than the mangled folder name.
-fn transcript_cwd(path: &Path) -> Value {
+pub(crate) fn transcript_cwd(path: &Path) -> Value {
     let Ok(lines) = first_lines(path, 50) else {
         return json!("");
     };

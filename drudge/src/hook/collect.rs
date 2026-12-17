@@ -361,7 +361,7 @@ pub fn new_run_id(component: &str) -> String {
 }
 
 /// `workflow_contract.fields(node, outcome)`.
-fn workflow(node: WorkflowNode, outcome: WorkflowOutcome) -> Vec<(&'static str, Value)> {
+pub(crate) fn workflow(node: WorkflowNode, outcome: WorkflowOutcome) -> Vec<(&'static str, Value)> {
     vec![
         ("workflow", json!(MEMORY_INGEST_GRAPH.name)),
         ("workflow_node", json!(node.as_str())),

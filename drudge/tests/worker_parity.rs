@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+#[path = "worker_parity/offer_scenes.rs"]
+mod offer_scenes;
 #[path = "worker_parity/queue_scenes.rs"]
 mod queue_scenes;
 
@@ -158,6 +160,16 @@ pub fn finish(home: &Path, answer: Value, out: &Outcome) -> Said {
 /// A number that is one in JSON whether Python wrote it as an int or a float.
 pub fn number(v: &Value) -> Value {
     v.as_f64().map_or_else(|| v.clone(), |f| json!(f))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_offer_scan_is_pythons() {
+    offer_scenes::run_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_offer_scan_survives_what_kills_python() {
+    offer_scenes::run_faults().await;
 }
 
 #[test]

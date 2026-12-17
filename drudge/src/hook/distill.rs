@@ -136,7 +136,7 @@ struct Imports {
 }
 
 /// The two module-level integers every hook that imports `distill_core` and `transcript` reads.
-pub(super) fn import_knobs(env: &Env) -> Result<i64, Crash> {
+pub(crate) fn import_knobs(env: &Env) -> Result<i64, Crash> {
     let throttle_min = env_int(env, "DISTILL_THROTTLE_MIN", 25)?;
     env_int(env, "CLAUDE_TOOL_ARG_CHARS", 200)?;
     env_int(env, "CODEX_TOOL_ARG_CHARS", 200)?;
