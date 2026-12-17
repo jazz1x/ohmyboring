@@ -123,6 +123,8 @@ pub enum Outcome {
     Done(String),
     Failed(String),
     Received(String),
+    /// Rust only: a press that stopped half way, said without calling it a failure.
+    Unfinished(String),
 }
 
 /// What the door answered to a merge.

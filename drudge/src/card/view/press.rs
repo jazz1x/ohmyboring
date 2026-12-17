@@ -183,6 +183,10 @@ pub fn status_text(outcome: &Outcome, s: &Strings) -> String {
             &[("reason", &mrkdwn_plain(reason, REVIEW_TEXT_MAX))],
         ),
         Outcome::Received(head) => fill(s.comment_received, &[("head", head)]),
+        Outcome::Unfinished(reason) => fill(
+            s.progress_unfinished,
+            &[("reason", &mrkdwn_plain(reason, REVIEW_TEXT_MAX))],
+        ),
     }
 }
 
@@ -329,16 +333,38 @@ pub fn mark_pressed(
     Err(format!("row {idx} is not pressable"))
 }
 
+/// A status line without its leading emoji, however Slack spells it (the character itself, or
+/// `:name:` on a re-read), with its white space collapsed.
+fn without_leading_emoji(line: &str) -> String {
+    let line = line.trim();
+    let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let is_emoji = !first.is_empty()
+        && (!first.chars().any(char::is_alphanumeric)
+            || (first.len() > 2 && first.starts_with(':') && first.ends_with(':')));
+    let body = if is_emoji && !rest.is_empty() {
+        rest
+    } else {
+        line
+    };
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Does the card show row `idx` as 「진행 중」, the line a press draws first and a dead press leaves?
+/// The line is told by its words, in any of the languages, not by the emoji's spelling.
 #[must_use]
-pub fn row_is_pending(blocks: &[J], idx: i64, lang: &str) -> bool {
-    let want = status_text(&Outcome::Pending, strings(lang));
+pub fn row_is_pending(blocks: &[J], idx: i64) -> bool {
+    let wanted: Vec<String> = ["ko", "en", "ja"]
+        .iter()
+        .map(|l| without_leading_emoji(strings(l).progress_pending))
+        .collect();
     let id = status_id(idx);
     blocks.iter().any(|b| {
         block_id(b) == Some(id.as_str())
-            && elements(b)
-                .iter()
-                .any(|el| get(el, "text").and_then(text) == Some(want.as_str()))
+            && elements(b).iter().any(|el| {
+                get(el, "text")
+                    .and_then(text)
+                    .is_some_and(|t| wanted.contains(&without_leading_emoji(t)))
+            })
     })
 }
 
@@ -356,7 +382,9 @@ pub fn row_progress(
         return Err(format!("row {idx} has no buttons or status to replace"));
     }
     let status = status_block(idx, outcome, strings(lang));
-    if let (Outcome::Failed(_) | Outcome::Received(_), Some(actions)) = (outcome, actions) {
+    if let (Outcome::Failed(_) | Outcome::Received(_) | Outcome::Unfinished(_), Some(actions)) =
+        (outcome, actions)
+    {
         let mut out: Vec<J> = carousel.into_iter().cloned().collect();
         out.push(status);
         out.push(actions.clone());

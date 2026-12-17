@@ -284,23 +284,27 @@ pub fn tidy(state: &Path, now: SystemTime, keep: Duration) -> Tidied {
     }
 }
 
+/// Is `file` (already open) still what `path` names now, not a link and not a file put there since?
+fn is_same_file(path: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        file.metadata()
+            .is_ok_and(|f| (m.dev(), m.ino()) == (f.dev(), f.ino()))
+    })
+}
+
 /// Event files that no press holds and that are old enough to be a press that never ended: the
 /// press took the file's lock at its start and held it to its end, so a free lock on an old file
 /// is a press that was killed. Each comes back with its text and with the file still locked: the
 /// caller records it, removes it, and only then lets go — so presses that come together find a
 /// dead press once. A file that was removed after it was opened is not handed out.
 pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String, File)> {
-    use std::os::unix::fs::MetadataExt as _;
     old_files(&state.join("events"), is_event, UNFINISHED_AFTER, now)
         .into_iter()
         .filter_map(|path| {
             let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
             file.try_lock().ok()?;
-            let same = std::fs::symlink_metadata(&path).is_ok_and(|m| {
-                file.metadata()
-                    .is_ok_and(|f| (m.dev(), m.ino()) == (f.dev(), f.ino()))
-            });
-            if !same {
+            if !is_same_file(&path, &file) {
                 return None;
             }
             let mut text = String::new();
@@ -332,6 +336,37 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::now()
+    }
+
+    #[test]
+    fn a_dead_events_lock_is_kept_until_the_finder_lets_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let events = tmp.path().join("events");
+        put(&events, &event_file(4242, 1), DAY);
+        let first = unfinished_events(tmp.path(), now());
+        assert_eq!(first.len(), 1);
+        // while the first finder holds it, a second finds nothing
+        assert!(unfinished_events(tmp.path(), now()).is_empty());
+        drop(first);
+        assert_eq!(unfinished_events(tmp.path(), now()).len(), 1);
+    }
+
+    #[test]
+    fn a_file_put_in_the_place_of_the_one_opened_is_not_the_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = put(tmp.path(), "a.json", Duration::ZERO);
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(is_same_file(&path, &open));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        assert!(!is_same_file(&path, &open));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &path).unwrap();
+        assert!(!is_same_file(&path, &open));
     }
 
     #[test]

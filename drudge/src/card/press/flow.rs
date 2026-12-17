@@ -46,9 +46,14 @@ const TAG: &str = "boring-card";
 /// is relative, `/`, or the home folder itself is refused.
 pub fn state_dir(env: &Env) -> Result<PathBuf, String> {
     let Some(raw) = env.nonempty("BORING_PRESS_STATE_DIR") else {
-        return Ok(PathBuf::from(
-            env.under_home(".cache/oh-my-boring/card-press"),
-        ));
+        let own = PathBuf::from(env.under_home(".cache/oh-my-boring/card-press"));
+        if std::fs::symlink_metadata(&own).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "{} is a link — the press keeps its files in a folder of its own",
+                own.display()
+            ));
+        }
+        return Ok(own);
     };
     let dir = PathBuf::from(raw);
     if !dir.is_absolute() {
@@ -71,6 +76,12 @@ pub fn state_dir(env: &Env) -> Result<PathBuf, String> {
         ));
     }
     Ok(own)
+}
+
+/// Which file an open handle is: its device and inode.
+fn identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// What a claim file saved for the next press: the row as it was (pressable again) and the row as
@@ -104,6 +115,8 @@ enum Taken {
     Done {
         settled: bool,
         saved: Saved,
+        /// The device and inode of the `.done` file that was found: the claim this press saw.
+        seen: Option<(u64, u64)>,
     },
 }
 
@@ -138,19 +151,20 @@ impl Claim {
             let at = dir.join(format!("{name}{suffix}"));
             if at.exists() {
                 // a press still running holds the lock of the file it renamed
-                let running = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&at)
-                    .is_ok_and(|f| f.try_lock().is_err());
-                if running {
+                let opened = std::fs::OpenOptions::new().read(true).write(true).open(&at);
+                if opened.as_ref().is_ok_and(|f| f.try_lock().is_err()) {
                     return Ok(Taken::Busy);
                 }
+                let seen = opened.ok().and_then(|f| identity(&f));
                 let saved = saved_of(&at);
                 if file.metadata().is_ok_and(|m| m.len() == 0) {
                     let _ = std::fs::remove_file(&path);
                 }
-                return Ok(Taken::Done { settled, saved });
+                return Ok(Taken::Done {
+                    settled,
+                    saved,
+                    seen,
+                });
             }
         }
         Ok(Taken::Fresh(Self {
@@ -202,6 +216,20 @@ impl Claim {
                 self.path = at;
             }
         }
+    }
+
+    /// Take away the `.done` claim this press saw, and only that one: a file that has changed
+    /// hands since (another press took its place) or that is locked by a live press stays.
+    fn give_back_seen(dir: &Path, name: &str, seen: Option<(u64, u64)>) {
+        let at = dir.join(format!("{name}{DONE}"));
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&at) else {
+            return;
+        };
+        if seen.is_none() || identity(&file) != seen || file.try_lock().is_err() {
+            return;
+        }
+        // the lock is held while the name goes: nobody can take the file over in between
+        let _ = std::fs::remove_file(&at);
     }
 
     /// A claim another run left at `.done` is drawn: it is `.settled` now.
@@ -658,6 +686,7 @@ impl Handler<'_> {
             self.show(&card, &Mark::Failed(why)).await;
             return;
         }
+        self.effect_done = true;
         let mark = Mark::Received(self.strings().button_unclear.to_owned());
         let received = match &mark {
             Mark::Received(text) => received_outcome(text),
@@ -743,6 +772,7 @@ impl Handler<'_> {
             self.show(&card, &Mark::Failed(why)).await;
             return;
         }
+        self.effect_done = true;
         self.show(&card, &received_outcome(&submit.text)).await;
     }
 
@@ -816,9 +846,17 @@ impl Handler<'_> {
         let claims = self.state.join("claims");
         // A page already sent whose line was never redrawn is taken up again: the page is not
         // posted twice (the sent page is read back below), the line is drawn.
+        let mut seen_done = None;
         let mut claim = match Claim::take(&claims, &name) {
             Ok(Taken::Fresh(claim)) => Some(claim),
-            Ok(Taken::Done { settled: false, .. }) => None,
+            Ok(Taken::Done {
+                settled: false,
+                seen,
+                ..
+            }) => {
+                seen_done = seen;
+                None
+            }
             Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
                 return self.log(&format!(
                     "more press card_ts={} lane={} refused — already taken",
@@ -870,7 +908,7 @@ impl Handler<'_> {
                 // press posts the page (once more, knowingly) and records it like any other. A
                 // notice that did not get drawn keeps the claim: no repeat without the notice.
                 if shown {
-                    let _ = std::fs::remove_file(claims.join(format!("{name}{DONE}")));
+                    Claim::give_back_seen(&claims, &name, seen_done);
                 }
                 return;
             }
@@ -1056,6 +1094,7 @@ impl Handler<'_> {
             Ok(Taken::Done {
                 settled: false,
                 saved,
+                ..
             }) => return self.resettle(&press, snapshot, saved, &name).await,
             Ok(Taken::Busy | Taken::Done { settled: true, .. }) => {
                 return self.log(&format!(
@@ -1084,7 +1123,7 @@ impl Handler<'_> {
         }
         // The two rows the next press may need if this one ends half way: the row as it was
         // (pressable again, with a line saying the press did not finish) and the row settled.
-        let unfinished = Mark::Failed(self.strings().press_unfinished_reason.to_owned());
+        let unfinished = Mark::Unfinished(self.strings().press_unfinished_reason.to_owned());
         let heal =
             row_progress(snapshot, press.key.idx, &unfinished, &self.lang).unwrap_or_default();
         let settled =
@@ -1734,17 +1773,18 @@ impl Handler<'_> {
             // be read says nothing, so nothing is touched.
             let current = self.current_blocks(&card, &[]).await;
             if current.is_empty() {
+                self.log(&format!(
+                    "card_ts={card_ts} idx={idx} left half done; card unreadable — left as it is"
+                ));
                 continue;
             }
-            if !row_is_pending(&current, idx, &self.lang) {
+            // What the saved row is for is never thrown away because the card's state was not
+            // recognised: the claim stays as it is (an effect that ran stays `.done`, and its own
+            // next press draws the row).
+            if !row_is_pending(&current, idx) {
                 self.log(&format!(
                     "card_ts={card_ts} idx={idx} left half done, but its row is not in progress — left as it is"
                 ));
-                if done {
-                    Claim::settle_named(&dir, &name[..name.len() - DONE.len()]);
-                } else {
-                    let _ = file.set_len(0);
-                }
                 continue;
             }
             self.log(&format!(
