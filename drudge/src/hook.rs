@@ -13,6 +13,7 @@ pub mod codex_distill;
 pub mod collect;
 pub mod collect_claude;
 pub mod collect_codex;
+pub mod collect_status;
 pub mod distill;
 pub mod engine;
 pub mod events;

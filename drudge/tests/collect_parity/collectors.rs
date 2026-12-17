@@ -567,6 +567,347 @@ fn claude_scenes() -> Vec<Scene> {
     ]
 }
 
+fn status(name: &'static str) -> Scene {
+    codex(name).args(&["--status"])
+}
+
+fn strict(name: &'static str) -> Scene {
+    codex(name).args(&["--status", "--strict"])
+}
+
+/// The hermes cron file with the codex worker in it (and one that is not).
+#[allow(clippy::needless_pass_by_value)]
+fn jobs(job: Value) -> File {
+    let mut worker = json!({"name": "codex-memory-ingest-worker"});
+    for (k, v) in job.as_object().unwrap() {
+        worker[k] = v.clone();
+    }
+    file(
+        ".hermes/cron/jobs.json",
+        &json!({"jobs": [{"name": "other", "enabled": true}, worker]}).to_string(),
+    )
+}
+
+fn healthy_job() -> Value {
+    json!({"enabled": true, "state": "scheduled", "last_status": "ok",
+           "next_run_at": "2099-01-01T00:00:00+09:00", "script": "codex.py"})
+}
+
+fn note(name: &str, text: &str, ago: f64) -> File {
+    aged(&format!("vault/wiki/{name}"), text, ago)
+}
+
+fn front(sid: &str) -> String {
+    format!("---\nid: x\nomb_session_id: {sid}\n---\nbody\n")
+}
+
+/// A session of exactly `size` bytes: a header the walk can read, then padding.
+fn sized_session(sid: &str, ago: f64, size: usize) -> File {
+    let head = "{\"type\": \"session_meta\", \"payload\": {}}\n";
+    let pad = "x".repeat(size - head.len() - 1) + "\n";
+    aged(
+        &format!("{SESSIONS}/{sid}.jsonl"),
+        &format!("{head}{pad}"),
+        ago,
+    )
+}
+
+fn status_scenes() -> Vec<Scene> {
+    let marks = |scene: Scene| {
+        scene
+            .file(mark("codex-d1", "ts", "1.0", 400.0))
+            .file(mark("codex-d2", "ts", "1.0", 200.0))
+            .file(mark("codex-rollout-r1", "ts", "1.0", 100.0))
+            .file(mark("codex-p1", "pending", "1.0", 100.0))
+            .file(mark("codex-r1", "retry", "1.0\n1", 300.0))
+            .file(mark("codex-x1", "dead", "1.0\n5\nboom", 500.0))
+            .file(mark("codex-x2", "dead-letter", "1.0", 600.0))
+            .file(mark("plain", "ts", "1.0", 50.0))
+    };
+    vec![
+        status("status_nothing_at_all").file(file(".codex/sessions/.keep", "")),
+        status("status_no_source_dir"),
+        status("status_no_source_dir_with_now").args(&["--status", "--now"]),
+        strict("status_strict_no_source_dir"),
+        status("status_with_now_still_runs_the_collector")
+            .args(&["--status", "--now"])
+            .file(long_session("a1", 5000.0)),
+        status("status_one_session_queued").file(long_session("a1", 5000.0)),
+        status("status_next_is_the_newest")
+            .file(long_session("old", 9000.0))
+            .file(long_session("new", 4000.0))
+            .file(long_session("mid", 6000.0)),
+        status("status_size_tie_rounds_to_even").file(sized_session("tie", 5000.0, 1280)),
+        status("status_size_just_over_the_tie").file(sized_session("tie", 5000.0, 1281)),
+        status("status_size_three_quarters").file(sized_session("tie", 5000.0, 1792)),
+        status("status_size_exact_kb").file(sized_session("tie", 5000.0, 2048)),
+        status("status_every_skip_counted")
+            .env("CODEX_INCLUDE_ROLLOUTS", "0")
+            .env("COLLECT_MIN_KB", "1")
+            .file(long_session("queued", 5000.0))
+            .file(long_session("old", 40.0 * 86400.0))
+            .file(long_session("fresh", 60.0))
+            .file(aged(&format!("{SESSIONS}/small.jsonl"), "x\n", 5000.0))
+            .file(long_session("rollout-r", 5000.0))
+            .file(mark("codex-marked", "ts", "1.0", 100.0))
+            .file(long_session("marked", 5000.0))
+            .file(session(
+                "sub",
+                5000.0,
+                &[json!({"type": "session_meta", "payload": {"thread_source": "subagent"}})
+                    .to_string()],
+            )),
+        status("status_config_line_from_env")
+            .env("COLLECT_WINDOW_HOURS", "1.5")
+            .env("COLLECT_MIN_KB", "0.5")
+            .env("COLLECT_LIMIT", "7")
+            .env("CODEX_DISTILL_CLAMP", "900")
+            .env("COLLECT_STABLE_AGE_SECONDS", "12.5")
+            .env("CODEX_INCLUDE_SUBAGENTS", "yes")
+            .file(file(".codex/sessions/.keep", "")),
+        status("status_config_line_from_boring_json")
+            .boring_json(r#"{"collect": {"window_hours": 48, "min_bytes": 4096, "stable_age_seconds": 0}}"#)
+            .env("COLLECT_MIN_KB", "")
+            .file(file(".codex/sessions/.keep", "")),
+        marks(status("status_markers_of_every_kind")).file(file(".codex/sessions/.keep", "")),
+        marks(strict("status_strict_stuck_markers")).host_loaded().file(file(".codex/sessions/.keep", "")),
+        strict("status_strict_stale_pending_only")
+            .host_loaded()
+            .file(mark("codex-p1", "pending", "1.0", 3600.0)),
+        strict("status_strict_stale_retry_only")
+            .host_loaded()
+            .file(mark("codex-r1", "retry", "1.0\n1", 3600.0)),
+        strict("status_strict_fresh_pending_and_retry")
+            .host_loaded()
+            .file(mark("codex-p1", "pending", "1.0", 100.0))
+            .file(mark("codex-r1", "retry", "1.0\n1", 100.0)),
+        strict("status_strict_retry_ttl_is_its_own")
+            .host_loaded()
+            .env("COLLECT_RETRY_TTL", "5000")
+            .env("COLLECT_PENDING_TTL", "50")
+            .file(mark("codex-r1", "retry", "1.0\n1", 300.0))
+            .file(mark("codex-p1", "pending", "1.0", 300.0)),
+        strict("status_strict_only_a_dead_letter")
+            .host_loaded()
+            .file(mark("codex-x1", "dead", "1.0\n5\nboom", 99999.0)),
+        strict("status_strict_only_a_dead_letter_dash")
+            .host_loaded()
+            .file(mark("codex-x1", "dead-letter", "1.0", 99999.0)),
+        strict("status_strict_ready").host_loaded().file(long_session("a1", 5000.0)),
+        status("status_not_strict_never_fails").file(long_session("a1", 5000.0)),
+        strict("status_strict_no_scheduler").file(long_session("a1", 5000.0)),
+        // --- the host worker ---
+        status("status_host_plist_without_the_job")
+            .file(file("Library/LaunchAgents/com.ohmyboring.codex-ingest.plist", "<plist/>")),
+        status("status_host_job_without_the_plist").env("STUB_LAUNCHCTL_RC", "0"),
+        status("status_host_loaded").host_loaded(),
+        // --- the hermes worker ---
+        status("status_hermes_file_without_the_job")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", r#"{"jobs": [{"name": "other"}]}"#)),
+        status("status_hermes_file_without_jobs_key")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", "{}")),
+        status("status_hermes_healthy_alone").file(jobs(healthy_job())),
+        strict("status_strict_hermes_alone_is_not_canonical").file(jobs(healthy_job())),
+        strict("status_strict_both_schedulers").host_loaded().file(jobs(healthy_job())),
+        strict("status_strict_hermes_off_host_on")
+            .host_loaded()
+            .file(jobs(json!({"enabled": false, "state": "paused"}))),
+        strict("status_strict_enabled_key_missing_counts_as_on")
+            .host_loaded()
+            .file(jobs(json!({"last_status": "ok"}))),
+        strict("status_strict_enabled_null_counts_as_off")
+            .host_loaded()
+            .file(jobs(json!({"enabled": null}))),
+        strict("status_strict_enabled_zero_counts_as_off")
+            .host_loaded()
+            .file(jobs(json!({"enabled": 0}))),
+        strict("status_strict_enabled_text_counts_as_on")
+            .host_loaded()
+            .file(jobs(json!({"enabled": "no", "last_status": "ok", "next_run_at": "2099-01-01T00:00:00Z"}))),
+        status("status_hermes_last_status_failed")
+            .file(jobs(json!({"enabled": true, "last_status": "error", "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_last_status_success_upper")
+            .file(jobs(json!({"enabled": true, "last_status": "SUCCESS", "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_last_status_missing")
+            .file(jobs(json!({"enabled": true, "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_last_status_a_number")
+            .file(jobs(json!({"enabled": true, "last_status": 5, "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_last_error_set")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "last_error": "boom: bad", "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_last_error_a_list")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "last_error": ["a", 1], "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_next_run_missing")
+            .file(jobs(json!({"enabled": true, "last_status": "ok"}))),
+        status("status_hermes_next_run_invalid")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "soon"}))),
+        status("status_hermes_next_run_in_the_past")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2001-01-01T00:00:00+09:00"}))),
+        status("status_hermes_next_run_z_suffix_future")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2099-06-01T00:00:00Z"}))),
+        status("status_hermes_next_run_z_suffix_past")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2001-06-01T00:00:00Z"}))),
+        status("status_hermes_next_run_without_offset_future")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2099-06-01T00:00:00"}))),
+        status("status_hermes_next_run_without_offset_past")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2001-06-01 00:00:00"}))),
+        status("status_hermes_next_run_date_only_past")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2001-06-01"}))),
+        status("status_hermes_next_run_with_fraction")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": "2099-06-01T00:00:00.123456+09:00"}))),
+        status("status_hermes_next_run_a_number")
+            .file(jobs(json!({"enabled": true, "last_status": "ok", "next_run_at": 5}))),
+        status("status_hermes_values_print_as_python_does")
+            .file(jobs(json!({"enabled": true, "state": 7, "last_status": "ok", "last_run_at": "2026-12-01T09:00:00+09:00", "last_error": "", "script": ["a"], "next_run_at": "2099-01-01T00:00:00+09:00"}))),
+        status("status_hermes_second_job_of_the_name_is_ignored").file(file(
+            ".hermes/cron/jobs.json",
+            &json!({"jobs": [
+                {"name": "codex-memory-ingest-worker", "enabled": false, "state": "first"},
+                {"name": "codex-memory-ingest-worker", "enabled": true, "state": "second"}
+            ]})
+            .to_string(),
+        )),
+        status("status_hermes_jobs_file_is_not_json")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", "{nope")),
+        status("status_hermes_jobs_file_is_empty")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", "")),
+        status("status_hermes_jobs_file_is_a_list")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", "[1]")),
+        status("status_hermes_jobs_is_not_a_list")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", r#"{"jobs": 5}"#)),
+        status("status_hermes_a_job_is_not_an_object")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", r#"{"jobs": [5]}"#)),
+        status("status_hermes_job_name_is_not_text")
+            .host_loaded()
+            .file(file(".hermes/cron/jobs.json", r#"{"jobs": [{"name": 5}]}"#)),
+        // --- the newest note ---
+        status("status_note_none_when_no_wiki_dir").host_loaded(),
+        status("status_note_wiki_dir_without_codex_notes")
+            .host_loaded()
+            .file(note("wiki-1.md", &front("claude-abc"), 100.0)),
+        status("status_note_newest_codex_wins")
+            .host_loaded()
+            .file(note("wiki-1.md", &front("codex-old"), 900.0))
+            .file(note("wiki-2.md", &front("codex-new"), 100.0))
+            .file(note("wiki-3.md", &front("claude-newer"), 10.0))
+            .file(note("wiki-4.md", &front("codex-mid"), 500.0)),
+        status("status_note_rollout_session_counts")
+            .host_loaded()
+            .file(note("wiki-1.md", &front("codex-rollout-2026-12-01T10-00-00-abc"), 100.0)),
+        status("status_note_id_in_quotes")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nomb_session_id: \"codex-q1\"\n---\n", 100.0))
+            .file(note("wiki-2.md", "---\nomb_session_id: 'codex-q2'\n---\n", 200.0)),
+        status("status_note_bom_and_crlf")
+            .host_loaded()
+            .file(note("wiki-1.md", "\u{feff}---\r\nid: x\r\nomb_session_id: codex-bom\r\n---\r\nbody\r\n", 100.0)),
+        status("status_note_lone_cr_line_ends")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\romb_session_id: codex-cr\r---\rbody", 100.0)),
+        status("status_note_fence_with_trailing_spaces")
+            .host_loaded()
+            .file(note("wiki-1.md", "---  \nomb_session_id: codex-sp  \n--- \nbody", 100.0)),
+        status("status_note_without_the_closing_fence")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nomb_session_id: codex-open\nbody", 100.0)),
+        status("status_note_id_only_in_the_body")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nid: x\n---\nomb_session_id: codex-body\n", 100.0)),
+        status("status_note_without_frontmatter")
+            .host_loaded()
+            .file(note("wiki-1.md", "omb_session_id: codex-bare\n", 100.0)),
+        status("status_note_empty_file")
+            .host_loaded()
+            .file(note("wiki-1.md", "", 100.0)),
+        status("status_note_id_empty")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nomb_session_id:\n---\n", 100.0)),
+        status("status_note_id_with_a_colon")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nomb_session_id: codex-a:b\n---\n", 100.0)),
+        status("status_note_first_key_wins")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\nomb_session_id: codex-one\nomb_session_id: codex-two\n---\n", 100.0)),
+        status("status_note_indented_key_is_not_the_key")
+            .host_loaded()
+            .file(note("wiki-1.md", "---\n  omb_session_id: codex-ind\n---\n", 100.0)),
+        status("status_note_not_a_wiki_file")
+            .host_loaded()
+            .file(note("other.md", &front("codex-x"), 100.0))
+            .file(note("wiki-1.txt", &front("codex-y"), 100.0))
+            .file(note(".wiki-hidden.md", &front("codex-z"), 100.0)),
+        status("status_note_vault_dir_from_boring_home")
+            .host_loaded()
+            .env("BORING_VAULT_DIR", "")
+            .env("BORING_HOME", "$HOME/bh")
+            .file(aged("bh/vault/wiki/wiki-1.md", &front("codex-bh"), 100.0)),
+        status("status_note_vault_dir_with_a_trailing_slash")
+            .host_loaded()
+            .env("BORING_VAULT_DIR", "$HOME/vault/")
+            .file(note("wiki-1.md", &front("codex-sl"), 100.0)),
+        status("status_note_with_a_replacement_character")
+            .host_loaded()
+            .file(File {
+                path: "vault/wiki/wiki-1.md".to_owned(),
+                body: "---\nomb_session_id: codex-\u{fffd}\n---\n".to_owned(),
+                ago: Some(100.0),
+            }),
+        // --- the event ---
+        strict("status_event_failed_when_strict_and_not_ready").file(long_session("a1", 5000.0)),
+        status("status_event_sink_down")
+            .host_loaded()
+            .file(long_session("a1", 5000.0))
+            .script(json!({"events": {"status": 500}})),
+        status("status_event_door_down")
+            .host_loaded()
+            .file(long_session("a1", 5000.0))
+            .dead_door(),
+        // --- settings errors ---
+        status("status_settings_error").env("COLLECT_WINDOW_HOURS", "soon"),
+        status("status_boring_json_broken").boring_json("{nope"),
+        strict("status_strict_settings_error").env("COLLECT_LIMIT", "many"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rust_codex_status_answers_like_the_python_one() {
+    let all = status_scenes();
+    assert!(all.len() >= 85, "{} scenes", all.len());
+    check(all).await;
+}
+
+/// `--strict` without `--status` is a usage error in both: exit 2, nothing on stdout, nothing
+/// queued. The usage text is argparse's and clap's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_without_status_is_a_usage_error() {
+    let (engine, door, dead) = super::fake_engine().await;
+    let work = tempfile::tempdir().unwrap();
+    let scene = codex("strict_alone")
+        .args(&["--strict"])
+        .file(long_session("a1", 5000.0));
+    let (py, rs) = super::both(&scene, &engine, &door, &dead, work.path()).await;
+    assert_eq!(
+        (py.code, rs.code),
+        (2, 2),
+        "{:?} {:?}",
+        py.stderr,
+        rs.stderr
+    );
+    assert_eq!(py.stdout, rs.stdout);
+    assert_eq!(py.requests, rs.requests);
+    assert_eq!(
+        super::masked_files(&py.files),
+        super::masked_files(&rs.files)
+    );
+    assert!(rs.stderr.contains("--status"), "{:?}", rs.stderr);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_codex_collector_answers_like_the_python_one() {
     let all = codex_scenes();

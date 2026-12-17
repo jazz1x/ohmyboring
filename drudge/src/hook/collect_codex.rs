@@ -16,7 +16,9 @@ use super::collect::{
     Settings, event, first_lines, glob_jsonl_recursive, head, limit, mtime_of, new_run_id, now,
     py_g, run_fields, say, session_id_of, size_of, write_door_closed,
 };
-use super::{Crash, Env, Outcome, codex_distill, env_float, env_int, markers, transcript};
+use super::{
+    Crash, Env, Outcome, codex_distill, collect_status, env_float, env_int, markers, transcript,
+};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -28,6 +30,10 @@ const COMPONENT: &str = "codex-collector";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Args {
     pub now: bool,
+    /// Report the queue, the markers and the workers instead of distilling.
+    pub status: bool,
+    /// With `status`: exit 1 unless one scheduler owns the ingestion and no marker is stuck.
+    pub strict: bool,
 }
 
 /// What the walk found: how many of each kind it set aside, and the sessions still to do, newest first.
@@ -44,7 +50,7 @@ pub struct Scan {
 }
 
 /// The module-level constants of the Python collector.
-pub(super) struct Knobs {
+pub struct Knobs {
     pub settings: Settings,
     pub limit: i64,
     pub clamp: i64,
@@ -424,7 +430,28 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
     let cutoff = now() - knobs.settings.window_hours * 3600.0;
     let source = source_dir(env);
     if !Path::new(&source).is_dir() {
-        out.warn(&format!("[codex-collect] source dir not found: {source}"));
+        let who = if args.status {
+            "codex-status"
+        } else {
+            "codex-collect"
+        };
+        out.warn(&format!("[{who}] source dir not found: {source}"));
+        if args.status {
+            let empty = Scan::default();
+            let ready = collect_status::print_status(env, &view, knobs, &source, &empty, out)?;
+            return collect_status::finish(
+                env,
+                &view,
+                knobs,
+                &run_id,
+                false,
+                &empty,
+                ready,
+                args.strict,
+                out,
+            )
+            .await;
+        }
         let fields = vec![
             ("run_id", json!(run_id)),
             ("agent", json!("codex")),
@@ -451,7 +478,23 @@ async fn main(args: Args, env: &Env, knobs: &Knobs, out: &mut Outcome) -> Result
     let todo = if args.now {
         now_todo(knobs, Path::new(&source), cutoff, &mut out.stderr)?
     } else {
-        scan_sessions(&view, knobs, Path::new(&source), cutoff, &mut out.stderr)?.todo
+        let scan = scan_sessions(&view, knobs, Path::new(&source), cutoff, &mut out.stderr)?;
+        if args.status {
+            let ready = collect_status::print_status(env, &view, knobs, &source, &scan, out)?;
+            return collect_status::finish(
+                env,
+                &view,
+                knobs,
+                &run_id,
+                true,
+                &scan,
+                ready,
+                args.strict,
+                out,
+            )
+            .await;
+        }
+        scan.todo
     };
 
     let batch: Vec<&PathBuf> = if args.now {
