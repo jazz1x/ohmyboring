@@ -209,6 +209,7 @@ pub fn extract_json(text: &str) -> Option<Value> {
 }
 
 /// What one HTTP exchange came to.
+#[derive(Debug)]
 enum Reply {
     Body(Value),
     /// A status the caller maps to a stderr line and a `None`.
@@ -351,15 +352,20 @@ impl Model {
         let count = |key: &str| {
             resp.pointer(&format!("/usage/{key}"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0)
         };
         self.usage.calls += 1;
-        self.usage.input_tokens += count("input_tokens");
-        self.usage.output_tokens += count("output_tokens");
+        // Python reads `resp.usage.input_tokens` and raises when it is not there. A reply that
+        // names no tokens must not be booked as free, so the run fails where everyone can see it.
+        let (Some(input), Some(output)) = (count("input_tokens"), count("output_tokens")) else {
+            return Err(Crash(
+                "AttributeError: the reply carries no usage.input_tokens / usage.output_tokens"
+                    .to_owned(),
+            ));
+        };
+        self.usage.input_tokens += input;
+        self.usage.output_tokens += output;
         out.warn(&format!(
-            "[distill-session] usage input_tokens={} output_tokens={}",
-            count("input_tokens"),
-            count("output_tokens")
+            "[distill-session] usage input_tokens={input} output_tokens={output}"
         ));
         if let Some(reason @ ("refusal" | "max_tokens")) =
             resp.get("stop_reason").and_then(Value::as_str)
@@ -450,18 +456,32 @@ async fn read_json(req: reqwest::RequestBuilder) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
-/// `retry-after-ms`, then `retry-after` (seconds), as the SDK reads them; a wait of 0 or less, or one
-/// past [`MAX_SERVER_WAIT`], names nothing.
+/// `retry-after-ms`, then `retry-after` (a number of seconds, or an HTTP date), as the SDK reads
+/// them; a wait of 0 or less, or one past [`MAX_SERVER_WAIT`], names nothing.
 fn server_wait(headers: &reqwest::header::HeaderMap) -> Option<f64> {
-    let number = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| strip(v).parse::<f64>().ok())
+    server_wait_at(headers, chrono::Utc::now())
+}
+
+fn server_wait_at(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f64> {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let number = |name: &str| text(name).and_then(|v| strip(v).parse::<f64>().ok());
+    // `email.utils.parsedate_tz`: the date a server gives instead of a count of seconds
+    let date = |name: &str| {
+        text(name)
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(strip(v)).ok())
+            .map(|at| {
+                #[allow(clippy::cast_precision_loss)]
+                let millis = (at.with_timezone(&chrono::Utc) - now).num_milliseconds() as f64;
+                millis / 1000.0
+            })
     };
     let seconds = number("retry-after-ms")
         .map(|ms| ms / 1000.0)
-        .or_else(|| number("retry-after"))?;
+        .or_else(|| number("retry-after"))
+        .or_else(|| date("retry-after"))?;
     (seconds > 0.0 && seconds <= MAX_SERVER_WAIT).then_some(seconds)
 }
 
@@ -543,8 +563,163 @@ async fn send_with_retries(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What a scripted server does with one connection.
+    #[derive(Clone, Copy)]
+    enum Serve {
+        /// read the request, then close with no reply at all
+        Drop,
+        /// promise 200 bytes, send 10 and close
+        CutMidBody,
+        /// read the request and say nothing for longer than the client waits
+        Hang,
+        /// a complete 200 with this body
+        Answer(&'static str),
+    }
+
+    /// A server on 127.0.0.1 (random port) that plays `script` one connection at a time and
+    /// repeats its last step; returns its URL and how many connections it took.
+    fn serve(script: Vec<Serve>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let step = script[count.fetch_add(1, Ordering::SeqCst).min(script.len() - 1)];
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                // headers, then as many body bytes as they promise
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let promised = text
+                            .split("content-length: ")
+                            .nth(1)
+                            .and_then(|r| r.split("\r\n").next())
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= end + 4 + promised {
+                            break;
+                        }
+                    }
+                }
+                match step {
+                    Serve::Drop => {}
+                    Serve::CutMidBody => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 200\r\n\r\n0123456789",
+                        );
+                    }
+                    Serve::Hang => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(3));
+                            drop(stream);
+                        });
+                    }
+                    Serve::Answer(body) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+            }
+        });
+        (url, taken)
+    }
+
+    /// `send_with_retries` against a script, with the client waiting 300 ms for a read.
+    fn tries(script: Vec<Serve>) -> (Reply, usize) {
+        let (url, taken) = serve(script);
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let reply = rt.block_on(send_with_retries(&client, &url, &json!({"a": 1}), |r| r));
+        (reply, taken.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_connection_that_dies_before_any_reply_is_tried_again() {
+        let (reply, taken) = tries(vec![Serve::Drop, Serve::Answer("{\"ok\": 1}")]);
+        assert!(
+            matches!(&reply, Reply::Body(v) if v == &json!({"ok": 1})),
+            "{reply:?}"
+        );
+        assert_eq!(taken, 2);
+    }
+
+    #[test]
+    fn a_reply_cut_in_the_middle_of_its_body_is_tried_again() {
+        let (reply, taken) = tries(vec![Serve::CutMidBody, Serve::Answer("{\"ok\": 2}")]);
+        assert!(
+            matches!(&reply, Reply::Body(v) if v == &json!({"ok": 2})),
+            "{reply:?}"
+        );
+        assert_eq!(taken, 2);
+    }
+
+    #[test]
+    fn a_read_that_times_out_is_tried_again() {
+        let (reply, taken) = tries(vec![Serve::Hang, Serve::Answer("{\"ok\": 3}")]);
+        assert!(
+            matches!(&reply, Reply::Body(v) if v == &json!({"ok": 3})),
+            "{reply:?}"
+        );
+        assert_eq!(taken, 2);
+    }
+
+    #[test]
+    fn the_tries_are_bounded_and_the_last_failure_is_what_comes_back() {
+        let (reply, taken) = tries(vec![Serve::Drop]);
+        assert!(matches!(reply, Reply::Connection(_)), "{reply:?}");
+        assert_eq!(taken, 1 + usize::try_from(MAX_RETRIES).unwrap());
+    }
+
+    #[test]
+    fn a_retry_after_date_is_waited_like_seconds_and_capped() {
+        let now = chrono::Utc::now();
+        let header = |at: chrono::DateTime<chrono::Utc>| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(
+                "retry-after",
+                at.to_rfc2822().replace("+0000", "GMT").parse().unwrap(),
+            );
+            h
+        };
+        let near = server_wait_at(&header(now + chrono::Duration::seconds(5)), now).unwrap();
+        assert!((near - 5.0).abs() < 1.1, "{near}");
+        assert_eq!(
+            server_wait_at(&header(now + chrono::Duration::seconds(300)), now),
+            None
+        );
+        assert_eq!(
+            server_wait_at(&header(now - chrono::Duration::seconds(5)), now),
+            None
+        );
+        let mut seconds = reqwest::header::HeaderMap::new();
+        seconds.insert("retry-after", "7".parse().unwrap());
+        assert_eq!(server_wait_at(&seconds, now), Some(7.0));
+    }
 
     #[test]
     fn a_fenced_reply_with_prose_after_it_reads_as_its_first_object() {
