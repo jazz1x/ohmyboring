@@ -483,6 +483,7 @@ fn scenes() -> Vec<Case> {
     cases.extend(score_scenes());
     cases.extend(posted_scenes());
     cases.extend(link_scenes());
+    cases.extend(quote_scenes());
     cases.extend(fit_scenes());
     cases.extend(door_scenes());
     cases
@@ -2396,6 +2397,61 @@ fn posted_scenes() -> Vec<Case> {
             vec![],
             |c| {
                 put(c, "card_proposal", tiny(9, TODAY_AT));
+            },
+        ),
+    ]
+}
+
+/// One posted proposal whose cited quote is `quote`.
+fn quoted(quote: &str) -> Value {
+    let mut row = posted(CARD_TS, 0, NOTE_A, "alpha", TODAY_AT);
+    row["attributes"]["evidence"][0]["quote"] = json!(quote);
+    row
+}
+
+/// C-CARD-POLISH1 W2: a long quote is cut on a sentence or a word, never mid-word.
+fn quote_scenes() -> Vec<Case> {
+    vec![
+        with(
+            "polish-quote-cut-on-a-sentence",
+            vec![
+                Expect::Has("되풀이되었다."),
+                Expect::Lacks("그래서 다음 배포부터는"),
+            ],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted(
+                        "배포 전에 점검표를 훑지 않아 사고가 두 번 났고 같은 실수가 석 달 동안 세 번이나 되풀이되었다. \
+                         그래서 다음 배포부터는 점검표를 소리 내어 읽고 나서 시작하기로 팀이 합의했다.",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-quote-cut-on-a-word",
+            vec![Expect::Has("절대 경로로…"), Expect::Lacks("고정한다")],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted(
+                        "CARGO_TARGET_DIR 가 상대 경로면 워크트리마다 다른 폴더를 가리켜서 빌드가 매번 처음부터 다시 돌고 \
+                         디스크도 같이 불어난다 그래서 절대 경로로 고정한다",
+                    )],
+                );
+            },
+        ),
+        with(
+            "polish-quote-stored-cut-off",
+            vec![Expect::Has("끝에 합친…")],
+            |c| {
+                put(
+                    c,
+                    "card_proposal",
+                    vec![quoted("여러 PR 을 연달아 머지하면, 끝에 합친")],
+                );
             },
         ),
     ]

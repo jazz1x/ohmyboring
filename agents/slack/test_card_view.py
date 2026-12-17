@@ -257,6 +257,50 @@ class CardI18nTests(unittest.TestCase):
         self.assertIsNotNone(_HANGUL.search("今日の提案 오늘"))
 
 
+class QuoteShownTests(unittest.TestCase):
+    """C-CARD-POLISH1 W2: a long quote is cut on a sentence or a word, never mid-word."""
+
+    def test_a_short_whole_sentence_shows_as_is(self):
+        self.assertEqual(
+            cv.quote_shown("배포 전에 점검표를 훑지 않아 사고가 두 번 났다."),
+            "배포 전에 점검표를 훑지 않아 사고가 두 번 났다.",
+        )
+
+    def test_a_long_quote_is_cut_on_the_last_sentence_end_in_the_limit(self):
+        first = "첫 문장은 여기서 끝납니다 그리고 이 문장은 조금 더 길게 이어집니다."
+        quote = first + " 둘째 문장은 한계를 넘어서 잘려야 합니다 그래서 보이지 않습니다 정말로요."
+        self.assertEqual(cv.quote_shown(quote, 40), first)
+
+    def test_without_a_sentence_end_the_cut_falls_on_a_word(self):
+        quote = (
+            "CARGO_TARGET_DIR 가 상대 경로면 워크트리마다 다른 폴더를 가리켜서 빌드가 매번 처음부터 다시 돈다"
+        )
+        shown = cv.quote_shown(quote, 40)
+        self.assertTrue(shown.endswith("…"))
+        self.assertLessEqual(len(shown), 40)
+        self.assertIn(shown[:-1], quote)
+        self.assertEqual(quote[len(shown) - 1], " ", f"cut inside a word: {shown!r}")
+
+    def test_a_quote_stored_cut_off_gets_an_ellipsis(self):
+        self.assertEqual(
+            cv.quote_shown("여러 PR 을 연달아 머지하면, 끝에 합친"), "여러 PR 을 연달아 머지하면, 끝에 합친…"
+        )
+
+    def test_a_block_carries_the_cut_quote(self):
+        proposal = cc.Proposal(
+            subject="주어",
+            note="/vault/wiki/wiki-0900.md",
+            register="stalled",
+            bottleneck="병목 문장 열자 이상입니다",
+            advice="조언 문장 열자 이상입니다",
+            evidence=[cc.Evidence(note="/vault/wiki/wiki-0900.md", quote="가 " * 80, line=1)],
+        )
+        texts = next(b for b in cv.build_blocks([proposal], lang="ko") if b["type"] == "rich_text")
+        shown = texts["elements"][0]["elements"][0]["text"]
+        self.assertTrue(shown.endswith("…"))
+        self.assertLessEqual(len(shown), cv.EVIDENCE_QUOTE_CHARS)
+
+
 class CardV2ShapeTests(unittest.TestCase):
     """One test per AC3-AC8 — the v2 layout's shape, not a restatement of BuildBlocksTests."""
 

@@ -49,6 +49,7 @@ from card_types import (  # noqa: E402
     COMMENT_BLOCK_ID,
     COMMENT_CALLBACK_ID,
     COMMENT_MAX_CHARS,
+    MIN_QUOTE_CHARS,
     MORE_ACTION_PREFIX,
     SAMPLE_CONFIRM,
     UNCLEAR,
@@ -95,7 +96,11 @@ BLOCK_LIMIT = 50
 
 #: How much of a cited quote shows on the card — the note+line is the coordinate, the quote
 #: is just enough for the owner to recognize it without opening the note.
-EVIDENCE_QUOTE_CHARS = 60
+EVIDENCE_QUOTE_CHARS = 90
+#: A quote that ends on one of these (or a closing mark) reads as finished; any other ending
+#: gets a 「…」 so a sentence the vault itself stored cut off does not read as complete.
+_QUOTE_END_CHARS = ".!?。…)]」』\"'`다요죠까음함됨임"
+_SENTENCE_END_CHARS = ".!?。"
 #: Evidence lines shown per proposal — a candidate may ground on more, the card shows the head.
 EVIDENCE_LINES_SHOWN = 2
 
@@ -246,6 +251,20 @@ def _evidence_label(e: Evidence, strings: dict[str, str]) -> str:
     return f"\n{note_label(e.note)} L{e.line}{superseded}"
 
 
+def quote_shown(quote: str, limit: int = EVIDENCE_QUOTE_CHARS) -> str:
+    """The quote as the card shows it: whole when it fits, else cut on the last sentence end in
+    the first `limit` chars (past their middle), else on a word with 「…」 after it. A quote
+    that fits but does not end like a sentence was stored cut off — it gets the 「…」 too (only
+    from MIN_QUOTE_CHARS on: a stored quote is never shorter, so a shorter one is no quote)."""
+    if len(quote) <= limit:
+        tail = quote.rstrip()
+        return tail + "…" if len(tail) >= MIN_QUOTE_CHARS and tail[-1] not in _QUOTE_END_CHARS else tail
+    for i in range(limit - 1, limit // 2 - 1, -1):
+        if quote[i] in _SENTENCE_END_CHARS and (i + 1 == len(quote) or quote[i + 1].isspace()):
+            return quote[: i + 1]
+    return _cut_words(quote, limit)
+
+
 def _quote_block(evidence: list[Evidence], strings: dict[str, str]) -> dict:
     """A top-level `rich_text` block holding one `rich_text_quote` — Slack's `context` blocks
     only take mrkdwn/plain_text, never rich text, so the evidence quote cannot live there
@@ -254,7 +273,7 @@ def _quote_block(evidence: list[Evidence], strings: dict[str, str]) -> dict:
     for i, e in enumerate(evidence[:EVIDENCE_LINES_SHOWN]):
         if i:
             elements.append({"type": "text", "text": "\n\n"})
-        elements.append({"type": "text", "text": e.quote[:EVIDENCE_QUOTE_CHARS]})
+        elements.append({"type": "text", "text": quote_shown(e.quote)})
         elements.append({"type": "text", "text": _evidence_label(e, strings), "style": {"code": True}})
     return {"type": "rich_text", "elements": [{"type": "rich_text_quote", "elements": elements}]}
 

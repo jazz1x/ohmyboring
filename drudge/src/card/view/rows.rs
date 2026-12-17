@@ -7,7 +7,7 @@
 
 use super::text::{
     escape_mrkdwn, evidence_excerpt, flat_note, head, is_korean, is_whole_sentence, mrkdwn_plain,
-    note_label, thousands,
+    note_label, quote_shown, thousands,
 };
 use crate::card::Stop;
 use crate::card::config::NoteLink;
@@ -24,7 +24,7 @@ pub const VALUE_CHAR_LIMIT: usize = 2000;
 /// Longest a value shows in its card — the same field cap the kb conflict card keeps.
 const VALUE_CARD_CHARS: usize = 200;
 /// How much of a cited quote shows on the card.
-const EVIDENCE_QUOTE_CHARS: usize = 60;
+const EVIDENCE_QUOTE_CHARS: usize = 90;
 /// Evidence lines shown per proposal.
 const EVIDENCE_LINES_SHOWN: usize = 2;
 const REPAIR_ICON: &str = "\u{1F9E9}";
@@ -379,7 +379,7 @@ fn quote_block(p: &Proposal, strings: &Strings) -> J {
         }
         elements.push(J::obj([
             ("type", J::str("text")),
-            ("text", J::str(head(&e.quote, EVIDENCE_QUOTE_CHARS))),
+            ("text", J::str(quote_shown(&e.quote, EVIDENCE_QUOTE_CHARS))),
         ]));
         let superseded = if e.superseded_by.is_empty() {
             String::new()
