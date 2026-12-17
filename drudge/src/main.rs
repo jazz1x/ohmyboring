@@ -213,6 +213,21 @@ enum Cmd {
         #[command(subcommand)]
         sub: CardCmd,
     },
+    /// Session distillation (replaces src/ohmyboring/distill). Opens no database
+    Distill {
+        #[command(subcommand)]
+        sub: DistillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DistillCmd {
+    /// Distill one queued session into a remembered note. Reads the queue item file; writes no
+    /// marker and removes no file (exit 1 = the try failed; a deferred try exits 0)
+    One {
+        /// a queue item (the JSON file under ~/.cache/boring-distill/queue)
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -562,6 +577,13 @@ async fn main() -> Result<()> {
                 drudge::card::morning::render_only(&env, args.clock()).await
             }
             CardCmd::Morning(args) => drudge::card::post::run(&env, args.clock()).await,
+        };
+        finish(&outcome);
+    }
+    if let Cmd::Distill { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            DistillCmd::One { file } => drudge::distill::one::run(&env, file).await,
         };
         finish(&outcome);
     }
@@ -1066,6 +1088,7 @@ async fn main() -> Result<()> {
         | Cmd::Hook { .. }
         | Cmd::Events { .. }
         | Cmd::Card { .. }
+        | Cmd::Distill { .. }
         | Cmd::DoctorProbe { .. }
         | Cmd::Version => {}
         Cmd::Link { vault, full } => {

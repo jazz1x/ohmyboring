@@ -33,8 +33,25 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "distill_parity/flow_scenes.rs"]
+mod flow_scenes;
 #[path = "distill_parity/pure_scenes.rs"]
 mod pure_scenes;
+
+#[test]
+fn flow_scenes_match_the_python_worker() {
+    flow_scenes::compare_all();
+}
+
+#[test]
+fn a_run_that_spent_tokens_always_leaves_a_row_that_counts() {
+    flow_scenes::leak_scenes();
+}
+
+#[test]
+fn a_one_line_heading_body_is_not_sent_to_repair_as_empty() {
+    flow_scenes::heading_scene();
+}
 
 #[test]
 fn pure_scenes_match_the_python_modules() {
@@ -96,11 +113,14 @@ fn python_ready() {
 struct Seen {
     method: String,
     path: String,
+    query: String,
     content_type: String,
     authorization: String,
     api_key: String,
     anthropic_version: String,
     body: Value,
+    /// The body's bytes: the door's request is compared key order and all.
+    raw: String,
 }
 
 #[derive(Clone)]
@@ -139,8 +159,11 @@ impl Answer {
 
 struct Inner {
     script: Vec<Answer>,
+    /// What a GET is answered with, when it is not the script's turn (the engine's event read).
+    gets: Vec<Answer>,
     seen: Mutex<Vec<Seen>>,
     turn: AtomicUsize,
+    get_turn: AtomicUsize,
 }
 
 async fn serve_one(
@@ -161,17 +184,24 @@ async fn serve_one(
     inner.seen.lock().unwrap().push(Seen {
         method: method.to_string(),
         path: uri.path().to_owned(),
+        query: uri.query().unwrap_or_default().to_owned(),
         content_type: header("content-type"),
         authorization: header("authorization"),
         api_key: header("x-api-key"),
         anthropic_version: header("anthropic-version"),
         body: serde_json::from_slice(&body)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned())),
+        raw: String::from_utf8_lossy(&body).into_owned(),
     });
-    let turn = inner.turn.fetch_add(1, Ordering::SeqCst);
+    let (script, counter) = if method == Method::GET && !inner.gets.is_empty() {
+        (&inner.gets, &inner.get_turn)
+    } else {
+        (&inner.script, &inner.turn)
+    };
+    let turn = counter.fetch_add(1, Ordering::SeqCst);
     // The script's last answer repeats, so a scene that expects more calls than it scripted sees
     // the same answer again, never a hang.
-    let Some(answer) = inner.script.get(turn).or_else(|| inner.script.last()) else {
+    let Some(answer) = script.get(turn).or_else(|| script.last()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response =
@@ -192,14 +222,20 @@ struct Fake {
 
 impl Fake {
     fn start(script: Vec<Answer>) -> Self {
+        Self::start_with_gets(script, Vec::new())
+    }
+
+    fn start_with_gets(script: Vec<Answer>, gets: Vec<Answer>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         assert!(!REAL_PORTS.contains(&addr.port()));
         let inner = Arc::new(Inner {
             script,
+            gets,
             seen: Mutex::new(Vec::new()),
             turn: AtomicUsize::new(0),
+            get_turn: AtomicUsize::new(0),
         });
         let app = Router::new().fallback(serve_one).with_state(inner.clone());
         let (stop, rx) = tokio::sync::oneshot::channel::<()>();

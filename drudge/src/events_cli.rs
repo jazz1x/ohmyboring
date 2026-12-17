@@ -234,6 +234,12 @@ fn parse_offset(text: &str) -> Option<i64> {
 /// `events._parse_ts`: ISO text → an instant in UTC (no offset reads as UTC); `None` when it is
 /// empty or will not parse.
 pub fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
+    let (naive, offset) = parse_iso(value)?;
+    Some(naive.and_utc() - Span::seconds(offset.unwrap_or(0)))
+}
+
+/// The wall clock of an ISO time and its offset in seconds east of UTC (`None` = it names none).
+pub(crate) fn parse_iso(value: &str) -> Option<(NaiveDateTime, Option<i64>)> {
     if value.is_empty() {
         return None;
     }
@@ -253,7 +259,7 @@ pub fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
             return None;
         };
     if rest.is_empty() {
-        return Some(date.and_time(NaiveTime::MIN).and_utc());
+        return Some((date.and_time(NaiveTime::MIN), None));
     }
     let mut chars = rest.chars();
     chars.next()?;
@@ -261,12 +267,11 @@ pub fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
     let split = tail.find(['+', '-']).unwrap_or(tail.len());
     let clock = parse_clock(&tail[..split])?;
     let offset = if split == tail.len() {
-        0
+        None
     } else {
-        parse_offset(&tail[split..])?
+        Some(parse_offset(&tail[split..])?)
     };
-    let naive: NaiveDateTime = date.and_time(clock);
-    Some(naive.and_utc() - Span::seconds(offset))
+    Some((date.and_time(clock), offset))
 }
 
 // ───────────────────────── the engine read ─────────────────────────
@@ -303,6 +308,22 @@ pub(crate) async fn fetch_engine_events(
     event_name: &str,
     out: &mut Outcome,
 ) -> Result<Option<Vec<Map<String, Value>>>, String> {
+    let limit_text = limit.to_string();
+    fetch_engine_events_query(
+        env,
+        &[("limit", limit_text.as_str()), ("event", event_name)],
+        out,
+    )
+    .await
+}
+
+/// [`fetch_engine_events`] with the query the caller names, in the order it names it
+/// (`events._fetch_engine_events(limit, component, event_name, status, since_hours)`).
+pub(crate) async fn fetch_engine_events_query(
+    env: &Env,
+    params: &[(&str, &str)],
+    out: &mut Outcome,
+) -> Result<Option<Vec<Map<String, Value>>>, String> {
     let Some(url) = events::sink_url(env) else {
         return Ok(None);
     };
@@ -313,13 +334,10 @@ pub(crate) async fn fetch_engine_events(
         ));
         return Ok(None);
     }
-    let limit_text = limit.to_string();
-    let Some(query) = reqwest::Url::parse_with_params(
-        "http://q/",
-        [("limit", limit_text.as_str()), ("event", event_name)],
-    )
-    .ok()
-    .and_then(|u| u.query().map(str::to_owned)) else {
+    let Some(query) = reqwest::Url::parse_with_params("http://q/", params)
+        .ok()
+        .and_then(|u| u.query().map(str::to_owned))
+    else {
         return Ok(None);
     };
     let span = timeout(env);

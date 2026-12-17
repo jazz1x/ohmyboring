@@ -1,0 +1,49 @@
+//! `drudge distill one <queue item file>`: what the ingest worker's drain does for one session —
+//! ask the daily budget, then distill — without its marker and queue bookkeeping.
+
+use super::budget;
+use super::run::{DistillResult, Session, distill_session};
+use crate::hook::queue::parse_item;
+use crate::hook::{Env, Outcome};
+use std::path::Path;
+
+fn refuse(mut out: Outcome, why: &str) -> Outcome {
+    out.warn(&format!("[distill-one] {why}"));
+    out.exit = 2;
+    out
+}
+
+/// Distill the session the file holds. Prints `ok`, `failed: <reason>` or `deferred: <reason>`;
+/// exits 1 only for a failed try (a deferred one is not a failure: the item waits).
+pub async fn run(env: &Env, file: &Path) -> Outcome {
+    let mut out = Outcome::default();
+    let text = match std::fs::read(file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => return refuse(out, &format!("cannot read {}: {e}", file.display())),
+    };
+    let Some(item) = parse_item(&text) else {
+        return refuse(out, &format!("{} is not a queue item", file.display()));
+    };
+    let session = Session {
+        text: &item.text,
+        origin: &item.origin,
+        repo: &item.repo,
+        session_id: &item.session_id,
+        since: item.since.map(|s| s.secs),
+        until: item.until,
+    };
+    let result = match budget::drain_reason(env, &mut out).await {
+        Err(crash) => DistillResult::Failed(crash.0),
+        Ok(Some(reason)) => DistillResult::Deferred(reason),
+        Ok(None) => distill_session(env, session, &mut out).await,
+    };
+    out.stdout = match result {
+        DistillResult::Ok => "ok\n".to_owned(),
+        DistillResult::Deferred(reason) => format!("deferred: {reason}\n"),
+        DistillResult::Failed(reason) => {
+            out.exit = 1;
+            format!("failed: {reason}\n")
+        }
+    };
+    out
+}

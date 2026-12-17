@@ -170,7 +170,7 @@ fn normalized_body(body: &str, out: &mut Outcome) -> String {
     without_meta
 }
 
-fn has_hangul(text: &str) -> bool {
+pub(crate) fn has_hangul(text: &str) -> bool {
     text.chars().any(|c| ('가'..='힣').contains(&c))
 }
 
