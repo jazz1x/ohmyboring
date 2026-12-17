@@ -40,6 +40,8 @@ use std::time::Duration;
 mod codex_hook;
 #[path = "collect_parity/collectors.rs"]
 mod collectors;
+#[path = "collect_parity/fuzz.rs"]
+mod fuzz;
 
 /// Which program a scene runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,21 @@ pub struct File {
     pub path: String,
     pub body: String,
     pub ago: Option<f64>,
+    /// Bytes written instead of `body` (a file that is not UTF-8).
+    pub raw: Option<Vec<u8>>,
+    /// Permission bits set after writing (a file nobody may read).
+    pub mode: Option<u32>,
+}
+
+impl File {
+    pub fn raw(mut self, bytes: &[u8]) -> Self {
+        self.raw = Some(bytes.to_vec());
+        self
+    }
+    pub fn mode(mut self, mode: u32) -> Self {
+        self.mode = Some(mode);
+        self
+    }
 }
 
 pub fn file(path: &str, body: &str) -> File {
@@ -62,14 +79,15 @@ pub fn file(path: &str, body: &str) -> File {
         path: path.to_owned(),
         body: body.to_owned(),
         ago: None,
+        raw: None,
+        mode: None,
     }
 }
 
 pub fn aged(path: &str, body: &str, ago: f64) -> File {
     File {
-        path: path.to_owned(),
-        body: body.to_owned(),
         ago: Some(ago),
+        ..file(path, body)
     }
 }
 
@@ -166,6 +184,22 @@ async fn answer(State(engine): State<Engine>, uri: Uri, body: Bytes) -> (StatusC
             let lock = engine.lock_path.lock().unwrap().clone();
             let held = lock.and_then(|p| std::fs::read_to_string(p).ok());
             engine.locks.lock().unwrap().push(held);
+            // A scene may have another collector take the lock over while this one runs: a lock
+            // of a live process (this test's) on another host, so it is not ours to delete.
+            let steal = engine
+                .script
+                .lock()
+                .unwrap()
+                .get("health")
+                .and_then(|h| h.get("steal_lock"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if steal && let Some(p) = engine.lock_path.lock().unwrap().clone() {
+                let _ = std::fs::write(
+                    p,
+                    format!("{}\nother-host\n{:?}\nhost\n", std::process::id(), t0()),
+                );
+            }
             "health"
         }
         "/events" => "events",
@@ -292,6 +326,16 @@ fn stub_bin(work: &Path) -> PathBuf {
             "crontab",
             "#!/bin/sh\n[ -n \"$STUB_CRONTAB_TEXT\" ] && { printf '%s\\n' \"$STUB_CRONTAB_TEXT\"; exit 0; }\nexit 1\n",
         ),
+        // The real `uname`, after leaving a file where the scene says: the collector asks for
+        // its host name between looking at the markers and taking the lock, which is the moment
+        // another collector could have finished a session of this batch.
+        (
+            "uname",
+            "#!/bin/sh\n\
+             [ -n \"$STUB_UNAME_TOUCH\" ] && : > \"$STUB_UNAME_TOUCH\"\n\
+             [ -n \"$STUB_UNAME_LOCK\" ] && { [ -e \"$STUB_UNAME_LOCK\" ] && echo present || echo absent; } > \"$STUB_UNAME_LOCK.seen\"\n\
+             exec /usr/bin/uname \"$@\"\n",
+        ),
     ] {
         use std::os::unix::fs::PermissionsExt as _;
         let p = dir.join(name);
@@ -412,9 +456,16 @@ pub fn run_side(
     for f in &scene.files {
         let path = home.join(&f.path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, expand(&f.body, &home, cwd)).unwrap();
+        match &f.raw {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => std::fs::write(&path, expand(&f.body, &home, cwd)).unwrap(),
+        }
         if let Some(ago) = f.ago {
             set_mtime(&path, t0() - ago);
+        }
+        if let Some(mode) = f.mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
     }
     if scene.host_loaded {

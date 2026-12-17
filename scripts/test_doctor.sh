@@ -251,6 +251,9 @@ make_case() {
     home="$case_dir/home"
     boring="$case_dir/boring"
 
+    # The Codex session folder is there (empty): a folder that is not there is not "no sessions",
+    # it is not measured, and strict says so (the scenes below remove it on purpose).
+    mkdir -p "$home/.codex/sessions"
     mkdir -p "$home/.claude" "$home/.cache/boring-distill/queue" "$boring/vault/wiki" "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/adapters" "$boring/scripts"
     touch "$boring/agents/codex/collect-sessions.py"
     touch "$boring/agents/shared/agent_wiring.py"
@@ -2249,6 +2252,39 @@ grep -qF "[codex-status] readiness_issue no codex ingestion scheduler active" "$
     exit 1
 }
 not_measurable "a Codex status that is not ready is red with its own flag" "$TMP/codex-no-worker" "Codex session ingestion status failed" any failed_codex
+
+# What failed is said, not "too old": a CLI that cannot even print `collect codex --help` for another
+# reason (a missing library, say) is red with its own exit code and first line.
+make_case "$TMP/nm-collect-broken" yes
+write_host_cli "$TMP/nm-collect-broken/boring/drudge/target/release/drudge" '[ "${1:-}" = collect ] && { echo "dyld: Library not loaded: libssl.dylib" >&2; exit 3; }
+case "${1:-}" in
+  version) exit 0 ;;
+  vector-check) echo "backend=pgvector — 해당 없음 (boring.json does not ask for surreal)"; exit 0 ;;
+esac'
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/nm-collect-broken" "$TMP/nm-collect-broken.out" ) && { cat "$TMP/nm-collect-broken.out"; echo "FAIL: strict doctor passed with a host CLI whose collect --help fails" >&2; exit 1; }
+not_measurable "a collect --help that fails for another reason says what failed" "$TMP/nm-collect-broken" "collect codex --help' exited 3: dyld: Library not loaded: libssl.dylib" any failed_codex
+! grep -qF "host CLI too old" "$TMP/nm-collect-broken.out" || { cat "$TMP/nm-collect-broken.out"; echo "FAIL: a broken collect --help was reported as too old" >&2; exit 1; }
+
+# A Codex session folder that is not there is not measured: strict is red and names the folder. The
+# control is the same fixture with the folder present, which is green on this check.
+make_case "$TMP/codex-no-folder" yes
+rmdir "$TMP/codex-no-folder/home/.codex/sessions"
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-no-folder" "$TMP/codex-no-folder.out" ) && { cat "$TMP/codex-no-folder.out"; echo "FAIL: strict doctor passed with no Codex session folder" >&2; exit 1; }
+grep -qF "[codex-status] readiness_issue codex session folder not measured:" "$TMP/codex-no-folder.out" || {
+    cat "$TMP/codex-no-folder.out"
+    echo "FAIL: the Codex status did not say that the session folder was not measured" >&2
+    exit 1
+}
+grep -F "codex session folder not measured" "$TMP/codex-no-folder.out" | grep -qF "$TMP/codex-no-folder/home/.codex/sessions" || {
+    cat "$TMP/codex-no-folder.out"
+    echo "FAIL: the Codex status did not name the folder" >&2
+    exit 1
+}
+not_measurable "a missing Codex session folder is red with its own flag" "$TMP/codex-no-folder" "Codex session ingestion status failed" any failed_codex
+make_case "$TMP/codex-folder-control" yes
+( DOCTOR_TEST_HERMES_HOME="$TMP/rp/hermes" run_strict "$TMP/codex-folder-control" "$TMP/codex-folder-control.out" ) || { cat "$TMP/codex-folder-control.out"; echo "FAIL: strict doctor was red with the Codex session folder present" >&2; exit 1; }
+! grep -qF "codex session folder not measured" "$TMP/codex-folder-control.out" || { cat "$TMP/codex-folder-control.out"; echo "FAIL: the control said the folder was not measured" >&2; exit 1; }
+echo "ok - a present Codex session folder is measured and green"
 
 # Every no-host-CLI branch raises the flag of the check it speaks for: each note_no_drudge is
 # followed, within two lines, by a failed_* assignment (or shared_bad, which becomes failed_shared). A run with no binary cannot write the

@@ -82,7 +82,7 @@ pub(super) fn mark(env: &Env, session_id: &str) -> Result<(), Crash> {
     if env.nonempty("BORING_DISTILL_NO_MARK").is_some() || session_id.is_empty() {
         return Ok(());
     }
-    markers::mark_done(env, session_id)
+    markers::mark_done(env, session_id, None)
 }
 
 /// `distill_core.is_automated_run` — the first `[user]` turn opens like a tool driving itself.

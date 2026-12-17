@@ -9,8 +9,8 @@
 #![allow(clippy::single_match_else)]
 
 use super::collect::{
-    Settings, event, first_lines, glob_jsonl_one_down, head, limit, mtime_of, new_run_id, now,
-    run_fields, say, session_id_of, size_of, write_door_closed,
+    Settings, event, first_lines, flush_live, glob_jsonl_one_down, head, limit, mtime_of,
+    new_run_id, now, run_fields, say, session_id_of, size_of, write_door_closed,
 };
 use super::{Crash, Env, Outcome, distill, markers, pyfmt};
 use serde_json::{Value, json};
@@ -19,6 +19,161 @@ use std::time::Duration;
 
 const COMPONENT: &str = "claude-collector";
 const HOOK_LIMIT: Duration = Duration::from_secs(180);
+
+/// The per-session limit: 180 s, as in Python. `COLLECT_HOOK_LIMIT_S` shortens it for a test; it
+/// is not a knob Python has.
+fn hook_limit(env: &Env) -> Duration {
+    env.nonempty("COLLECT_HOOK_LIMIT_S")
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(HOOK_LIMIT, Duration::from_secs_f64)
+}
+
+/// The hook for one session, given up on after `limit`. A timeout that wraps the hook's future
+/// cannot fire while the hook is reading a transcript (the read never yields), so the hook runs
+/// on a thread of its own and this waits on its answer. When the limit passes, the hook is told
+/// it is cancelled: whatever it is still reading, it writes nothing to the queue or the markers
+/// afterwards. `None` is the timeout.
+async fn run_limited(limit: Duration, payload: String, env: &Env) -> Option<Outcome> {
+    run_limited_joinable(limit, payload, env).await.0
+}
+
+/// [`run_limited`], and the hook's thread too, so a test can wait for a hook that was given up on
+/// to run to its end and then look at what it left behind.
+async fn run_limited_joinable(
+    limit: Duration,
+    payload: String,
+    env: &Env,
+) -> (Option<Outcome>, std::thread::JoinHandle<()>) {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_env = env.with_cancel(flag.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|rt| rt.block_on(distill::run(&payload, &hook_env)));
+        let _ = tx.send(outcome);
+    });
+    let outcome = match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(Ok(outcome))) => Some(outcome),
+        Ok(Ok(Err(e))) => Some(Outcome {
+            stderr: format!("[omb-distill] crashed: cannot start the hook: {e}\n"),
+            exit: 1,
+            ..Outcome::default()
+        }),
+        // The thread ended without an answer (it panicked): this session failed, not timed out.
+        Ok(Err(_)) => Some(Outcome {
+            stderr: "[omb-distill] crashed: the hook panicked\n".to_owned(),
+            exit: 1,
+            ..Outcome::default()
+        }),
+        Err(_) => {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    };
+    (outcome, thread)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A Claude transcript of `turns` long user turns, big enough that reading it takes a while.
+    fn transcript(dir: &std::path::Path, turns: usize) -> String {
+        let text = "가".repeat(900);
+        let mut body = String::new();
+        for i in 0..turns {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            body.push_str(
+                &json!({"type": role, "timestamp": "2026-12-01T10:00:00Z", "cwd": "",
+                        "message": {"role": role, "content": format!("{i} {text}")}})
+                .to_string(),
+            );
+            body.push('\n');
+        }
+        let path = dir.join("c1.jsonl");
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn env_in(dir: &std::path::Path) -> Env {
+        Env::from_pairs(&[
+            ("HOME", dir.to_str().unwrap()),
+            ("BORING_DOOR_URL", "http://127.0.0.1:9"),
+            (
+                "BORING_EVENT_LOG",
+                dir.join("events.ndjson").to_str().unwrap(),
+            ),
+        ])
+    }
+
+    fn payload(path: &str) -> String {
+        json!({"transcript_path": path, "cwd": "", "session_id": "c1",
+               "hook_event_name": "Backfill"})
+        .to_string()
+    }
+
+    fn left_behind(dir: &std::path::Path) -> Vec<String> {
+        let root = dir.join(".cache/boring-distill");
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in read.flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    found.push(e.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found
+    }
+
+    /// A control: with time to spare the hook queues the session.
+    #[tokio::test]
+    async fn a_hook_inside_its_limit_queues_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = transcript(tmp.path(), 4);
+        let (out, thread) =
+            run_limited_joinable(Duration::from_secs(60), payload(&path), &env_in(tmp.path()))
+                .await;
+        thread.join().unwrap();
+        let out = out.unwrap();
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert_eq!(
+            left_behind(tmp.path()).len(),
+            2,
+            "{:?}",
+            left_behind(tmp.path())
+        );
+    }
+
+    /// The limit must hold while the transcript is being read (a synchronous read never yields to
+    /// a timer), and a hook given up on writes nothing to the queue or the markers afterwards.
+    #[tokio::test]
+    async fn a_slow_read_is_given_up_on_and_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = transcript(tmp.path(), 40_000);
+        let began = std::time::Instant::now();
+        let (out, thread) = run_limited_joinable(
+            Duration::from_millis(5),
+            payload(&path),
+            &env_in(tmp.path()),
+        )
+        .await;
+        let waited = began.elapsed();
+        assert!(out.is_none(), "the hook answered inside 5 ms: {out:?}");
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        thread.join().unwrap();
+        assert_eq!(left_behind(tmp.path()), Vec::<String>::new());
+    }
+}
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Copy, Default)]
@@ -260,9 +415,8 @@ async fn main(
             "session_id": sid,
             "hook_event_name": "Backfill",
         });
-        match tokio::time::timeout(HOOK_LIMIT, distill::run(&payload.to_string(), &hook_env)).await
-        {
-            Ok(hook) => {
+        match run_limited(hook_limit(env), payload.to_string(), &hook_env).await {
+            Some(hook) => {
                 out.stderr.push_str(&hook.stderr);
                 if hook.exit == 0 {
                     done += 1;
@@ -277,12 +431,13 @@ async fn main(
                     ),
                 );
             }
-            Err(_) => {
+            None => {
                 failed += 1;
                 timed_out += 1;
                 say(out, &format!("[{label}] timeout  {proj}"));
             }
         }
+        flush_live(out);
     }
     say(
         out,

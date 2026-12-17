@@ -349,7 +349,7 @@ static REMOTE_SLUG: LazyLock<Result<Regex, regex::Error>> =
 
 /// `distill_core.repo_slug` — the canonical repo name, or "" when there is no repo to name.
 /// `canonical` is `boring_config.canonical_repo`, called at the two places Python calls it.
-async fn repo_slug(canonical: &mut dyn FnMut(&str) -> String, cwd: &str) -> String {
+async fn repo_slug(canonical: &mut (dyn FnMut(&str) -> String + Send), cwd: &str) -> String {
     let url = git_remote_url(cwd).await;
     if !url.is_empty()
         && let Ok(re) = &*REMOTE_SLUG

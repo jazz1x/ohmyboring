@@ -564,6 +564,9 @@ async fn main() -> Result<()> {
     // /health; like the hook they must not wait on (or fail with) the engine's own config.
     if let Cmd::Collect { sub } = &cli.cmd {
         let env = drudge::hook::Env::from_process();
+        // Each session's line reaches the terminal (or launchd's log) when it happens, so a run
+        // that is killed half way has still said what it finished.
+        drudge::hook::collect::set_live(true);
         let outcome = match sub {
             CollectCmd::Codex {
                 now,

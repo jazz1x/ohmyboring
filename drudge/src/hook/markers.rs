@@ -91,6 +91,9 @@ fn transition_with(
     text: &str,
     clear: &[&str],
 ) -> Result<(), Crash> {
+    if env.cancelled() {
+        return Ok(());
+    }
     std::fs::create_dir_all(mark_dir(env)).map_err(|e| io_crash("create marker dir", &e))?;
     std::fs::write(path(env, session_id, target), text)
         .map_err(|e| io_crash("write marker", &e))?;
@@ -198,11 +201,88 @@ pub fn is_retry(env: &Env, session_id: &str, ttl: Option<f64>) -> bool {
 }
 
 /// `markers.mark_done` — a done marker, and no pending, retry or dead one beside it.
-pub fn mark_done(env: &Env, session_id: &str) -> Result<(), Crash> {
-    transition(env, session_id, "ts", &["pending", "retry", "dead"])
+///
+/// `upto` is when the distilled text was taken from the transcript: the marker's mtime is set to
+/// it, so `done_time` says how far the session is already in memory and not when the worker ran.
+pub fn mark_done(env: &Env, session_id: &str, upto: Option<f64>) -> Result<(), Crash> {
+    transition(env, session_id, "ts", &["pending", "retry", "dead"])?;
+    if let Some(at) = upto
+        && !env.cancelled()
+    {
+        set_mtime(&path(env, session_id, "ts"), at)?;
+    }
+    Ok(())
+}
+
+/// `os.utime(path, (at, at))` — a time before the epoch is the `OverflowError` Python's float
+/// would not raise on every platform, so it is refused the same way here.
+fn set_mtime(file: &std::path::Path, at: f64) -> Result<(), Crash> {
+    if !at.is_finite() || at < 0.0 {
+        return Err(Crash("OverflowError: timestamp out of range".to_owned()));
+    }
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(at);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .and_then(|f| f.set_modified(stamp))
+        .map_err(|e| io_crash("set marker time", &e))
 }
 
 /// `markers.mark_pending` — a pending marker; a retry marker stays, it holds the attempt count.
 pub fn mark_pending(env: &Env, session_id: &str) -> Result<(), Crash> {
     transition(env, session_id, "pending", &["ts", "dead"])
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn env_in(dir: &std::path::Path) -> Env {
+        Env::from_pairs(&[]).with_mark_dir(dir.to_str().unwrap())
+    }
+
+    /// `test_distill_queue.py`: `mark_done("s1", upto=10.0)` leaves the marker stamped 10.0, and
+    /// clears the pending, retry and dead markers beside it.
+    #[test]
+    fn mark_done_stamps_the_marker_with_upto_and_clears_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        for suffix in ["pending", "retry", "dead"] {
+            std::fs::write(path(&env, "s1", suffix), "1.0").unwrap();
+        }
+        mark_done(&env, "s1", Some(10.0)).unwrap();
+        assert_eq!(mtime(&path(&env, "s1", "ts")), Some(10.0));
+        for suffix in ["pending", "retry", "dead"] {
+            assert!(!path(&env, "s1", suffix).exists(), "{suffix} left behind");
+        }
+    }
+
+    #[test]
+    fn mark_done_without_upto_stamps_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        mark_done(&env, "s1", None).unwrap();
+        let at = mtime(&path(&env, "s1", "ts")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!((now - at).abs() < 60.0, "{at} vs {now}");
+    }
+
+    #[test]
+    fn mark_done_upto_a_fractional_time_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        mark_done(&env, "s1", Some(1_700_000_000.5)).unwrap();
+        assert_eq!(mtime(&path(&env, "s1", "ts")), Some(1_700_000_000.5));
+    }
+
+    #[test]
+    fn mark_done_upto_before_the_epoch_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path());
+        assert!(mark_done(&env, "s1", Some(-1.0)).is_err());
+    }
 }

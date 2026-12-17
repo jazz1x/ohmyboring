@@ -72,6 +72,9 @@ pub struct Env {
     /// Where the markers live when it is not under `$HOME` — the hermes container mirrors the
     /// host's cache at `/host/.cache/boring-distill` (`markers.set_mark_dir`).
     mark_dir: Option<std::path::PathBuf>,
+    /// Set by a caller that gave up on this run (a time limit): from then on the run writes
+    /// nothing to the queue or the markers, whatever it was still in the middle of reading.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// `<root>` of an executable path shaped `<root>/drudge/target/<profile>/drudge`.
@@ -96,7 +99,24 @@ impl Env {
             vars: std::env::vars().collect(),
             checkout_root,
             mark_dir: None,
+            cancel: None,
         }
+    }
+
+    /// This environment tied to `flag`: once the flag is set, [`Env::cancelled`] is true.
+    #[must_use]
+    pub fn with_cancel(&self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let mut next = self.clone();
+        next.cancel = Some(flag);
+        next
+    }
+
+    /// The caller of this run has given up on it: write nothing more.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// This environment with one more variable set — `env = dict(os.environ); env[name] = value`
@@ -131,6 +151,7 @@ impl Env {
                 .collect(),
             checkout_root: None,
             mark_dir: None,
+            cancel: None,
         }
     }
 
