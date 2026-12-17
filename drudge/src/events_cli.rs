@@ -6,6 +6,7 @@
 //! ([`crate::hook::events`]); the reads follow `events.py` line by line, Python's slice and
 //! truthiness quirks included, because the doctor lines are built from them.
 
+use crate::distill::resolution_event::UNFINISHED_REASONS;
 use crate::hook::pyfmt::{py_str, splitlines, strip, truthy, utf8_error_text};
 use crate::hook::{Env, Outcome, events};
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -516,6 +517,24 @@ fn env_int(env: &Env, name: &str, default: i64) -> Result<i64, String> {
     }
 }
 
+/// Where `items[-limit:]` starts: 0 is the whole list, a negative limit drops that many from the front.
+fn tail_start(len: usize, limit: i64) -> usize {
+    match limit {
+        n if n > 0 => len.saturating_sub(usize::try_from(n).unwrap_or(usize::MAX)),
+        0 => 0,
+        n => len.min(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)),
+    }
+}
+
+/// A run that spent tokens and ended with no verdict says nothing about the note, so it must not
+/// replace the session's earlier verdict (a failure, then one of these, would read as none).
+fn is_unfinished(event: &Map<String, Value>) -> bool {
+    event
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| UNFINISHED_REASONS.contains(&r))
+}
+
 /// `--recent-resolution-failures [--max N] [--hours H]`.
 pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>) -> Outcome {
     let hours = match hours {
@@ -545,7 +564,9 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
     let mut latest: Vec<((String, String), usize)> = Vec::new();
     let mut anonymous: Vec<usize> = Vec::new();
     for (idx, event) in rows.iter().enumerate() {
-        if event.get("event").and_then(Value::as_str) != Some("distill_resolution") {
+        if event.get("event").and_then(Value::as_str) != Some("distill_resolution")
+            || is_unfinished(event)
+        {
             continue;
         }
         if let Some(ts) = parse_ts(&text_of(event, "ts"))
@@ -578,17 +599,7 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
         )
         .collect();
     failures.sort_unstable();
-    // `failures[-limit:]`: 0 is the whole list, a negative limit drops that many from the front.
-    let start = match max {
-        n if n > 0 => failures
-            .len()
-            .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX)),
-        0 => 0,
-        n => failures
-            .len()
-            .min(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)),
-    };
-    let failures = &failures[start..];
+    let failures = &failures[tail_start(failures.len(), max)..];
     let log = events::spool_path(env);
     if failures.is_empty() {
         out.stdout = format!("resolution_quality recent_failures=0 log={log}\n");
@@ -843,6 +854,62 @@ mod tests {
         assert_eq!(parse_field("e=  ").unwrap().1, Value::String(String::new()));
         assert!(parse_field("novalue").is_err());
         assert!(parse_field(" =1").is_err());
+    }
+
+    /// d4's exit for a spool holding these rows of session `s`, oldest first.
+    fn d4(rows: &[Value]) -> i32 {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.ndjson");
+        let now = Utc::now().to_rfc3339();
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["ts"] = Value::String(now.clone());
+                r["event"] = Value::String("distill_resolution".into());
+                r["session_id"] = Value::String("s".into());
+                r["resolution"] = Value::String("evidence".into());
+                r.to_string()
+            })
+            .collect();
+        std::fs::write(&log, lines.join("\n")).unwrap();
+        let log = log.to_string_lossy().into_owned();
+        let env = Env::from_pairs(&[("BORING_EVENT_SINK", "spool"), ("BORING_EVENT_LOG", &log)]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(recent_resolution_failures(&env, 3, Some(1)))
+            .exit
+    }
+
+    fn failed() -> Value {
+        serde_json::json!({"status": "failed", "verifier_status": "failed"})
+    }
+
+    fn unfinished(reason: &str) -> Value {
+        serde_json::json!({"status": "ok", "verifier_status": "skipped", "reason": reason})
+    }
+
+    #[test]
+    fn a_run_with_no_verdict_after_a_failure_leaves_it_red() {
+        for reason in UNFINISHED_REASONS {
+            assert_eq!(d4(&[failed(), unfinished(reason)]), 1, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_real_success_after_a_failure_goes_green_whatever_came_between() {
+        let pass = serde_json::json!({"status": "ok", "verifier_status": "pass", "remember_status": "remembered"});
+        assert_eq!(d4(&[failed(), unfinished("draft_unusable"), pass]), 0);
+    }
+
+    #[test]
+    fn only_runs_with_no_verdict_stay_green() {
+        let rows: Vec<Value> = UNFINISHED_REASONS.iter().map(|r| unfinished(r)).collect();
+        assert_eq!(d4(&rows), 0);
+        // a skip the model chose is a verdict about the session and still replaces a failure
+        assert_eq!(d4(&[failed(), unfinished("llm_skip")]), 0);
     }
 
     #[test]
