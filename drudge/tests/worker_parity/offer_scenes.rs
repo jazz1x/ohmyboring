@@ -355,6 +355,13 @@ fn scenes() -> Vec<Scene> {
                 session("-a", "retry1", fresh),
                 queued("queued1", 5.0),
                 session("-a", "queued1", fresh),
+                // a retry marker older than the TTL is a backoff that has run out: offered again
+                at(
+                    ".cache/boring-distill/stale1.retry",
+                    b"1700000000.0\n1",
+                    7200.0,
+                ),
+                session("-a", "stale1", fresh),
                 session("-a", "too_new", 5.0),
                 session("-a", "too_old", 40.0 * 24.0 * 3600.0),
                 at(".claude/projects/-a/tiny.jsonl", b"{}\n", fresh),
@@ -478,6 +485,7 @@ pub async fn run_all() {
     let eligible = python_left("who_is_not_eligible");
     let files = eligible["files"].as_object().unwrap();
     assert!(files.contains_key("queue/yes.json"), "{files:?}");
+    assert!(files.contains_key("queue/stale1.json"), "{files:?}");
     assert!(!files.contains_key("queue/too_new.json") && !files.contains_key("queue/tiny.json"));
     let short = python_left("too_short_is_done");
     assert!(short["files"].as_object().unwrap().contains_key("short.ts"));
