@@ -26,6 +26,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Fixed
 
+- **아침 카드 제안 문안이 한 가지 말투로, 이름을 지우지 않고 풀어서 온다 (C-CARD-POLISH1 W1)** — 제안을 다시 쓰는 단계가 영어 식별자를 「부품」「구성 요소」 같은 뭉뚱그린 말로 지워 뜻까지 지우던 것을, 이름을 그대로 쓰지 않되 무엇인지 풀어 쓰라고 바꿨다. 오늘 할 것은 「~하십시오」 하나로(봇이 약속하는 「~하겠습니다」·「~해 주세요」·「~할 것」 금지), 병목은 「~입니다」 같은 서술문으로 맺고, 인용한 기록이 이미 끝난 일이거나 풀렸을 수 있는 옛 지시면 오늘 할 일로 올리지 않고 `not_worth` 를 고르게 한다. 프롬프트는 Python(`card_advice.py`·`card_advice_write.py`)과 Rust(`advice_write/`)가 바이트까지 같다.
 - **긴 세션의 가운데 턴이 증류에 들어간다 (C-DISTILL-CHUNK1)** — claude 훅(12,000자)·hermes 워커의 창 훑기(8,000자)·백스톱(48,000자)이 앞뒤만 남기고 잘라 가운데가 원장에 안 들어갔다. 이제 기록을 통째로 큐에 넣고, 한도를 넘으면 턴 경계에서 조각으로 나눠 조각마다 증류한 뒤 노트 하나로 합친다(주장은 같은 subject/predicate 면 뒤 조각이 이김). 조각마다 하루 지출 한도를 보고, 상한(`BORING_DISTILL_MAX_CHUNKS`, 16)이나 한도에 걸리면 본문 첫 줄에 `조각 n/m 만 증류함` 을 적는다. 한도 이하 기록은 전과 같다. codex 훅의 자르기는 그대로다.
 
 - **sync no longer touches `ingested_at` on unchanged notes (C-SEATSTATE1)** — `heal_claim_edges` called `touch_ingested_at` whenever `upsert_claim_node_on` returned its static edge count (>0), so every note with a claim went dirty on every sync and the `project_links` pass rewrote nearly the whole corpus (dirty 99.7%, median 5,789.5s). It now touches only when edge rows were actually written.
