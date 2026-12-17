@@ -101,9 +101,88 @@ def dump():
         caps=card_view.RowCaps(repairs=1, advice=1, reviews=2),
         lang="ko",
     )
+    page_ts = "1790000050.000200"
+
+    def prop(i, long=0, pairs=None):
+        note = f"/vault/wiki/wiki-07{i:02d}.md"
+        p = card_types.Proposal(
+            subject=f"주어 {i}",
+            note=note,
+            register="stalled",
+            bottleneck="병목 문장이 열 자 이상이다 " + "가나다라 " * long,
+            advice="조언 문장이 열 자 이상이다 " + "마바사 " * long,
+            evidence=[card_types.Evidence(note=note, quote="근거 인용문 열자 이상", line=1)],
+        )
+        return p.model_copy(update={"pairs": pairs}) if pairs else p
+
+    def rev(i):
+        return card_types.ProposedVerdict(
+            session_id=f"sess-agent-{i}", note=f"/vault/wiki/wiki-07{i:02d}.md", kind="used", at=f"t-{i}"
+        )
+
+    def rep(i, **k):
+        return card_types.Repair(
+            subject=f"name-{i}",
+            variants=[f"name {i}", f"name-{i}", f"Name{i}"],
+            rows=3000 + i,
+            notes=20 + i,
+            **k,
+        )
+
+    def page(card, lane, ts=page_ts):
+        left = card_view.page_rows(
+            lane, [(r.idx, r.detail) for r in card.rows if r.lane == lane and not r.shown]
+        )
+        p = card_view.fit_page(lane, left, lang="ko")
+        return {
+            "blocks": p.blocks,
+            "shown": len(p.shown),
+            "left": len(p.left),
+            "rows": [
+                {"id": 500 + i, "observed_at": "2026-09-21T00:00:00+00:00", "attributes": r.fields(ts)}
+                for i, r in enumerate(p.rows)
+            ],
+        }
+
+    pair = card_types.ValuePair(
+        subject="s",
+        predicate="state",
+        value="새 값",
+        prior=card_types.SealedValue(
+            value="옛 값", note="/vault/wiki/wiki-0001.md", superseded_at="2026-10-28T01:00:00Z"
+        ),
+    )
+    big = card_view.build_card(
+        [prop(i, long=90) for i in range(9)],
+        repairs=[
+            rep(0, change_rows=1100, change_notes=7),
+            *[rep(i, change_rows=1000 + i, change_notes=5 + i) for i in range(1, 16)],
+        ],
+        repairs_total_groups=16,
+        reviews=[rev(i) for i in range(24)],
+        caps=card_view.RowCaps(repairs=1, advice=1, reviews=1),
+        lang="ko",
+    )
+    carousel = card_view.build_card(
+        [prop(1, pairs=[pair]), prop(2, pairs=[pair]), prop(3)],
+        lang="ko",
+        caps=card_view.RowCaps(repairs=1, advice=1, reviews=1),
+    )
+    concept = card_view.build_card([], repairs=[rep(0, kind="concept")], repairs_total_groups=1, lang="ko")
+    extra = {
+        "big": {"blocks": big.blocks, "rows": _entries(big.rows)},
+        "page_advice": page(big, "advice"),
+        "page_review": page(big, "review"),
+        "page_repair": page(big, "repair"),
+        "carousel": {"blocks": carousel.blocks, "rows": _entries(carousel.rows)},
+        "page_carousel": page(carousel, "advice"),
+        "concept": {"blocks": concept.blocks, "rows": _entries(concept.rows)},
+        "page_ts": page_ts,
+    }
     print(
         json.dumps(
             {
+                "extra": extra,
                 "card_ts": CARD_TS,
                 "plain": {"blocks": plain.blocks, "rows": _entries(plain.rows)},
                 "more": {"blocks": more.blocks, "rows": _entries(more.rows)},

@@ -40,6 +40,23 @@ impl<'a> Live<'a> {
     pub fn new(env: &'a Env, now: DateTime<Utc>) -> Result<Self, String> {
         let engine = env_float(env, "CARD_ENGINE_TIMEOUT", 30.0)?;
         let repair = env_float(env, "CARD_REPAIR_TIMEOUT", 600.0)?;
+        Self::with_timeouts(env, now, engine, repair)
+    }
+
+    /// [`Live::new`] for a press that is already refused for a bad setting: the settings that do
+    /// not parse fall back to their defaults, so the refusal can still be recorded as a 사건.
+    pub fn lenient(env: &'a Env, now: DateTime<Utc>) -> Result<Self, String> {
+        let engine = env_float(env, "CARD_ENGINE_TIMEOUT", 30.0).unwrap_or(30.0);
+        let repair = env_float(env, "CARD_REPAIR_TIMEOUT", 600.0).unwrap_or(600.0);
+        Self::with_timeouts(env, now, engine, repair)
+    }
+
+    fn with_timeouts(
+        env: &'a Env,
+        now: DateTime<Utc>,
+        engine: f64,
+        repair: f64,
+    ) -> Result<Self, String> {
         let raw = env.door_url();
         Ok(Self {
             env,

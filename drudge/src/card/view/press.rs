@@ -580,6 +580,13 @@ fn int_of(py: &Py, key: &str) -> Result<i64, Refusal> {
     }
 }
 
+fn opt_int(py: &Py, key: &str) -> Result<Option<i64>, Refusal> {
+    match py.get(key).map_err(|e| e.text)? {
+        None | Some(Py::None) => Ok(None),
+        Some(_) => int_of(py, key).map(Some),
+    }
+}
+
 fn string_of(py: &Py, key: &str) -> Result<String, Refusal> {
     match py.get(key).map_err(|e| e.text)? {
         Some(Py::Str(s)) => Ok(s.clone()),
@@ -709,6 +716,8 @@ fn repair_of(py: &Py) -> Result<Repair, Refusal> {
         variants,
         rows: int_of(py, "rows")?,
         notes: int_of(py, "notes")?,
+        change_rows: opt_int(py, "change_rows")?,
+        change_notes: opt_int(py, "change_notes")?,
         judgment,
         kind,
     })

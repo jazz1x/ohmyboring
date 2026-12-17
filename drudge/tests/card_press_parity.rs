@@ -38,12 +38,17 @@
 //!   other user), comment/unclear the door cannot store (19): S.
 //! - more: one message, records and handover, each lane, rows unreadable, Slack refuses, other user
 //!   or old card (7): S; second press on a lane sends nothing (1): R.
-//! - NOT covered, with the reason (the remaining 7): a press on a carousel card button (the fixture
-//!   card has no carousel block), the same failure twice keeps the row, a retry leaves no old
-//!   failure line (the row text of a second press), page-row buttons work as on the first card,
-//!   an advice page row is judged against the page's own session, a page that still overflows
-//!   carries its own more button, a page the card left unopened leaves nothing seen (all four need
-//!   a second, larger card fixture and a page that was itself pressed).
+//! - the remaining 7 (a carousel card's button, the same failure twice, a retry over an old
+//!   failure line, page-row buttons, an advice page row judged against the page's own session, a
+//!   page that overflows again, a page whose rows are gone): S, in
+//!   `pages_cards_and_token_lists_match_the_plugin`, on the larger cards the fixture's driver
+//!   builds (`extra`: a big card, its pages, a carousel, a concept merge).
+//!
+//! Rust-only tests besides the scenes: a press that cannot start (claims folder, a setting that
+//! does not parse, a card nobody can read) leaves its 사건 and marks the row where it can; a
+//! malformed `card_comment` row is named and never printed; `BORING_OWNER_TOKEN` rides on the
+//! owner's ordinary presses and not on 맡길게요; a failed 맡길게요 can be pressed again; copies of
+//! one 더보기 or one 맡길게요 take effect once; a press waits on a card lock the test holds.
 //!
 //! Python is `$CARD_PRESS_PARITY_PYTHON`, else the checkout's `.venv/bin/python`, else `python3`;
 //! it needs the repo's dependencies. A python that cannot start is a red test, never a skip.
@@ -117,6 +122,7 @@ struct Card {
     ts: String,
     plain: Value,
     more: Value,
+    extra: Value,
 }
 
 fn load_cards() -> Card {
@@ -135,6 +141,7 @@ fn load_cards() -> Card {
         ts: v["card_ts"].as_str().unwrap().to_owned(),
         plain: v["plain"].clone(),
         more: v["more"].clone(),
+        extra: v["extra"].clone(),
     }
 }
 
@@ -180,6 +187,15 @@ struct Scene {
     timeout: Option<&'static str>,
     /// The Rust side's `OLLAMA_HOST` points nowhere that listens.
     ollama_dead: bool,
+    /// The cards the fake serves (the press's own `card_row` rows and `conversations.history`),
+    /// where the scene is not on the fixture's plain or more card.
+    cards: Option<Value>,
+    /// `SLACK_BOT_TOKEN` of both sides, where the scene is about the token itself.
+    token: Option<&'static str>,
+    /// More environment for the Rust side (a setting that does not parse).
+    env: Vec<(&'static str, &'static str)>,
+    /// The test holds the card's lock file until the press has stopped on it (Rust side only).
+    hold_lock: bool,
 }
 
 fn block_action(
@@ -242,6 +258,10 @@ fn scenes(card: &Card) -> Vec<Scene> {
         events_dead: Vec::new(),
         timeout: None,
         ollama_dead: false,
+        cards: None,
+        token: None,
+        env: Vec::new(),
+        hold_lock: false,
     };
     let press =
         |action: &str, value: Option<Value>| block_action(card, Which::Plain, action, value, OWNER);
@@ -849,7 +869,9 @@ impl World {
                 {
                     return Resp::Json(500, json!({"detail": "down"}));
                 }
-                let cards = if self.scene.which == Which::Plain {
+                let cards = if let Some(c) = &self.scene.cards {
+                    c
+                } else if self.scene.which == Which::Plain {
                     &self.card.plain
                 } else {
                     &self.card.more
@@ -880,7 +902,9 @@ impl World {
             }
             ("GET", "/slack/conversations.history") => {
                 let blocks = self.current.lock().unwrap().clone().unwrap_or_else(|| {
-                    let cards = if self.scene.which == Which::Plain {
+                    let cards = if let Some(c) = &self.scene.cards {
+                        c
+                    } else if self.scene.which == Which::Plain {
                         &self.card.plain
                     } else {
                         &self.card.more
@@ -940,6 +964,7 @@ fn conn(mut stream: TcpStream, world: &Arc<World>) {
             match k.as_str() {
                 "content-length" => length = v.parse().unwrap_or(0),
                 "authorization" => authorization = Some(v.to_owned()),
+                "x-boring-owner-token" => authorization = Some(format!("OWNER {v}")),
                 "connection" => close = v.eq_ignore_ascii_case("close"),
                 _ => {}
             }
@@ -1009,6 +1034,8 @@ struct Side {
     stderr: String,
     seen: Vec<(String, String, Option<String>, String)>,
     prompt: Option<String>,
+    /// With `hold_lock`: the Slack requests the press made while the test held the card's lock.
+    slack_while_held: Option<usize>,
 }
 
 fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
@@ -1084,7 +1111,8 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
         .env("BORING_CONFIG", &config)
         .env("BORING_SLACK_API_URL", format!("{base}/slack"))
         .env("BORING_DOOR_URL", &base)
-        .env("SLACK_BOT_TOKEN", TOKEN)
+        .env("SLACK_BOT_TOKEN", scene.token.unwrap_or(TOKEN))
+        .env("BORING_OWNER_TOKEN", "owner-fake")
         .env("SECRETARY_OWNER_ID", OWNER)
         .env(
             "OLLAMA_HOST",
@@ -1097,6 +1125,44 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
         .env("PRESS_PARITY_PROMPT_OUT", &prompt)
         .current_dir(dir)
         .stdin(Stdio::null());
+    if !python_side {
+        for (k, v) in &scene.env {
+            cmd.env(k, v);
+        }
+    }
+    // The test itself holds the card's lock file: the press must stop on it before it asks Slack
+    // anything. Released once the press has made its first request to the door (it is then on its
+    // way to the lock) and has had time to settle there; what Slack saw meanwhile is counted.
+    let held = (scene.hold_lock && !python_side).then(|| {
+        let locks = dir.join("press-state/cards");
+        std::fs::create_dir_all(&locks).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(locks.join(format!("card-{}.lock", card.ts)))
+            .unwrap();
+        file.lock().unwrap();
+        let world = Arc::clone(&world);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let door_seen = || !world.seen.lock().unwrap().is_empty();
+            while !door_seen() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let slack = world
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.target.starts_with("/slack/"))
+                .count();
+            drop(file);
+            slack
+        })
+    });
     // more presses started at the same moment against the same world (Rust side only)
     let mut cmds = vec![cmd];
     for (i, payload) in scene.also.iter().enumerate() {
@@ -1165,16 +1231,17 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
             + &String::from_utf8_lossy(&out.stdout),
         seen,
         prompt: std::fs::read_to_string(&prompt).ok(),
+        slack_while_held: held.map(|h| h.join().unwrap()),
     }
 }
 
-/// An RFC 3339 instant from epoch seconds (UTC), without a date library.
+/// An RFC 3339 instant from epoch seconds (UTC); the same on macOS and Linux.
 fn chrono_epoch(secs: u64) -> String {
-    let out = Command::new("date")
-        .args(["-u", "-r", &secs.to_string(), "+%Y-%m-%dT%H:%M:%S+00:00"])
-        .output()
-        .expect("date");
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    let secs = i64::try_from(secs).expect("seconds fit");
+    chrono::DateTime::from_timestamp(secs, 0)
+        .expect("a valid instant")
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string()
 }
 
 fn is_failed_row(body: &str) -> bool {
@@ -1688,6 +1755,545 @@ fn a_press_takes_its_effects_once_across_processes_and_a_failed_one_can_be_press
         retried.seen.iter().any(|r| r.1 == "/consumption"),
         "a press whose effect failed could not be pressed again: {:?}",
         retried.seen
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// What the plugin does on cards the fixture's two do not cover, each against the plugin itself:
+/// a press on a 더보기 page's own rows (every lane and choice, the modal, the model seat), a page
+/// that overflows again, a page whose rows are gone, a left-out row that does not rebuild, a card
+/// with 되돌림 counts (`change_rows`/`change_notes` on a page's repair row), the carousel and
+/// concept-merge cards, a failure repeated, and `SLACK_BOT_TOKEN` as hermes's comma list.
+#[test]
+fn pages_cards_and_token_lists_match_the_plugin() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let proto = all.iter().find(|s| s.name == "advice do").unwrap().clone();
+    let x = &card.extra;
+    let page_ts = x["page_ts"].as_str().unwrap().to_owned();
+    let mk = |name: &'static str, key: &str, ts: &str, action: &str, value: Option<Value>| {
+        let mut s = proto.clone();
+        s.name = name;
+        s.group = "pages";
+        s.cards = Some(x[key].clone());
+        s.payload = block_action(&card, Which::Plain, action, value, OWNER);
+        s.payload["message_ts"] = json!(ts);
+        s.payload["message_blocks"] = x[key]["blocks"].clone();
+        s.shows = Some("card:");
+        s
+    };
+    let ct = card.ts.clone();
+    let value_of = |key: &str, action: &str| -> Option<Value> {
+        fn walk(v: &Value, id: &str) -> Option<String> {
+            match v {
+                Value::Object(o) => {
+                    if o.get("action_id").and_then(Value::as_str) == Some(id) {
+                        return o.get("value").and_then(Value::as_str).map(str::to_owned);
+                    }
+                    o.values().find_map(|v| walk(v, id))
+                }
+                Value::Array(a) => a.iter().find_map(|v| walk(v, id)),
+                _ => None,
+            }
+        }
+        walk(&x[key]["blocks"], action).map(|s| serde_json::from_str(&s).unwrap())
+    };
+    let first_idx = |key: &str, lane: &str, shown: bool| -> i64 {
+        x[key]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["attributes"]["lane"] == lane && (r["attributes"]["shown"] == true) == shown
+            })
+            .map(|r| r["attributes"]["idx"].as_i64().unwrap())
+            .next()
+            .unwrap()
+    };
+    let mut v: Vec<Scene> = Vec::new();
+    // pages drawn from a big card: each overflows again
+    for (n, a) in [
+        ("big more repair (change_rows)", "card:more:repair"),
+        ("big more advice overflows", "card:more:advice"),
+        ("big more review overflows", "card:more:review"),
+    ] {
+        v.push(mk(n, "big", &ct, a, None));
+    }
+    // a [더보기] on a page that itself overflowed
+    v.push(mk(
+        "page's own more, advice",
+        "page_advice",
+        &page_ts,
+        "card:more:advice",
+        None,
+    ));
+    v.push(mk(
+        "page's own more, review",
+        "page_review",
+        &page_ts,
+        "card:more:review",
+        None,
+    ));
+    v.push(mk(
+        "page's own more, repair",
+        "page_repair",
+        &page_ts,
+        "card:more:repair",
+        None,
+    ));
+    // a page nobody opened again: second-level rows missing
+    let mut s = mk(
+        "page whose rows are gone",
+        "page_advice",
+        &page_ts,
+        "card:more:advice",
+        None,
+    );
+    s.cards = Some(json!({"blocks": x["page_advice"]["blocks"], "rows": []}));
+    s.failed_row = true;
+    v.push(s);
+    // rows of a page pressed
+    let ri = first_idx("page_review", "review", true);
+    let pi = first_idx("page_repair", "repair", true);
+    for (n, c) in [
+        ("page review row do", "do"),
+        ("page review row drop", "drop"),
+        ("page review row defer", "defer"),
+        ("page review row unclear", "unclear"),
+        ("page review row comment", "comment"),
+    ] {
+        let a = format!("card:{ri}:{c}");
+        v.push(mk(n, "page_review", &page_ts, &a, None));
+    }
+    for (n, c) in [
+        ("page repair row do", "do"),
+        ("page repair row drop", "drop"),
+        ("page repair row unclear", "unclear"),
+    ] {
+        let a = format!("card:{pi}:{c}");
+        v.push(mk(n, "page_repair", &page_ts, &a, None));
+    }
+    // an advice row of a page carries its value
+    let ai = (0..60)
+        .find(|i| value_of("page_advice", &format!("card:{i}:do")).is_some())
+        .unwrap();
+    for (n, c) in [
+        ("page advice row do", "do"),
+        ("page advice row drop", "drop"),
+        ("page advice row defer", "defer"),
+    ] {
+        let a = format!("card:{ai}:{c}");
+        let val = value_of("page_advice", &a);
+        assert!(val.is_some(), "{a}");
+        v.push(mk(n, "page_advice", &page_ts, &a, val));
+    }
+    // delegate from a page row
+    let mut s = mk(
+        "page review row delegate",
+        "page_review",
+        &page_ts,
+        &format!("card:{ri}:delegate"),
+        None,
+    );
+    s.model = Some("reply:{\"verdict\": \"wrong\", \"reason\": \"틀리다\"}".to_owned());
+    let row = x["page_review"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["attributes"]["idx"] == ri)
+        .unwrap()["attributes"]["value"]
+        .clone();
+    s.events = vec![(
+        "verdict_proposed",
+        vec![proposed(
+            row["session"].as_str().unwrap(),
+            &format!("/vault/wiki/{}.md", row["note"].as_str().unwrap()),
+            "used",
+        )],
+    )];
+    s.failed_row = true; // the vault holds no such note
+    v.push(s);
+    // carousel
+    for (n, key, ts) in [
+        ("carousel drop", "carousel", ct.as_str()),
+        ("page carousel drop", "page_carousel", page_ts.as_str()),
+    ] {
+        let a = (0..60)
+            .map(|i| format!("card:{i}:drop"))
+            .find(|a| value_of(key, a).is_some())
+            .unwrap();
+        let val = value_of(key, &a);
+        v.push(mk(n, key, ts, &a, val.clone()));
+        let mut s = mk(
+            if n == "carousel drop" {
+                "carousel drop, engine down"
+            } else {
+                "page carousel drop, engine down"
+            },
+            key,
+            ts,
+            &a,
+            val,
+        );
+        s.over.push((
+            "POST",
+            "/consumption",
+            Resp::Json(500, json!({"detail": "down"})),
+        ));
+        s.failed_row = true;
+        v.push(s);
+    }
+    v.push(mk(
+        "carousel more",
+        "carousel",
+        &ct,
+        "card:more:advice",
+        None,
+    ));
+    // concept merge
+    let ok = Resp::Json(
+        200,
+        json!({"rewritten_notes": 4, "reread_notes": 5, "owner_held": ["/vault/wiki/a.md"]}),
+    );
+    let mut s = mk("concept do", "concept", &ct, "card:0:do", None);
+    s.over.push(("POST", "/repairs/concept-variants", ok));
+    v.push(s);
+    let mut s = mk("concept do, 500", "concept", &ct, "card:0:do", None);
+    s.over.push((
+        "POST",
+        "/repairs/concept-variants",
+        Resp::Json(500, json!({"error": "busy"})),
+    ));
+    v.push(s);
+    let mut s = mk("concept do, no counts", "concept", &ct, "card:0:do", None);
+    s.over.push((
+        "POST",
+        "/repairs/concept-variants",
+        Resp::Json(200, json!({})),
+    ));
+    v.push(s);
+    v.push(mk("concept drop", "concept", &ct, "card:0:drop", None));
+    // the same failure twice, and a retry that succeeds: the click's card already says it failed
+    let mut again = card.plain["blocks"].clone();
+    let at = again
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|b| b["type"] == "actions" && b.to_string().contains("card:3:do"))
+        .unwrap();
+    again.as_array_mut().unwrap().insert(
+        at,
+        json!({"type": "context", "block_id": "card:3:status", "elements": [{"type": "mrkdwn", "text": "✕ 실패 — x"}]}),
+    );
+    let shown = json!({"blocks": again, "rows": card.plain["rows"]});
+    for down in [true, false] {
+        let mut s = proto.clone();
+        s.name = if down {
+            "same failure twice"
+        } else {
+            "retry succeeds over a failure line"
+        };
+        s.group = "pages";
+        s.cards = Some(shown.clone());
+        s.payload = block_action(&card, Which::Plain, "card:3:do", None, OWNER);
+        s.payload["message_blocks"] = shown["blocks"].clone();
+        s.shows = Some("card:");
+        if down {
+            s.over.push((
+                "POST",
+                "/consumption",
+                Resp::Json(500, json!({"detail": "down"})),
+            ));
+            s.failed_row = true;
+        }
+        v.push(s);
+    }
+    // a left-out row that does not rebuild
+    let mut s = mk(
+        "more, a row that does not rebuild",
+        "big",
+        &ct,
+        "card:more:repair",
+        None,
+    );
+    let mut c = x["big"].clone();
+    for r in c["rows"].as_array_mut().unwrap() {
+        if r["attributes"]["lane"] == "repair" && r["attributes"]["shown"] == false {
+            r["attributes"]["detail"]["item"]["variants"] = json!(["only one"]);
+        }
+    }
+    s.cards = Some(c);
+    s.failed_row = true;
+    v.push(s);
+    // a token list, as hermes's multi-workspace setting allows
+    let mut s = proto.clone();
+    s.name = "SLACK_BOT_TOKEN is a list";
+    s.group = "token";
+    s.token = Some(" xoxb-first , xoxb-second");
+    v.push(s);
+
+    let work = std::env::temp_dir().join(format!("card-press-pages-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let mut failures = Vec::new();
+    for (i, scene) in v.iter().enumerate() {
+        let py = run_side(true, scene, &card, &work.join(format!("{i}-py")));
+        let rs = run_side(false, scene, &card, &work.join(format!("{i}-rs")));
+        let bad = judge(scene, &py, &rs);
+        if !bad.is_empty() {
+            failures.push(format!(
+                "[{}] {}\n  {}",
+                scene.group,
+                scene.name,
+                bad.join("\n  ")
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    assert!(
+        failures.is_empty(),
+        "{} of {} scenes equal\n\n{}",
+        v.len() - failures.len(),
+        v.len(),
+        failures.join("\n\n")
+    );
+    eprintln!("{} of {} page/card/token scenes equal", v.len(), v.len());
+}
+
+/// The bodies of the `card_press_failed` 사건 a side wrote.
+fn failed_events(side: &Side) -> Vec<&str> {
+    side.seen
+        .iter()
+        .filter(|r| is_failed_row(&r.3))
+        .map(|r| r.3.as_str())
+        .collect()
+}
+
+/// A card write that carries the 「✕ 실패」 line.
+fn wrote_failure_mark(side: &Side) -> bool {
+    side.seen
+        .iter()
+        .any(|r| r.1 == "/slack/chat.update" && r.3.contains("\\u2715 \\uc2e4\\ud328"))
+}
+
+/// A press that cannot start leaves its 사건 always and a mark on the row whenever the card can be
+/// read: the claims folder that cannot be made, a setting that does not parse (a press, a
+/// 더보기), and a card nobody can read (no 사건 row but no card to write on either).
+#[test]
+fn a_press_that_cannot_start_leaves_its_event_and_marks_the_row_when_it_can() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let find = |name: &str| all.iter().find(|s| s.name == name).unwrap().clone();
+    let work = std::env::temp_dir().join(format!("card-press-nostart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+
+    // the claims folder cannot be made: a file stands where the state folder should be
+    std::fs::create_dir_all(work.join("claims")).unwrap();
+    std::fs::write(work.join("claims/press-state"), "in the way").unwrap();
+    let side = run_side(false, &find("advice do"), &card, &work.join("claims"));
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    let failed = failed_events(&side);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("\"stage\": \"claim\""), "{}", failed[0]);
+    assert!(wrote_failure_mark(&side), "the row was not marked");
+    assert!(
+        side.seen.iter().all(|r| r.1 != "/consumption"),
+        "an effect ran without a claim"
+    );
+
+    // a setting that does not parse, on a press and on a 더보기
+    for (name, on) in [("advice do", "a press"), ("more advice", "a 더보기")] {
+        let mut s = find(name);
+        s.env = vec![("CARD_ENGINE_TIMEOUT", "not-a-number")];
+        let side = run_side(false, &s, &card, &work.join(format!("setting-{name}")));
+        assert_eq!(side.code, 1, "{on}: {}", side.stderr);
+        let failed = failed_events(&side);
+        assert_eq!(failed.len(), 1, "{on}: {failed:?}");
+        assert!(
+            failed[0].contains("\"stage\": \"setup\""),
+            "{on}: {}",
+            failed[0]
+        );
+        assert!(wrote_failure_mark(&side), "{on}: the row was not marked");
+        assert!(
+            side.seen.iter().all(|r| r.1 != "/consumption"),
+            "{on}: an effect ran under a refused setting"
+        );
+    }
+
+    // the click carries no card and Slack cannot be read: the 사건 is all there is to leave
+    let mut s = find("review do, bare");
+    s.payload.as_object_mut().unwrap().remove("message_blocks");
+    s.over.push((
+        "GET",
+        "/slack/conversations.history",
+        Resp::Json(200, json!({"ok": false, "error": "ratelimited"})),
+    ));
+    let side = run_side(false, &s, &card, &work.join("unread"));
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    let failed = failed_events(&side);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("\"stage\": \"card_unread\""),
+        "{}",
+        failed[0]
+    );
+    assert!(
+        side.seen.iter().all(|r| r.1 != "/slack/chat.update"),
+        "a card nobody read was written"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A 더보기 row that does not rebuild shows the owner's words, and a malformed `card_comment` row
+/// never puts the comment into the log.
+#[test]
+fn a_comment_row_that_is_malformed_is_named_not_printed() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let mut s = all
+        .iter()
+        .find(|s| s.name == "delegate, model agrees")
+        .unwrap()
+        .clone();
+    let secret = "SECRET-COMMENT-TEXT";
+    s.events.retain(|(name, _)| *name != "card_comment");
+    s.events.push((
+        "card_comment",
+        vec![
+            json!({"id": "not-an-int", "observed_at": "2026-09-21T13:00:00+00:00",
+            "attributes": {"judge": "owner", "lane": "review",
+                "note": "/vault/wiki/wiki-0700.md", "text": secret}}),
+        ],
+    ));
+    let work = std::env::temp_dir().join(format!("card-press-secret-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let side = run_side(false, &s, &card, &work);
+    let log = work.join("press-state/press.log");
+    let everything = format!(
+        "{}{}{}",
+        side.stderr,
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        failed_events(&side).join("\n")
+    );
+    assert!(
+        everything.contains("malformed card_comment row: missing id"),
+        "the malformed row was not named: {everything}"
+    );
+    assert!(
+        !everything.contains(secret),
+        "the owner's comment reached a log"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// `BORING_OWNER_TOKEN` rides on the owner's ordinary presses to `/consumption` and not on the
+/// model seat's (the plugin's `execute`/`consume`: judge `owner` only).
+#[test]
+fn the_owner_token_rides_on_ordinary_presses_and_not_on_the_model_seat() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let find = |name: &str| all.iter().find(|s| s.name == name).unwrap().clone();
+    let work = std::env::temp_dir().join(format!("card-press-token-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let consumption = |side: &Side| -> Vec<Option<String>> {
+        side.seen
+            .iter()
+            .filter(|r| r.1 == "/consumption")
+            .map(|r| r.2.clone())
+            .collect()
+    };
+    let ordinary = run_side(false, &find("advice do"), &card, &work.join("ordinary"));
+    let got = consumption(&ordinary);
+    assert_eq!(got.len(), 1, "{:?}", ordinary.stderr);
+    assert_eq!(got[0].as_deref(), Some("OWNER owner-fake"));
+    let delegated = run_side(
+        false,
+        &find("delegate, model agrees"),
+        &card,
+        &work.join("delegate"),
+    );
+    let got = consumption(&delegated);
+    assert_eq!(got.len(), 1, "{:?}", delegated.stderr);
+    assert_eq!(got[0], None, "the model seat sent the owner's token");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A delegation that failed gave its claim back: the same press, pressed again over the same
+/// state folder, runs again.
+#[test]
+fn a_failed_delegation_can_be_pressed_again() {
+    let card = load_cards();
+    let mut s = scenes(&card)
+        .into_iter()
+        .find(|s| s.name == "delegate, model agrees")
+        .unwrap();
+    s.events.clear(); // no 제안 사건: the delegation fails
+    let work = std::env::temp_dir().join(format!("card-press-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let first = run_side(false, &s, &card, &work);
+    let second = run_side(false, &s, &card, &work);
+    for (n, side) in [("first", &first), ("second", &second)] {
+        assert!(!failed_events(side).is_empty(), "{n} press left no failure");
+        assert!(wrote_failure_mark(side), "{n} press did not mark the row");
+        assert!(
+            side.seen.len() > 3,
+            "{n} press was refused: {}",
+            side.stderr
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Copies of one 더보기 or one 맡길게요 started together: one page, one judgment.
+#[test]
+fn copies_of_a_more_or_a_delegate_press_started_together_take_effect_once() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let find = |name: &str| all.iter().find(|s| s.name == name).unwrap().clone();
+    let work = std::env::temp_dir().join(format!("card-press-copies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let mut more = find("more advice");
+    more.also = vec![more.payload.clone(); 3];
+    let side = run_side(false, &more, &card, &work.join("more"));
+    let pages = side
+        .seen
+        .iter()
+        .filter(|r| r.1 == "/slack/chat.postMessage")
+        .count();
+    assert_eq!(pages, 1, "a lane was continued {pages} times");
+    let mut delegate = find("delegate, model agrees");
+    delegate.also = vec![delegate.payload.clone(); 3];
+    let side = run_side(false, &delegate, &card, &work.join("delegate"));
+    let judged = side.seen.iter().filter(|r| r.1 == "/consumption").count();
+    assert_eq!(judged, 1, "one 맡길게요 was judged {judged} times");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A press waits for the card's lock before it reads the card from Slack and writes it back. The
+/// test holds the lock itself, so the order is not left to a race: nothing reaches Slack while it
+/// is held, and the press finishes once it is let go.
+#[test]
+fn a_press_asks_slack_nothing_while_another_holds_the_cards_lock() {
+    let card = load_cards();
+    let all = scenes(&card);
+    let mut s = all
+        .iter()
+        .find(|s| s.name == "repair do, bare")
+        .unwrap()
+        .clone();
+    s.hold_lock = true;
+    let work = std::env::temp_dir().join(format!("card-press-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert_eq!(
+        side.slack_while_held,
+        Some(0),
+        "the press went to Slack while the card's lock was held"
+    );
+    assert!(
+        side.seen.iter().any(|r| r.1 == "/slack/chat.update"),
+        "the press never finished after the lock was let go"
     );
     let _ = std::fs::remove_dir_all(&work);
 }

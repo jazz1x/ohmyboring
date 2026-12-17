@@ -195,8 +195,19 @@ fn what_is_not_the_owners_card_press_starts_nothing_and_asks_nobody() {
     }
 }
 
+/// The `card_press_failed` lines a hook left in the scratch spool (the door is not listening).
+fn failures(state: &Path) -> Vec<String> {
+    std::fs::read_to_string(state.join("events.ndjson"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("card_press_failed"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The plugin registers nothing without `SECRETARY_OWNER_ID`: no press is trustworthy without an
-/// owner check. The hook says so on stderr, hands nothing off, and still exits 0.
+/// owner check. The hook says so on stderr, hands nothing off, leaves one 사건, and exits 1 so
+/// hermes logs a WARNING.
 #[test]
 fn without_an_owner_id_no_press_is_handed_off() {
     let state = scratch("noowner");
@@ -207,6 +218,8 @@ fn without_an_owner_id_no_press_is_handed_off() {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &state)
         .env("BORING_PRESS_STATE_DIR", &state)
+        .env("BORING_EVENT_LOG", state.join("events.ndjson"))
+        .env("BORING_DOOR_URL", "http://127.0.0.1:9")
         .env("BORING_SLACK_API_URL", &slack)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -220,11 +233,52 @@ fn without_an_owner_id_no_press_is_handed_off() {
         .write_all(stdin(OWNER, "slack", "card:1:do").as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("SECRETARY_OWNER_ID"));
     assert!(!state.join("events").exists());
     assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    let lines = failures(&state);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("hook_owner_unset"), "{}", lines[0]);
+    assert!(lines[0].contains("\"idx\": 1"), "{}", lines[0]);
     let _ = std::fs::remove_dir_all(&state);
+}
+
+/// A hook that cannot write the event file or start the press is a failure, not a quiet exit:
+/// exit 1, one line on stderr, one 사건 naming the stage.
+#[test]
+fn a_hook_that_cannot_hand_off_exits_one_and_leaves_an_event() {
+    for (stage, blocker) in [("hook_write", "events"), ("hook_spawn", "press.log")] {
+        let state = scratch(stage);
+        std::fs::create_dir_all(&state).unwrap();
+        if blocker == "events" {
+            // a file where the events folder should be
+            std::fs::write(state.join("events"), "in the way").unwrap();
+        } else {
+            // a folder where the log file should be
+            std::fs::create_dir_all(state.join("press.log")).unwrap();
+        }
+        let (slack, rx) = slow_slack(Duration::ZERO);
+        let (out, _) = hook(&state, &slack, &stdin(OWNER, "slack", "card:1:do"));
+        assert_eq!(out.status.code(), Some(1), "{stage}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("[boring-card hook] cannot"),
+            "{stage}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines = failures(&state);
+        assert_eq!(lines.len(), 1, "{stage}: {lines:?}");
+        assert!(lines[0].contains(stage), "{}", lines[0]);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "{stage}: a press ran"
+        );
+        if stage == "hook_spawn" {
+            let left = std::fs::read_dir(state.join("events")).map_or(0, Iterator::count);
+            assert_eq!(left, 0, "{stage}: the event file was left behind");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }
 
 #[test]

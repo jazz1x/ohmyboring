@@ -14,4 +14,5 @@ pub mod delegate;
 pub mod flow;
 pub mod live;
 pub mod parse;
+pub mod tidy;
 pub mod types;

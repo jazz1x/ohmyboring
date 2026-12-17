@@ -651,6 +651,14 @@ fn environment_scenes() -> Vec<Case> {
             vec![Expect::Stderr("SLACK_BOT_TOKEN must be set")],
             |c| c.env.push(("SLACK_BOT_TOKEN", String::new())),
         ),
+        // the morning card hands `WebClient` the whole value; only the press plugin reads a
+        // comma list (hermes's multi-workspace setting) and takes its first token. Both sides of
+        // this scene must send the whole value, not the first token.
+        posts(
+            "token-list-goes-whole",
+            vec![Expect::Auths(1), Expect::Posts(1)],
+            |c| c.env.push(("SLACK_BOT_TOKEN", "xoxb-a, xoxb-b".to_owned())),
+        ),
         ends(
             "door-trailing-slash",
             3,

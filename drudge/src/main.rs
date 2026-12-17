@@ -575,7 +575,7 @@ async fn main() -> Result<()> {
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
             HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
             HookCmd::HermesMemory => drudge::hook::hermes_memory::run(&stdin, &env).await,
-            HookCmd::HermesCard => drudge::hook::hermes_card::run(&stdin, &env),
+            HookCmd::HermesCard => drudge::hook::hermes_card::run(&stdin, &env).await,
         };
         let _ = std::io::stderr().write_all(outcome.stderr.as_bytes());
         let _ = std::io::stdout().write_all(outcome.stdout.as_bytes());

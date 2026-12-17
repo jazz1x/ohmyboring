@@ -237,13 +237,25 @@ fn owner_comments(entries: &Py, lane: &str, note: &str) -> Result<Vec<OwnerComme
             _ => None,
         };
         let text = attr_str(a, "text").filter(|t| !t.is_empty());
-        let (Some(id), Some(at), Some(text)) = (id, at, text) else {
-            return Err(format!("malformed card_comment row: {}", entry.repr()));
+        let (Some(id_v), Some(at_v), Some(text_v)) = (id, at.as_ref(), text) else {
+            // the owner's comment is theirs: say which parts are missing, never print the row
+            let missing: Vec<&str> = [
+                ("id", id.is_none()),
+                ("observed_at", at.is_none()),
+                ("text", text.is_none()),
+            ]
+            .iter()
+            .filter_map(|(name, gone)| gone.then_some(*name))
+            .collect();
+            return Err(format!(
+                "malformed card_comment row: missing {}",
+                missing.join(", ")
+            ));
         };
         out.push(OwnerComment {
-            id,
-            at,
-            text: text.to_owned(),
+            id: id_v,
+            at: at_v.clone(),
+            text: text_v.to_owned(),
         });
     }
     out.sort_by(|a, b| b.at.cmp(&a.at));
