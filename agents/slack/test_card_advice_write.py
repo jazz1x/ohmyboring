@@ -179,6 +179,24 @@ class ReviseTests(unittest.TestCase):
         self.assertIn("근거: 문 응답 지연이 반복된다", bare.prompts[0])
         self.assertNotIn("과거 기록:", bare.prompts[0])
 
+    def test_every_evidence_quote_rides_in_order_and_whitespace_is_folded(self):
+        proposal = _proposal().model_copy(
+            update={
+                "evidence": [
+                    cc.Evidence(note="/vault/wiki/wiki-0900.md", quote="첫째 인용\n두 줄", line=2),
+                    cc.Evidence(note="/vault/wiki/wiki-0901.md", quote="둘째   인용", line=3),
+                ]
+            }
+        )
+        invoke = Invoker(
+            _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        )
+        aw.revise(proposal, invoke, "ko", [])
+        self.assertEqual(
+            [line for line in invoke.prompts[0].splitlines() if line.startswith("근거: ")],
+            ["근거: 첫째 인용 두 줄", "근거: 둘째 인용"],
+        )
+
     def test_the_second_pass_prompt_keeps_the_evidence_next_to_what_was_flagged(self):
         invoke = Invoker(
             _answer("advise_stats 가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),

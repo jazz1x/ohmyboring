@@ -198,7 +198,15 @@ pub fn hit_records(hits: &[Py]) -> Result<Vec<String>, Exc> {
         .take(3)
         .map(|hit| {
             let (snippet, claims) = snippet_and_claims(hit)?;
-            Ok(strip(&format!("{snippet}\n{claims}")).to_owned())
+            let marker = if superseded_names(hit)?.is_empty() {
+                ""
+            } else {
+                concat!(
+                    "대체됨: 이 기록은 새 기록으로 대체됐다 — 옛 기록으로만 읽어라",
+                    "\n"
+                )
+            };
+            Ok(strip(&format!("{marker}{snippet}\n{claims}")).to_owned())
         })
         .collect()
 }

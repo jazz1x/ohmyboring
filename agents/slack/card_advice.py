@@ -160,6 +160,11 @@ def decisions_section(decision_lines: list[str]) -> str:
     return "「과거 결정」\n" + "\n".join(f"- {line}" for line in decision_lines) + "\n\n"
 
 
+#: The superseded marker of a record the rewrite reads — the first write's line without the
+#: replacing note's number.
+RECORD_SUPERSEDED = "대체됨: 이 기록은 새 기록으로 대체됐다 — 옛 기록으로만 읽어라"
+
+
 def _snippet_and_claims(hit: dict) -> tuple[str, str]:
     snippet = str(hit.get("snippet") or "")[:600]
     claims = "\n".join(
@@ -172,7 +177,12 @@ def _snippet_and_claims(hit: dict) -> tuple[str, str]:
 def hit_records(hits: list[dict]) -> list[str]:
     """What the first write read of each hit — body and claims, without the path line — for
     the rewrite to read a name's meaning from."""
-    return [f"{snippet}\n{claims}".strip() for snippet, claims in map(_snippet_and_claims, hits[:3])]
+    records = []
+    for hit in hits[:3]:
+        snippet, claims = _snippet_and_claims(hit)
+        marker = f"{RECORD_SUPERSEDED}\n" if superseded_names(hit) else ""
+        records.append(f"{marker}{snippet}\n{claims}".strip())
+    return records
 
 
 def build_advice_prompt(
