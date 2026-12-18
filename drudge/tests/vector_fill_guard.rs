@@ -542,6 +542,24 @@ async fn a_write_during_the_copy_fails_the_fill() {
         .batch_execute("BEGIN; LOCK TABLE claim IN ACCESS EXCLUSIVE MODE;")
         .await
         .unwrap();
+    // `running` is set before the tables are defined again, and a write in that gap fails loudly.
+    // Once the fill waits for the claims, every table is there and the edges are copied.
+    let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'claim'::regclass
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    while rig
+        .pg
+        .query_one(waiting, &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(
+            fill.try_wait().unwrap().is_none(),
+            "the fill ended before any write: nothing was tested"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let edge = GraphOp::edge("doc:/w/a.md", "doc:/w/b.md", "about", Some("owner"));
     rig.surreal.graph_write(&[edge]).await.expect("live write");
     assert!(fill.try_wait().unwrap().is_none(), "the copy was running");
