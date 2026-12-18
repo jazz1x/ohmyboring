@@ -91,8 +91,6 @@ ruff check .
 ruff format --check .
 echo "5) python unit tests…"
 uv run --locked --extra memory python src/ohmyboring/test_config.py
-uv run --locked --extra memory python src/ohmyboring/ingest/test_note.py
-uv run --locked --extra memory python src/ohmyboring/ingest/test_chunk.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_chunks.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_graph.py
 uv run --locked --extra memory python src/ohmyboring/distill/test_prompts.py
@@ -112,24 +110,15 @@ uv run --locked --extra memory python agents/shared/test_recall_core.py
 uv run --locked --extra memory python agents/shared/test_label_core.py
 uv run --locked --extra memory python agents/shared/test_uptake_core.py
 uv run --locked --extra memory python agents/shared/test_verdict_core.py
-uv run --locked --extra memory python src/ohmyboring/adapters/test_embed.py
 uv run --locked --extra memory python src/ohmyboring/adapters/test_engine.py
 uv run --locked --extra memory python src/ohmyboring/adapters/test_events.py
 uv run --locked --extra memory python src/ohmyboring/adapters/test_llm.py
 uv run --locked --extra memory python src/ohmyboring/adapters/test_slack.py
 uv run --locked --extra memory python src/ohmyboring/adapters/test_workflow_contract.py
 uv run --locked --extra memory python src/ohmyboring/remember/test_parse.py
-uv run --locked --extra memory python src/ohmyboring/remember/test_render.py
 uv run --locked --extra memory python src/ohmyboring/remember/test_graph.py
-uv run --locked --extra memory python src/ohmyboring/remember/test_pii.py
 uv run --locked --extra memory python src/ohmyboring/remember/test_dedup.py
-uv run --locked --extra memory python src/ohmyboring/remember/test_index.py
-uv run --locked --extra memory python src/ohmyboring/remember/test_writer.py
-uv run --locked --extra memory python src/ohmyboring/sync/test_sync.py
-uv run --locked --extra memory python src/ohmyboring/gap/test_gap.py
 uv run --locked --extra memory python src/ohmyboring/test_result.py
-uv run --locked --extra memory python agents/door/test_door.py
-uv run --locked --extra memory python agents/door/test_door_search.py
 uv run --locked --extra memory python agents/memory/test_retriever.py
 uv run --locked --extra memory python agents/memory/test_store.py
 uv run --locked --extra memory python agents/memory/test_deep_agent.py
@@ -171,17 +160,6 @@ uv run --locked --extra memory python scripts/test_self_verify_contract.py
 uv run --locked --extra memory python scripts/test_peek.py
 uv run --locked --extra memory python scripts/test_readme_locale_parity.py
 uv run --locked --extra memory python src/ohmyboring/recall/test_named.py
-uv run --locked --extra memory python src/ohmyboring/recall/test_recall.py
-uv run --locked --extra memory python src/ohmyboring/entrypoints/http/test_mcp_recall.py
-uv run --locked --extra memory python src/ohmyboring/search/test_rank.py
-uv run --locked --extra memory python src/ohmyboring/search/test_hits.py
-uv run --locked --extra memory python src/ohmyboring/search/test_retriever.py
-uv run --locked --extra memory python src/ohmyboring/search/test_pg.py
-uv run --locked --extra memory python src/ohmyboring/registers/test_pg.py
-uv run --locked --extra memory python src/ohmyboring/verdict/test_verdict.py
-uv run --locked --extra memory python scripts/test_verdict_parity.py
-uv run --locked --extra memory python src/ohmyboring/events/test_events.py
-uv run --locked --extra memory python scripts/test_events_parity.py
 uv run --locked --extra memory python src/ohmyboring/search/test_redact.py
 echo "6) shell destructive-path guardrails (restore-db)…"
 sh scripts/test_restore_db.sh

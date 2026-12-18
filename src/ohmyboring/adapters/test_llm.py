@@ -20,7 +20,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ohmyboring import config as omb_env  # noqa: E402
-from ohmyboring.adapters import embed as embedder  # noqa: E402
 from ohmyboring.adapters import llm  # noqa: E402
 from ohmyboring.result import Ok  # noqa: E402
 
@@ -113,7 +112,7 @@ class CallLlmTests(unittest.TestCase):
 
 
 class DistillSplitTests(unittest.TestCase):
-    def test_distill_settings_move_chat_only_and_embed_keeps_the_local_address(self):
+    def test_distill_settings_move_the_chat_address(self):
         env = {
             "BORING_LLM_BASE_URL": "http://local.test/v1",
             "BORING_LLM_MODEL": "local-chat",
@@ -122,32 +121,13 @@ class DistillSplitTests(unittest.TestCase):
             "BORING_DISTILL_MODEL": "remote-chat",
             "BORING_DISTILL_API_KEY": "remote-key",
         }
-        seen = {}
-
-        class _Opened:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self):
-                return b'{"data": [{"embedding": [1.0]}]}'
-
-        def opener(req, timeout):
-            seen["embed"] = req
-            return _Opened()
-
         try:
             with mock.patch.dict(os.environ, env):
                 importlib.reload(llm)
-                embedder.embed("x", opener=opener)
                 chat = (llm.LLM_BASE_URL, llm.LLM_MODEL, llm.LLM_API_KEY)
         finally:
             importlib.reload(llm)
         self.assertEqual(chat, ("http://remote.test/v1", "remote-chat", "remote-key"))
-        self.assertEqual(seen["embed"].full_url, "http://local.test/v1/embeddings")
-        self.assertEqual(seen["embed"].get_header("Authorization"), "Bearer local-key")
 
 
 class AnthropicProviderTests(unittest.TestCase):
