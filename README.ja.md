@@ -523,7 +523,7 @@ curl -s -X POST http://localhost:7710/mcp \
 | Claude Code | `agents/claude-code/recall.py` | `UserPromptSubmit` hook | 関連 snippet を取得しプロンプト context に注入 |
 | Cursor | `agents/cursor/README.md` | MCP only | `~/.cursor/mcp.json` | `ohmyboring` を MCP サーバーとして公開 |
 | Codex | `agents/codex/README.md` | MCP + ホストワーカーのバックフィル | `~/.codex/mcp.json` / launchd または cron / `collect-sessions.py` | `ohmyboring` を MCP サーバーとして公開し、取り込み可能な Codex セッションをバックフィル。設定済みワーカーは安定した rollout トランスクリプトを取り込み、実際の subagent はスキップ |
-| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | 設定駆動の cron（`briefing`、`morning-card`、`weekly-card`）+ 直列のバックフィルワーカー（`ingest-worker.py`、Codex コレクター）。カード job は `card_runner.py` 経由でカードプログラムを実行します（配信は `local` — ツールが Slack に直接投稿）。カードのスケジュールは hermes cron が持ちます（launchd の `com.ohmyboring.morning-card` job は 2026-09-28 に削除） |
+| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | 設定駆動の cron（`briefing`、`morning-card`、`weekly-card`）+ 直列のバックフィルワーカー（`ingest-worker.py`、Codex コレクター）。カード job は `drudge card run` でカードを実行します（配信は `local` — ツールが Slack に直接投稿）。カードのスケジュールは hermes cron が持ちます（launchd の `com.ohmyboring.morning-card` job は 2026-09-28 に削除） |
 | scheduler | `agents/schedulers/collect-sessions.py` | cron / launchd / 手動 | 古い Claude Code セッションの lazy バックフィル |
 | shared | `src/ohmyboring/config.py` | アダプター import | `boring.json` ポリシーローダー |
 | shared | `agents/shared/agent_wiring.py` | `install.sh` | 有効なエージェントの hook/MCP 設定を idempotent に構成 |
@@ -728,7 +728,7 @@ oh-my-boring/
 │  ├─ codex/                # Codex アダプター
 │  ├─ cursor/               # Cursor アダプター
 │  ├─ door/                 # ドア (:7710)
-│  ├─ hermes/               # hermes-agent cron + card_runner.py
+│  ├─ hermes/               # hermes-agent cron + カード入口（run-*.sh）
 │  ├─ memory/               # Deep Agents メモリストア
 │  ├─ schedulers/           # cron/launchd バックフィル
 │  ├─ shared/               # ポリシー/設定ライブラリ

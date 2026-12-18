@@ -35,7 +35,7 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 - Jobs not listed in `hermes_cron_jobs` are left untouched.
 - `enabled: false` pauses the job.
 - Defaults when `boring.json` has no `hermes_cron_jobs` entry (`src/ohmyboring/config.py` `DEFAULT_HERMES_CRON_JOBS`): `morning-card` and `weekly-card` are enabled and run the card scripts (the launchd job is gone); `weekly-briefing` is `enabled: false` because the weekly card posts itself. Do not enable it next to `weekly-card`, or Monday gets two briefings.
-- The `run-*.sh` entries are what hermes runs; the `run-*.py` files beside them are the old Python path, kept only to roll back (point the job's `script` back at the `.py`).
+- The `run-*.sh` entries are what hermes runs; the `run-*.py` files beside them are the old Python path, kept only to roll back. The installer no longer copies them or `card_runner.py`, so rolling back means putting the `.py` names back in `_HERMES_ENTRY_SCRIPT_NAMES` (agents/shared/agent_wiring.py), reinstalling, and pointing the job's `script` at the `.py`.
 - `drudge card run` (and `card_runner.py` before it) holds the per-card lock and the timeout (`DOOR_RUN_CARD_TIMEOUT`), reads `SLACK_BOT_TOKEN` from `$HERMES_HOME/.env` and hands it only to the card process, and finds the card scripts under `$BORING_CARD_ROOT` (default: the repo this file sits in).
 - `memory-ingest-worker` and `codex-memory-ingest-worker` are managed infrastructure jobs, not `hermes_cron_jobs` entries. `make doctor` reports their health and Codex queue status.
 - Ingest worker events carry `workflow=memory_ingest`, `workflow_node`, and
@@ -49,7 +49,7 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 
 Hermes delivers cron script stdout through Slack `chat.postMessage` as plain `text` with `mrkdwn` enabled, so `briefing.py` output stays Slack mrkdwn text, not Block Kit JSON, unless the Hermes Slack adapter grows a `blocks` path. Reference: Slack's [formatting message text](https://docs.slack.dev/messaging/formatting-message-text/), [Block Kit](https://docs.slack.dev/block-kit/), and [`chat.postMessage`](https://docs.slack.dev/reference/methods/chat.postMessage) docs.
 
-`weekly-briefing.py` is different: it no longer ships through hermes. It keeps both renderings — mrkdwn text by default, a Block Kit JSON payload under `BORING_BRIEFING_FORMAT=blocks` — because `agents/slack/weekly_card.py` runs it in blocks mode and posts the payload with the bot token to `SLACK_CARD_CHANNEL` (hermes cron `weekly-card`, `run-weekly-card.py`, Monday 09:00). If a `hermes_cron_jobs.weekly-briefing` entry is enabled, disable it: two senders means two Monday briefings.
+`weekly-briefing.py` is different: it no longer ships through hermes. It keeps both renderings — mrkdwn text by default, a Block Kit JSON payload under `BORING_BRIEFING_FORMAT=blocks` — because `agents/slack/weekly_card.py` runs it in blocks mode and posts the payload with the bot token to `SLACK_CARD_CHANNEL` (hermes cron `weekly-card`, `run-weekly-card.sh`, Monday 09:00). If a `hermes_cron_jobs.weekly-briefing` entry is enabled, disable it: two senders means two Monday briefings.
 
 The briefing scripts use:
 

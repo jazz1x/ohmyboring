@@ -18,7 +18,7 @@ README 는 **설치하고 쓰는 법**이다. 이 파일은 **이미 돌고 있�
 | 서비스 | 하는 일 | 죽으면 |
 |---|---|---|
 | `boring-drudge` | 엔진. 임베드·저장·그래프·`/search`·MCP | 회수와 쓰기 둘 다 멈춘다. 훅은 조용히 no-op |
-| `boring-door` | 문. 엔진 앞 프록시(:7710) — 엔진 경로를 대신 전달하고 `/approved`·`/claim-source`·`/claim-sources`·`/projects?active_days=`·`/repairs/split-subjects` 는 스스로 답한다. 카드는 돌리지 않는다(hermes 크론의 `card_runner.py` 가 돌린다) | Claude Code SessionStart 훅이 넣는 「오늘 승인한 것」 절이 빠진다. 엔진 자체는 뒤의 `:7700` 에 살아 있다 |
+| `boring-door` | 문. 엔진 앞 프록시(:7710) — 엔진 경로를 대신 전달하고 `/approved`·`/claim-source`·`/claim-sources`·`/projects?active_days=`·`/repairs/split-subjects` 는 스스로 답한다. 카드는 돌리지 않는다(hermes 크론의 `drudge card run` 이 돌린다) | Claude Code SessionStart 훅이 넣는 「오늘 승인한 것」 절이 빠진다. 엔진 자체는 뒤의 `:7700` 에 살아 있다 |
 | `boring-postgres` | pgvector 저장소 | 엔진이 못 뜬다 |
 | `boring-agent` | hermes — 크론 잡의 실행기 | 브리핑·수집 워커가 전부 안 돈다 |
 
@@ -33,7 +33,7 @@ make agent-logs    # hermes 로그 (MCP 연결 진단)
 |---|---|---|
 | `com.ohmyboring.codex-ingest` | 20분 | Codex 세션 하나를 집어 증류·저장 |
 | `com.ohmyboring.maintenance` | 매일 03:00 | `scripts/schedule-maintenance.sh run` — data-steward + retention + recall labels + code-sync, 끝에 읽기 전용 doctor |
-| `com.ohmyboring.morning-card` (launchd 잡 — 2026-09-28 에 지움) | 매일 08:00 | 아침 카드는 이제 hermes 크론 `morning-card`((다) 아래)만 돌린다 — `card_runner.py` 로. 실행·성패 기록은 `~/.hermes/cron/output/<job-id>/` 의 최신 파일(파일 이름이 시각) |
+| `com.ohmyboring.morning-card` (launchd 잡 — 2026-09-28 에 지움) | 매일 08:00 | 아침 카드는 이제 hermes 크론 `morning-card`((다) 아래)만 돌린다 — `drudge card run` 으로. 실행·성패 기록은 `~/.hermes/cron/output/<job-id>/` 의 최신 파일(파일 이름이 시각) |
 | `com.ohmyboring.weekly-card` | 월 09:00 | `scripts/schedule-card.sh run weekly` — 주간 브리핑 카드. 볼트의 매일 브리핑을 먼저 읽어서 문이 필요 없고, 로그는 `/tmp/com.ohmyboring.weekly-card.log`. 이주 중 잡 — hermes 크론 `weekly-card` 가 같은 도구를 문에 시킨다 |
 
 ```bash

@@ -309,6 +309,7 @@ def test_wire_hermes_adds_hint_and_weekly():
         assert (fake_home / ".hermes" / "scripts" / "run-morning-card.sh").exists()
         assert (fake_home / ".hermes" / "scripts" / "run-weekly-card.sh").exists()
         assert (fake_home / ".hermes" / "scripts" / "run-advice-write.sh").exists()
+        assert (fake_home / ".hermes" / "scripts" / "run-repair-judge.sh").exists()
         assert mock_cron.called is True
 
 
