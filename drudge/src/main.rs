@@ -70,11 +70,18 @@ enum Cmd {
         #[arg(long)]
         repository: Option<String>,
     },
-    /// Copy the vectors from pgvector into SurrealDB (vector.surreal in boring.json), replacing what
-    /// is there, then print per table the row count and key-set hash of both sides
-    VectorFill,
+    /// Empty SurrealDB (vector.surreal in boring.json) and copy pgvector into it, then print per
+    /// table the row count and key-set hash of both sides. Refuses, wiping nothing, when SurrealDB
+    /// holds what pgvector does not: rows of its own or anything the engine wrote there directly
+    VectorFill {
+        /// Wipe anyway: every write made in `SurrealDB` since the cutover is lost
+        #[arg(long)]
+        discard_surreal_writes: bool,
+    },
     /// Read-only (the doctor line): on backend=surreal, compare pgvector and SurrealDB per table
-    /// by row count and key-set hash and fail when they differ; on pgvector say it does not apply
+    /// by row count and key-set hash and fail when they differ. Once the engine has written
+    /// SurrealDB directly pgvector stands still, so SurrealDB is checked against itself instead.
+    /// On pgvector say it does not apply
     VectorCheck,
     /// On backend=surreal: every enabled source's files on disk against the sha Surreal holds for
     /// them; fails when a file differs, is not indexed, or is indexed but gone. `code-sync` writes
@@ -619,6 +626,36 @@ enum VaultCmd {
     },
 }
 
+/// `vector-check` on backend=surreal. Doctor reads 「못 잼」 and the exit status: a failed read is
+/// an error that says so, never a verdict.
+async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Result<()> {
+    const UNREAD: &str = "vector-check 못 잼";
+    let marks = client.engine_marks().await.context(UNREAD)?;
+    if marks.any() {
+        let check = client.self_check().await.context(UNREAD)?;
+        println!("{}", check.line());
+        println!("{}", marks.line());
+        anyhow::ensure!(
+            check.sound(),
+            "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
+             백업(make backup-surreal)부터 뜨고 고칠 것"
+        );
+        return Ok(());
+    }
+    let tables = client.compare(store).await.context(UNREAD)?;
+    for table in &tables {
+        println!("{}", table.line());
+    }
+    let values = client.claim_row_diff(store).await.context(UNREAD)?;
+    println!("{}", values.line());
+    anyhow::ensure!(
+        tables.iter().all(store::FillTable::same) && values.same(),
+        "vector-check: pg 와 surreal 이 다름 (엔진이 Surreal 에 직접 쓴 흔적은 없음). 전환 전이면 vector-fill 로 맞춤 \
+         (pg 에 없는 행이 있으면 스스로 거절함). 전환한 뒤인데 이 줄이 나오면 Surreal 을 잃은 것이니 백업에서 되살릴 것"
+    );
+    Ok(())
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
@@ -1150,10 +1187,27 @@ async fn main() -> Result<()> {
                 ss.tools, ss.concepts, ss.uses, ss.about
             );
         }
-        Cmd::VectorFill => {
+        Cmd::VectorFill {
+            discard_surreal_writes,
+        } => {
             let store = store.as_ref().context(VEC_OFF)?;
             let settings = cfg.vector.surreal.settings(&config::env_set)?;
             let client = store::SurrealClient::new(settings)?;
+            if discard_surreal_writes {
+                println!("vector-fill: --discard-surreal-writes — 무엇을 잃는지 보지 않고 비움");
+            } else {
+                let loss = client
+                    .wipe_loss(store)
+                    .await
+                    .context("vector-fill: 지우면 무엇을 잃는지 못 잼 — 아무것도 안 지움")?;
+                println!("{}", loss.line());
+                anyhow::ensure!(
+                    !loss.blocks(),
+                    "vector-fill 거절: Surreal 을 비우고 pg 로 채우면 pg 에 없는 것이 사라짐 — 아무것도 안 지움. {}. \
+                     그래도 버릴 때만: make backup-surreal 로 떠 둔 뒤 vector-fill --discard-surreal-writes",
+                    loss.line()
+                );
+            }
             let tables = client.fill_from(store).await?;
             for table in &tables {
                 println!("{}", table.line());
@@ -1168,16 +1222,7 @@ async fn main() -> Result<()> {
                 let store = store.as_ref().context(VEC_OFF)?;
                 let settings = cfg.vector.surreal.settings(&config::env_set)?;
                 let client = store::SurrealClient::new(settings)?;
-                let tables = client.compare(store).await?;
-                for table in &tables {
-                    println!("{}", table.line());
-                }
-                let values = client.claim_row_diff(store).await?;
-                println!("{}", values.line());
-                anyhow::ensure!(
-                    tables.iter().all(store::FillTable::same) && values.same(),
-                    "vector-check: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름 — vector-fill 을 다시 돌릴 것"
-                );
+                vector_check(store, &client).await?;
             }
             config::VectorBackend::Pgvector | config::VectorBackend::Unsupported(_) => {
                 println!("backend=pgvector — 해당 없음 (대조는 backend=surreal 일 때만)");

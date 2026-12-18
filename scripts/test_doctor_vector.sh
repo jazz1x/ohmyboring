@@ -1,8 +1,8 @@
 #!/bin/sh
 # doctor's vector index parity line (d5e): on backend=surreal the host CLI's `vector-check` compares
-# pg and Surreal row counts and id-set hashes; different or unmeasurable is red, pgvector is an
-# information line. The host CLI is a stub keyed on FAKE_VC; the real binary against real
-# containers is run by hand (see the commit body).
+# pg and Surreal before the cutover and checks Surreal against itself after it; wrong or
+# unmeasurable is red, pgvector is an information line. The host CLI is a stub keyed on FAKE_VC; the
+# real binary against real stores is drudge/tests/vector_fill_guard.rs (db-tests.yml).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,6 +33,16 @@ case "$FAKE_VC" in
   fail)
     echo "Error: BORING_VECTOR is off" >&2
     exit 1 ;;
+  after)
+    echo "전환 뒤 — pg 는 더 안 쓰이므로 대조하지 않고 Surreal 안에서 봄: document 3 | claim(open) 어긋남 0 | 맞음" ;;
+  after_broken)
+    echo "전환 뒤 — pg 는 더 안 쓰이므로 대조하지 않고 Surreal 안에서 봄: document 3 | claim(open) 어긋남 1 | 어긋남"
+    echo "Error: vector-check: Surreal 이 위 줄대로 성하지 않음" >&2
+    exit 1 ;;
+  after_empty)
+    echo "전환 뒤 — pg 는 더 안 쓰이므로 대조하지 않고 Surreal 안에서 봄: document 0 | claim(open) 어긋남 0 | 못 잼: 빈 표가 있음"
+    exit 1 ;;
+  mute) echo "[vector] backend=surreal (http://127.0.0.1:8000)" ;;
 esac
 [ "$FAKE_VC" = passthrough ] || exit 0'
 printf '#!/bin/sh\nexit 0\n' > "$tmp/fakebin/docker"
@@ -73,9 +83,29 @@ esac
 # 4. cannot measure (the command itself fails): red with the reason
 line="$(vc_line "$(run_doctor fail)")"
 case "$line" in
-    "✗ vector index parity — Error: BORING_VECTOR is off"*) pass "4 a failing check is red with its reason" ;;
+    "✗ cannot measure vector index parity (못 잼) — Error: BORING_VECTOR is off"*) pass "4 a failing check is 못 잼 red with its reason" ;;
     *) fail "4 failing check — got: ${line:-<no line>}" ;;
 esac
+
+# 4b. after the cutover: sound is green, broken is red, an empty store and an answer without a
+# verdict (exit 0, nothing but the startup line) are 못 잼, not green
+line="$(vc_line "$(run_doctor after)")"
+case "$line" in
+    "✓ vector index parity: 전환 뒤"*"맞음"*) pass "4b after the cutover, sound is green" ;;
+    *) fail "4b after the cutover, sound — got: ${line:-<no line>}" ;;
+esac
+line="$(vc_line "$(run_doctor after_broken)")"
+case "$line" in
+    "✗ vector index parity — 전환 뒤"*"| 어긋남"*) pass "4b after the cutover, broken is red" ;;
+    *) fail "4b after the cutover, broken — got: ${line:-<no line>}" ;;
+esac
+for unread in after_empty mute; do
+    line="$(vc_line "$(run_doctor "$unread")")"
+    case "$line" in
+        "✗ cannot measure vector index parity (못 잼) — "*) pass "4b $unread is 못 잼 red" ;;
+        *) fail "4b $unread — got: ${line:-<no line>}" ;;
+    esac
+done
 
 # 5. cannot measure (no binary) while boring.json asks for surreal: red
 mv "$boring/drudge/target/release/drudge" "$tmp/drudge.off"
@@ -107,14 +137,24 @@ case "$line" in
     *) fail "mutation A: survived — $line" ;;
 esac
 
-# B: exit status of the check ignored -> cases 3 and 4 must stop being red.
+# B: exit status of the check ignored -> case 3 must stop being red (one table of it is the same).
 cp "$ROOT/scripts/doctor.sh" "$tmp/mut/doctor.sh"
 subst "$tmp/mut/doctor.sh" 's/if vector_out="$("$vector_cli" vector-check 2>&1)"; then/vector_out="$("$vector_cli" vector-check 2>\&1)" || true; if true; then/'
 cmp -s "$ROOT/scripts/doctor.sh" "$tmp/mut/doctor.sh" && echo "mutation B: not applied"
-line="$(vc_line "$(run_doctor fail "$tmp/mut/doctor.sh")")"
+line="$(vc_line "$(run_doctor diff "$tmp/mut/doctor.sh")")"
 case "$line" in
-    "✓ "*) pass "mutation B: ignoring the exit status turns case 4 non-red" ;;
+    "✓ "*) pass "mutation B: ignoring the exit status turns case 3 non-red" ;;
     *) fail "mutation B: survived — $line" ;;
+esac
+
+# D: an exit 0 without a verdict taken as a pass -> case 4b mute must stop being red.
+cp "$ROOT/scripts/doctor.sh" "$tmp/mut/doctor.sh"
+subst "$tmp/mut/doctor.sh" 's/^    vector_verdict=unread$/    vector_verdict=good/'
+cmp -s "$ROOT/scripts/doctor.sh" "$tmp/mut/doctor.sh" && echo "mutation D: not applied"
+line="$(vc_line "$(run_doctor mute "$tmp/mut/doctor.sh")")"
+case "$line" in
+    "✓ "*) pass "mutation D: no verdict as ok turns case 4b non-red" ;;
+    *) fail "mutation D: survived — $line" ;;
 esac
 
 # C: cannot-measure (no binary) rendered as ok -> case 5 must stop being red.
