@@ -15,6 +15,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Fixed
 
+- **SurrealDB 의 조건 붙은 벡터 검색을 빠르게, 결과는 그대로 (C-SUR-FAST1)** — 느린 까닭은 하나였다: KNN 연산자 옆에 인덱스가 답하지 못하는 조건이 있으면 v3.3.5 는 후보마다 레코드(임베딩 1024개 포함)를 읽는다(질문 하나에 5,278~18,804건). 이제 인덱스가 답하는 조건만 KNN 옆에 두고(새 인덱스 `chunk_project` · `<청크 표>_updated` · `claim_project` · `claim_anchor`), 주장 검색의 나머지 조건은 돌아온 행에서 거른다. 프로젝트를 준 주장 검색은 가까운 250건을 먼저 보고 모자랄 때 프로젝트 인덱스로 간다. 거른 뒤 요청한 수보다 적으면 정확 계산으로 다시 답하므로 짧은 답이 그냥 나가지 않는다. `cid` 로 찾던 읽기·쓰기 여섯 곳(그래프 이웃 이름표, `claim_row` 대조, 앵커 다시 달기·해시·낡음 표시)은 표를 훑지 않고 레코드 키로 바로 읽는다. 새 인덱스는 `vector-fill` 이 만든다 — 전에 채운 사본에서는 답은 맞고 느리다. Postgres 경로는 그대로. 시험 `surreal_filtered_search`.
 - **해석 품질 점검(doctor d4)도 엔진을 못 읽으면 0건 초록이 아니라 못 잼 빨강 (C-DOCTOR-D4)** — `drudge events recent-resolution-failures` 는 엔진이 죽었거나 JSON 이 아니거나 `entries` 가 없으면 스풀로 갈아타 0건·종료 0 을 냈다(d4c 는 #600 에서 이미 고침). 이제 d4c 와 같은 읽기 함수(`read_log_strict`) 하나를 함께 쓴다: 엔진 읽기 실패·모양 틀림은 종료 2 와 이유 한 줄, 스풀은 스풀 전용일 때만, 그 경로에 파일이 없으면 종료 2(경로 포함)·빈 파일은 종료 0. doctor 는 종료 2 를 「cannot measure recent resolution quality failures」 빨강으로 접는다(종료 0 출력은 숨기지 않음, 그대로).
 
 ### Added
