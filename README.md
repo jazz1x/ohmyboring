@@ -90,8 +90,11 @@ make doctor     # stack, hooks/MCP, worker/queue and latest ingest in one view
 ## Storage: pgvector or SurrealDB
 
 - **pgvector is the source of truth** and the default (`vector.backend` = `pgvector`).
-- **SurrealDB can run beside it as a follower copy.** Set `vector.backend` to `surreal`, start it with `docker compose --profile surreal up -d`, and fill it once with `vector-fill`. Vector searches are then ranked in SurrealDB.
-- **Every write lands in pgvector first, then is copied.** Chunks and claims are copied right after each write; documents and graph nodes/edges are compared and caught up at the end of every sync; the four log tables and the code index tables are copied by passes that read pgvector. `recurrences` always runs on pgvector.
+- **To switch to SurrealDB**, start it with `docker compose --profile surreal up -d boring-surreal`, set `vector.backend` to `surreal`, and fill it once before the engine runs on it:
+  1. Stop the engine: `docker compose stop boring-drudge`. What an engine on `surreal` writes during a fill may be overwritten; the fill then ends as a failure, but the write is not brought back.
+  2. Fill: `docker compose run --rm boring-drudge drudge vector-fill`.
+  3. Start the engine: `docker compose up -d boring-drudge`. From here on notes, chunks, claims and graph edges are written only to SurrealDB, not to pgvector.
+- **After the engine has run on `surreal` even once, the next `vector-fill` refuses**, also when nobody wrote a note: the sync at startup rewrites edges. That is expected, and nothing is emptied. To fill again anyway: stop the engine, run `make backup-surreal`, run step 2 with `--discard-surreal-writes` added, start the engine. Notes that have a file in the vault come back with the next sync; what was written only to SurrealDB (your `used`/`contested` verdicts, for one) stays only in that backup.
 - **The source of truth has not moved.** SurrealDB is still the copy; switching the original to SurrealDB has not happened yet.
 - The SurrealDB query candidate list `ef` defaults to **2000**.
 

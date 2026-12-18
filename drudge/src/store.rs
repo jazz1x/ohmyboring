@@ -48,7 +48,7 @@ pub use vector_route::VectorRoute;
 pub use vector_surreal::{
     ChangedDocs, ClaimRowDiff, ClaimWrite, EdgeChange, FillTable, GraphOp, KeySet, NoteChunk,
     NoteWrite, ProjectTable, ProjectTableError, RegisterAsk, SURREAL_GRAPH_FAILED, SplitStanding,
-    SurrealClient, Swap, TX_RETRIES, TxCount, TxPlace, WAY_OUT,
+    SurrealClient, Swap, TX_RETRIES, TxCount, TxPlace, WAY_OUT, Wipe,
 };
 
 /// Ingest input (one chunk).

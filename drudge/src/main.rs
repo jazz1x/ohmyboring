@@ -1215,8 +1215,9 @@ async fn main() -> Result<()> {
             let store = store.as_ref().context(VEC_OFF)?;
             let settings = cfg.vector.surreal.settings(&config::env_set)?;
             let client = store::SurrealClient::new(settings)?;
-            if discard_surreal_writes {
+            let wipe = if discard_surreal_writes {
                 println!("vector-fill: --discard-surreal-writes — 무엇을 잃는지 보지 않고 비움");
+                store::Wipe::Anyway
             } else {
                 let loss = client
                     .wipe_loss(store)
@@ -1229,12 +1230,13 @@ async fn main() -> Result<()> {
                     loss.line(),
                     loss.advice()
                 );
-            }
+                store::Wipe::Unwritten
+            };
             println!(
                 "vector-fill: 채우는 동안 엔진이 Surreal 에 쓰면 그 기록이 덮임 — 엔진이 backend=surreal 로 떠 있으면 \
                  먼저 멈출 것(docker compose stop boring-drudge)"
             );
-            let tables = client.fill_from(store).await?;
+            let tables = client.fill_with(store, wipe).await?;
             for table in &tables {
                 println!("{}", table.line());
             }

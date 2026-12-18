@@ -14,19 +14,51 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use super::claim_tx::{Attempt, TxPlace};
 use super::{
     CidStale, ClaimStales, Count, KEY_PAGE, SurrealClient, first_statement, pg_chunk_keys,
     pg_claim_row_keys, pg_graph_keys, stale_entries,
 };
 use crate::store::Store;
 
-/// `vector_meta:fill` while `fill_from` runs; the same batch that empties the tables sets it, so
-/// a fill that died leaves it behind. `FILL_DONE` is the fill's last statement.
+/// `vector_meta:fill` while `fill_from` runs; the transaction that starts emptying the store sets
+/// it, so a fill that died leaves it behind, and one refused or killed before that leaves nothing.
+/// `FILL_DONE` is the fill's last statement.
 pub(super) const FILL_RUNNING: &str = "UPSERT vector_meta:fill SET state = 'running';";
 pub(super) const FILL_DONE: &str = "UPSERT vector_meta:fill SET state = 'done';";
+
+/// What a wipe does about engine marks that `wipe_loss` did not see yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wipe {
+    /// Any mark calls the wipe off.
+    Unwritten,
+    /// `--discard-surreal-writes`, and the tests that lay down their tables.
+    Anyway,
+}
+
+const WRITTEN: &str = "engine wrote before the wipe";
+
+/// No mark, or the whole transaction is dropped. The same four places as `engine_marks`; the
+/// tables are defined because counting a missing one is an error.
+fn refuse_if_written() -> String {
+    let count = |table: &str, condition: &str| {
+        format!("((SELECT count() AS n FROM {table} WHERE {condition} GROUP ALL)[0].n ?? 0)")
+    };
+    format!(
+        "DEFINE TABLE IF NOT EXISTS document SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS claim_row SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS claim_gone SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS vector_meta SCHEMALESS;
+         IF {} + {} + {} + {} > 0 {{ THROW '{WRITTEN}' }};",
+        count("document", "via = 'surreal'"),
+        count("claim_row", "via = 'surreal'"),
+        count("claim_gone", "true"),
+        count("vector_meta", "dirty != NONE"),
+    )
+}
 
 /// The one safe way out of a copy that died or was raced while the engine wrote on it. No command
 /// just lifts the `running` mark: rows of pg may be missing, and nothing says which.
@@ -268,6 +300,47 @@ impl SurrealClient {
         })
     }
 
+    /// The point of no return: `ddl` empties the tables that carry the marks, in one transaction
+    /// with the look at them. An overlapping engine write that changes a deleted row conflicts; one
+    /// that only adds rows does not, but they outlive this with their mark. A graph write's first
+    /// mark is such a row, and its edge goes later, so `TOUCH` makes the two meet.
+    ///
+    /// Only those tables: the chunks' indexes in the same transaction got the server OOM-killed
+    /// (100,000 chunks, 8 GiB).
+    pub(super) async fn begin_wipe(&self, ddl: &str, wipe: Wipe) -> Result<()> {
+        const TOUCH: &str = "UPSERT vector_meta:graph SET dirty = 1; DELETE vector_meta:graph;";
+        let sql = match wipe {
+            Wipe::Unwritten => format!("{}\n{TOUCH}\n{ddl}", refuse_if_written()),
+            Wipe::Anyway => format!("{TOUCH}\n{ddl}"),
+        };
+        let wiped = self
+            .retrying(TxPlace::Doc, || async {
+                Ok(match self.tx_once(&sql).await? {
+                    Attempt::Done(_) => Attempt::Done(()),
+                    Attempt::Conflict(m) => Attempt::Conflict(m),
+                })
+            })
+            .await;
+        match wiped {
+            Err(e) if e.to_string().contains(WRITTEN) => {
+                let now = WipeLoss {
+                    marks: self.engine_marks().await?,
+                    only_surreal: Vec::new(),
+                    unfinished_fill: self.unfinished_fill().await?,
+                };
+                bail!(
+                    "vector-fill 거절: 잃을 것이 없다고 본 뒤 비우기 전에 엔진이 Surreal 에 씀 — 아무것도 안 지움. {}. {}",
+                    now.marks.line(),
+                    now.advice()
+                )
+            }
+            // A lost answer (timeout) does not say whether the server committed.
+            other => other.context(
+                "vector-fill: 비우기를 확인 못 함 — 저장소는 그대로이거나 비우기 시작했음(vector-check 로 볼 것)",
+            ),
+        }
+    }
+
     /// Surreal against itself (`SelfCheck`); a break is reported when two readings show it.
     ///
     /// # Errors
@@ -345,7 +418,42 @@ impl SurrealClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineMarks, SelfCheck, WipeLoss};
+    use super::{EngineMarks, SelfCheck, SurrealClient, Wipe, WipeLoss};
+    use crate::store::GraphOp;
+
+    /// The wipe is held open after its look at the marks; a verdict commits in that moment.
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    #[allow(clippy::expect_used)]
+    async fn a_verdict_committed_inside_the_wipe_calls_it_off() {
+        let name = format!("wipe_open_{}", std::process::id());
+        let url = std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL");
+        let config: crate::config::SurrealConfig = serde_json::from_value(
+            serde_json::json!({"url": url, "namespace": name, "database": name}),
+        )
+        .expect("config");
+        let settings = config.settings(&|k| std::env::var(k).ok()).expect("set");
+        let client = SurrealClient::new(settings).expect("client");
+        client.define_database().await.expect("database");
+        let verdict = |judge| GraphOp::edge("session:s", "doc:/w/a.md", "used", Some(judge));
+        client.graph_write(&[verdict("inferred")]).await.expect("a");
+        let unmark = "DELETE vector_meta;";
+        client.run(unmark).await.expect("as a fill leaves it");
+
+        let wiper = client.clone();
+        let wiping =
+            tokio::spawn(async move { wiper.begin_wipe("SLEEP 1500ms;", Wipe::Unwritten).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        client.graph_write(&[verdict("owner")]).await.expect("took");
+        assert!(!wiping.is_finished(), "the verdict landed inside the wipe");
+        let said = wiping.await.expect("join").expect_err("called off");
+        assert!(said.to_string().contains("비우기 전에 엔진이"), "{said:#}");
+        let judges = "SELECT VALUE judge FROM edge;";
+        let left = client.run(judges).await.expect("read");
+        assert_eq!(left[0], serde_json::json!(["owner"]));
+        let drop = format!("REMOVE NAMESPACE {name};");
+        client.run(&drop).await.expect("drop");
+    }
 
     fn marked() -> EngineMarks {
         EngineMarks {

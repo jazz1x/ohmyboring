@@ -1088,8 +1088,8 @@ mod graph_tx;
 mod projection_dirty;
 pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
-pub use fill_guard::WAY_OUT;
 use fill_guard::{FILL_DONE, FILL_RUNNING};
+pub use fill_guard::{WAY_OUT, Wipe};
 pub use graph_tx::GraphOp;
 pub use projection_dirty::{ChangedDocs, EdgeChange};
 mod reads;
@@ -2383,9 +2383,17 @@ impl SurrealClient {
     /// Z4: after bundle B pg does not receive Surreal writes (document, chunk), so the rehearsal
     /// "all-table diff 0/N" is measured after this fill aligns them right before the switch-over.
     /// It is the switch-over tool only: no normal path calls it (`main.rs` `VectorFill`), and it
-    /// wipes without asking: that caller asks `wipe_loss` first.
-    #[allow(clippy::too_many_lines)] // schema DDL + two paged copies + the readback: one linear procedure
+    /// wipes without asking; `fill_with(store, Wipe::Unwritten)` after `wipe_loss` asks.
     pub async fn fill_from(&self, store: &Store) -> Result<Vec<FillTable>> {
+        self.fill_with(store, Wipe::Anyway).await
+    }
+
+    /// `fill_from`, with a say in what the wipe does when the engine has written (`Wipe`).
+    ///
+    /// # Errors
+    /// Either store failed, the wipe was called off, or the engine wrote during the copy.
+    #[allow(clippy::too_many_lines)] // schema DDL + two paged copies + the readback: one linear procedure
+    pub async fn fill_with(&self, store: &Store, wipe: Wipe) -> Result<Vec<FillTable>> {
         let dim = store.dim;
         self.define_database().await?;
         let old_projects: String = self
@@ -2412,13 +2420,20 @@ impl SurrealClient {
             .map(|t| chunk_ddl(t.name(), dim))
             .collect();
         let global_ddl = chunk_ddl("chunk", dim);
-        self.run(&format!(
-            "{old_projects}
-             REMOVE TABLE IF EXISTS vector_meta;
+        let marked_tables = format!(
+            "REMOVE TABLE IF EXISTS vector_meta;
              DEFINE TABLE vector_meta SCHEMALESS;
              {FILL_RUNNING}
              REMOVE TABLE IF EXISTS document;
              {DOCUMENT_DDL}
+             REMOVE TABLE IF EXISTS claim_row;
+             {CLAIM_ROW_DDL}
+             REMOVE TABLE IF EXISTS claim_gone;
+             DEFINE TABLE claim_gone SCHEMALESS;"
+        );
+        self.begin_wipe(&marked_tables, wipe).await?;
+        self.run(&format!(
+            "{old_projects}
              REMOVE TABLE IF EXISTS node;
              {NODE_DDL}
              REMOVE TABLE IF EXISTS edge;
@@ -2426,10 +2441,6 @@ impl SurrealClient {
              REMOVE TABLE IF EXISTS chunk;
              {global_ddl}
              {project_ddl}
-             REMOVE TABLE IF EXISTS claim_row;
-             {CLAIM_ROW_DDL}
-             REMOVE TABLE IF EXISTS claim_gone;
-             DEFINE TABLE claim_gone SCHEMALESS;
              REMOVE TABLE IF EXISTS claim;
              DEFINE TABLE claim SCHEMAFULL;
              DEFINE FIELD cid ON claim TYPE string;
