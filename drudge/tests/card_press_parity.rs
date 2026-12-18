@@ -207,6 +207,17 @@ struct Scene {
     hold_lock: bool,
     /// The test holds the card's lock until the press has ended (a lock nobody lets go).
     hold_forever: bool,
+    /// Where the event file is, under the run's folder (Rust side only).
+    event_at: Option<&'static str>,
+    /// Under `hold_lock`: this claim file (in the claims folder) is replaced by another press's
+    /// live one just before the card's lock is let go.
+    swap_done: Option<&'static str>,
+    /// The door takes this long (ms) to answer a write to `/events`.
+    events_delay_ms: u64,
+    /// The card read takes this long (ms) to answer.
+    history_delay_ms: u64,
+    /// The extra presses (`also`) start this long (ms) after the first.
+    also_delay_ms: u64,
 }
 
 fn block_action(
@@ -274,6 +285,11 @@ fn scenes(card: &Card) -> Vec<Scene> {
         env: Vec::new(),
         hold_lock: false,
         hold_forever: false,
+        event_at: None,
+        swap_done: None,
+        events_delay_ms: 0,
+        history_delay_ms: 0,
+        also_delay_ms: 0,
     };
     let press =
         |action: &str, value: Option<Value>| block_action(card, Which::Plain, action, value, OWNER);
@@ -941,6 +957,9 @@ impl World {
                     };
                     cards["blocks"].clone()
                 });
+                // Slack's docs: a re-read message gives emoji back in colon form. The fake does the
+                // same for every press scene, so nothing may rest on a spelling it wrote itself.
+                let blocks = colon_form(blocks);
                 Resp::Json(
                     200,
                     json!({"ok": true, "messages": [{"ts": query(target, "latest"), "blocks": blocks}]}),
@@ -1020,6 +1039,16 @@ fn conn(mut stream: TcpStream, world: &Arc<World>) {
         {
             std::thread::sleep(std::time::Duration::from_millis(*delay));
         }
+        if target.starts_with("/slack/conversations.history") && world.scene.history_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                world.scene.history_delay_ms,
+            ));
+        }
+        if target == "/events" && world.scene.events_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                world.scene.events_delay_ms,
+            ));
+        }
         let (status, bytes) = match world.respond(&method, &target, &body) {
             Resp::Abort => return,
             Resp::Json(s, v) => (s, v.to_string().into_bytes()),
@@ -1039,6 +1068,42 @@ fn conn(mut stream: TcpStream, world: &Arc<World>) {
             return;
         }
     }
+}
+
+/// The text of `blocks` with its emoji spelled the way Slack gives them back on a re-read.
+fn colon_form(mut blocks: Value) -> Value {
+    const EMOJI: [(&str, &str); 9] = [
+        ("⏳", ":hourglass_flowing_sand:"),
+        ("⚠️", ":warning:"),
+        ("⚠", ":warning:"),
+        ("💬", ":speech_balloon:"),
+        ("🧩", ":jigsaw:"),
+        ("☀️", ":sunny:"),
+        ("🧊", ":ice_cube:"),
+        ("📝", ":memo:"),
+        ("🔎", ":mag:"),
+    ];
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                for (k, x) in o.iter_mut() {
+                    if k == "text"
+                        && let Value::String(s) = x
+                    {
+                        for (e, c) in EMOJI {
+                            *s = s.replace(e, c);
+                        }
+                    } else {
+                        walk(x);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut blocks);
+    blocks
 }
 
 fn serve(world: Arc<World>) -> String {
@@ -1096,7 +1161,8 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
     std::fs::write(&config, br#"{"note_lang": "ko"}"#).unwrap();
     let spool = dir.join("events.ndjson");
     let prompt = dir.join("prompt.txt");
-    let event_file = dir.join("event.json");
+    let event_file = dir.join(scene.event_at.unwrap_or("event.json"));
+    std::fs::create_dir_all(event_file.parent().unwrap()).unwrap();
     std::fs::write(
         &event_file,
         json!({"event_type": scene.event, "payload": scene.payload}).to_string(),
@@ -1173,6 +1239,8 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
     let held = ((scene.hold_lock || scene.hold_forever) && !python_side).then(|| {
         let release = Arc::clone(&release);
         let forever = scene.hold_forever;
+        let swap_done = scene.swap_done;
+        let swap_dir = dir.join("press-state/boring-card-press/claims");
         let locks = dir.join("press-state/boring-card-press/cards");
         std::fs::create_dir_all(&locks).unwrap();
         let file = std::fs::OpenOptions::new()
@@ -1205,6 +1273,19 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
                 .iter()
                 .filter(|s| s.target.starts_with("/slack/"))
                 .count();
+            if let Some(name) = swap_done {
+                // while the press waits for the card, another press takes the dead claim's place
+                let at = swap_dir.join(name);
+                let _ = std::fs::remove_file(&at);
+                std::fs::write(&at, "live").unwrap();
+                let live = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&at)
+                    .unwrap();
+                live.lock().unwrap();
+                std::mem::forget(live);
+            }
             drop(file);
             slack
         })
@@ -1237,7 +1318,11 @@ fn run_side(python_side: bool, scene: &Scene, card: &Card, dir: &Path) -> Side {
     }
     let children: Vec<_> = cmds
         .iter_mut()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
+            if i == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(scene.also_delay_ms));
+            }
             c.stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -2639,6 +2724,13 @@ fn a_card_lock_nobody_lets_go_ends_the_press_with_a_failure_record() {
     let failed = failed_events(&side);
     assert_eq!(failed.len(), 1, "{failed:?} / {}", side.stderr);
     assert_eq!(stage_of(failed[0]), "card_lock");
+    // The 「진행 중」 line could not be drawn, but the effect still ran: the record says so.
+    assert_eq!(asked(&side, "/consumption"), 1, "{}", side.stderr);
+    assert!(
+        failed[0].contains("effects done") && !failed[0].contains("not run"),
+        "the closing record does not tell what the press did: {}",
+        failed[0]
+    );
     assert_eq!(
         side.slack_while_held,
         Some(0),
@@ -2815,15 +2907,17 @@ fn a_row_left_in_progress_by_a_dead_press_is_given_back_by_the_next_press() {
     std::fs::create_dir_all(&claims).unwrap();
     std::fs::write(
         &stuck,
-        json!({"heal": [block("HEALED-ROW")], "settled": []}).to_string(),
+        claim_doc(json!({"heal": [block("HEALED-ROW")], "settled": []})),
     )
     .unwrap();
     std::fs::write(
         &drawn,
-        json!({"heal": [], "settled": [block("SETTLED-ROW")]}).to_string(),
+        claim_doc(json!({"heal": [], "settled": [block("SETTLED-ROW")]})),
     )
     .unwrap();
-    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    let mut s = find_scene(&card, "advice do");
+    s.cards = Some(pending_card(&card, &[2, 3]));
+    let side = run_side(false, &s, &card, &work);
     assert_eq!(side.code, 0, "{}", side.stderr);
     let writes: Vec<&str> = side
         .seen
@@ -2839,11 +2933,8 @@ fn a_row_left_in_progress_by_a_dead_press_is_given_back_by_the_next_press() {
         writes.iter().any(|b| b.contains("SETTLED-ROW")),
         "the done row was not drawn"
     );
-    assert_eq!(
-        std::fs::metadata(&stuck).unwrap().len(),
-        0,
-        "the heal was not cleared"
-    );
+    // a file is never cut: the heal line stays, and the row it healed is no longer in progress
+    assert!(stuck.exists());
     assert!(!drawn.exists());
     assert!(
         PathBuf::from(format!(
@@ -2853,6 +2944,1262 @@ fn a_row_left_in_progress_by_a_dead_press_is_given_back_by_the_next_press() {
                 .display()
         ))
         .exists()
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// ───────────────────────── C-PORT-S10-2c ─────────────────────────
+
+/// F8: the row a press saves for its own death — what a dead press's row turns into — says the
+/// effect may already have happened, and keeps its buttons. Read from a real press while its
+/// model call is still running.
+#[test]
+fn the_row_a_dying_press_leaves_says_the_effect_may_have_happened() {
+    let card = load_cards();
+    let work = work_dir("dying-row");
+    let mut s = find_scene(&card, "delegate, model agrees");
+    s.model = None;
+    s.failed_row = false;
+    s.ollama = Some((
+        200,
+        json!({"model": "gemma4:12b", "message": {"role": "assistant", "content": "{}"}, "done": true}),
+        3000,
+    ));
+    let (c2, w2) = (card.clone(), work.clone());
+    let run = std::thread::spawn(move || run_side(false, &s, &c2, &w2));
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut text = String::new();
+    while std::time::Instant::now() < deadline {
+        text = std::fs::read_to_string(&claim).unwrap_or_default();
+        if !text.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = run.join();
+    let heal = claim_rows(&text, "heal").to_string();
+    assert!(
+        heal.contains("이미 처리됐을 수도"),
+        "the row does not say the effect may have happened: {heal}"
+    );
+    assert!(
+        heal.contains("\"actions\""),
+        "the row lost its buttons: {heal}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A claim file's text as the press writes it: a heal line, then (once the effects ran) a settled
+/// line; `doc` is `{"heal": [..], "settled": [..]}` and an empty list is a line not written.
+fn claim_doc(doc: Value) -> String {
+    let mut text = String::new();
+    for key in ["heal", "settled"] {
+        if doc[key].as_array().is_some_and(|a| !a.is_empty()) {
+            text.push_str(&json!({ key: doc[key] }).to_string());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The rows a claim file holds under `key` (the last complete line of that kind).
+fn claim_rows(text: &str, key: &str) -> Value {
+    text.split_inclusive('\n')
+        .filter(|l| l.ends_with('\n'))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|d| d.get(key).cloned())
+        .next_back()
+        .unwrap_or(Value::Null)
+}
+
+/// The plain card with the rows `idx` shown as 「진행 중」, as a dead press leaves them.
+fn pending_card(card: &Card, idx: &[i64]) -> Value {
+    pending_card_text(card, idx, "⏳ 진행 중…")
+}
+
+/// The same, with the status line spelled `line` (another language, another emoji spelling).
+fn pending_card_text(card: &Card, idx: &[i64], line: &str) -> Value {
+    let mut c = card.plain.clone();
+    for b in c["blocks"].as_array_mut().unwrap() {
+        for i in idx {
+            let prefix = format!("card:{i}:");
+            let is_row = b["type"] == "actions"
+                && b["elements"].as_array().is_some_and(|e| {
+                    e.iter().any(|el| {
+                        el["action_id"]
+                            .as_str()
+                            .is_some_and(|a| a.starts_with(&prefix))
+                    })
+                });
+            if is_row {
+                *b = json!({"type": "context", "block_id": format!("card:{i}:status"),
+                    "elements": [{"type": "mrkdwn", "text": line}]});
+            }
+        }
+    }
+    c
+}
+
+fn sec(t: &str) -> Value {
+    json!({"type": "section", "text": {"type": "mrkdwn", "text": t}})
+}
+
+fn written(side: &Side) -> Vec<&str> {
+    side.seen
+        .iter()
+        .filter(|r| r.1 == "/slack/chat.update")
+        .map(|r| r.3.as_str())
+        .collect()
+}
+
+/// F1b: a stuck row of another press that cannot be given back (the card's lock is never let go)
+/// is not this press's failure: the 💬 press still ends with its own done record.
+#[test]
+fn a_row_that_cannot_be_given_back_is_not_this_presss_failure() {
+    let card = load_cards();
+    let work = work_dir("heal-not-mine");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    std::fs::write(
+        claims.join(format!("press-{}-2", card.ts)),
+        claim_doc(json!({"heal": [sec("HEALED-ROW")], "settled": []})),
+    )
+    .unwrap();
+    let mut s = find_scene(&card, "comment opens the modal");
+    s.cards = Some(pending_card(&card, &[2]));
+    s.hold_forever = true;
+    s.env = vec![("CARD_LOCK_WAIT", "0.4")];
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert_eq!(
+        failed_events(&side).len(),
+        0,
+        "{:?} / {}",
+        failed_events(&side),
+        side.stderr
+    );
+    assert_eq!(side.done_rows.len(), 1, "{:?}", side.done_rows);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F2: a press removes its event file only when it is one of ours, in our own `events` folder.
+#[test]
+fn a_press_removes_only_its_own_event_file() {
+    let card = load_cards();
+    let work = work_dir("event-own");
+    for (n, at) in [
+        "my-notes.txt",
+        "4242-1.json",
+        "press-state/boring-card-press/events/passport-scan.json",
+        "press-state/other-folder/4242-1.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = find_scene(&card, "advice do");
+        s.event_at = Some(at);
+        let dir = work.join(n.to_string());
+        let side = run_side(false, &s, &card, &dir);
+        assert!(
+            dir.join(at).exists(),
+            "{at}: a file that is not ours was removed ({})",
+            side.stderr
+        );
+    }
+    // and one of ours is removed
+    let mut s = find_scene(&card, "advice do");
+    s.event_at = Some("press-state/boring-card-press/events/4242-1.json");
+    let dir = work.join("ours");
+    let _ = run_side(false, &s, &card, &dir);
+    assert!(
+        !dir.join(s.event_at.unwrap()).exists(),
+        "our own file stayed"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F3: a stuck row is given back only when the card still shows it as 「진행 중」; a row that
+/// shows something else (pressed again, settled by another press) is not drawn over.
+#[test]
+fn a_row_that_is_no_longer_in_progress_is_not_given_back() {
+    let card = load_cards();
+    let work = work_dir("heal-notpending");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let stuck = claims.join(format!("press-{}-2", card.ts));
+    std::fs::write(
+        &stuck,
+        claim_doc(json!({"heal": [sec("HEALED-ROW")], "settled": []})),
+    )
+    .unwrap();
+    let drawn = claims.join(format!("press-{}-3.done", card.ts));
+    std::fs::write(
+        &drawn,
+        claim_doc(json!({"heal": [], "settled": [sec("SETTLED-ROW")]})),
+    )
+    .unwrap();
+    // the plain card: rows 2 and 3 show their buttons, not 「진행 중」
+    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    let bodies = written(&side);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| !b.contains("HEALED-ROW") && !b.contains("SETTLED-ROW")),
+        "a row that was not in progress was drawn over"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F4: one dead press is recorded once, however many presses come together and find it.
+#[test]
+fn one_dead_press_is_recorded_once_by_presses_that_come_together() {
+    let card = load_cards();
+    for round in 0..3 {
+        let work = work_dir(&format!("killed-once-{round}"));
+        let events = own_dir(&work).join("events");
+        let click = json!({"event_type": "block_action", "payload": {
+            "type": "block_actions", "user": {"id": OWNER}, "user_id": OWNER,
+            "message_ts": card.ts, "channel_id": CHANNEL,
+            "actions": [{"action_id": "card:2:drop", "value": "x"}]}})
+        .to_string();
+        put_old(&events.join("4242-1.json"), &click, 1);
+        let mut s = find_scene(&card, "advice do");
+        s.also = vec![s.payload.clone(); 5];
+        let side = run_side(false, &s, &card, &work);
+        let killed = failed_events(&side)
+            .into_iter()
+            .filter(|r| stage_of(r) == "killed")
+            .count();
+        assert_eq!(killed, 1, "round {round}: recorded {killed} times");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// F5: a 더보기 whose page was posted but never recorded is not refused in silence: the owner
+/// is told on the line, and the press leaves one failure record.
+#[test]
+fn a_more_press_whose_page_was_never_recorded_tells_the_owner() {
+    let card = load_cards();
+    let work = work_dir("more-unrecorded");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    std::fs::write(claims.join(format!("more-{}-advice.done", card.ts)), "").unwrap();
+    let side = run_side(false, &find_scene(&card, "more advice"), &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert_eq!(asked(&side, "/slack/chat.postMessage"), 0, "a page twice");
+    let failed = failed_events(&side);
+    assert_eq!(failed.len(), 1, "{failed:?} / {}", side.stderr);
+    assert_eq!(stage_of(failed[0]), "more_unrecorded");
+    let told = written(&side).iter().any(|b| {
+        serde_json::from_str::<Value>(b)
+            .unwrap()
+            .to_string()
+            .contains("확인")
+    });
+    assert!(told, "the owner was not told on the line");
+    // the claim is given back with the notice
+    assert!(
+        !claims
+            .join(format!("more-{}-advice.done", card.ts))
+            .exists(),
+        "the claim was kept: the button is a dead end"
+    );
+    // the second press posts the page and records it like any other press
+    let again = run_side(false, &find_scene(&card, "more advice"), &card, &work);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(
+        asked(&again, "/slack/chat.postMessage"),
+        1,
+        "{}",
+        again.stderr
+    );
+    assert!(
+        again
+            .seen
+            .iter()
+            .any(|r| r.1 == "/events" && r.3.contains("\"card_more\"")),
+        "the page was not recorded"
+    );
+    assert_eq!(
+        failed_events(&again).len(),
+        0,
+        "{:?}",
+        failed_events(&again)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F5: two presses racing right after the notice post the page once.
+#[test]
+fn two_presses_racing_after_the_unrecorded_notice_post_the_page_once() {
+    let card = load_cards();
+    let work = work_dir("more-unrecorded-race");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    std::fs::write(claims.join(format!("more-{}-advice.done", card.ts)), "").unwrap();
+    let scene = find_scene(&card, "more advice");
+    let _ = run_side(false, &scene, &card, &work);
+    let mut race = scene.clone();
+    race.also = vec![race.payload.clone(); 3];
+    let side = run_side(false, &race, &card, &work);
+    assert_eq!(
+        asked(&side, "/slack/chat.postMessage"),
+        1,
+        "{}",
+        side.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F6: a `.done` and a `.settled` claim of one row together: the `.done` is looked at first, so
+/// the row is drawn settled instead of refused in silence.
+#[test]
+fn a_done_and_a_settled_claim_together_draw_the_row_settled() {
+    let card = load_cards();
+    let work = work_dir("done-and-settled");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    std::fs::write(
+        claims.join(format!("press-{}-1.done", card.ts)),
+        claim_doc(json!({"heal": [], "settled": [sec("SETTLED-ROW")]})),
+    )
+    .unwrap();
+    std::fs::write(claims.join(format!("press-{}-1.settled", card.ts)), "").unwrap();
+    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(asked(&side, "/consumption"), 0, "the effect ran again");
+    assert!(
+        written(&side).iter().any(|b| b.contains("SETTLED-ROW")),
+        "the row was not drawn settled: {}",
+        side.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F7: an own folder that is itself a link is refused, and nothing is written behind it.
+#[test]
+fn an_own_folder_that_is_a_link_is_refused() {
+    let card = load_cards();
+    let work = work_dir("own-link");
+    let behind = work.join("behind");
+    std::fs::create_dir_all(&behind).unwrap();
+    std::fs::create_dir_all(work.join("press-state")).unwrap();
+    std::os::unix::fs::symlink(&behind, work.join("press-state/boring-card-press")).unwrap();
+    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(side.code, 1, "{}", side.stderr);
+    let failed = failed_events(&side);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(stage_of(failed[0]), "state_dir");
+    assert_eq!(
+        std::fs::read_dir(&behind).unwrap().count(),
+        0,
+        "written behind a link"
+    );
+    assert_eq!(asked(&side, "/consumption"), 0);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F7: names that only look like ours (press-release.pdf, more-notes-2024, card-photo.lock) are
+/// never removed, however old.
+#[test]
+fn files_that_only_look_like_ours_are_kept() {
+    let card = load_cards();
+    let work = work_dir("lookalike");
+    let own = own_dir(&work);
+    let kept = [
+        own.join("claims/press-release.pdf"),
+        own.join("claims/more-notes-2024"),
+        own.join("claims/press-2024-report"),
+        own.join("cards/card-photo.lock"),
+    ];
+    for f in &kept {
+        put_old(f, "mine", 60);
+    }
+    let _ = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    for f in &kept {
+        assert!(f.exists(), "{} was removed", f.display());
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F9a: a claim that was renamed to `.done` by a press that is still running is not drawn over by
+/// another press: the running press holds its lock.
+#[test]
+fn a_done_claim_a_running_press_holds_is_left_alone() {
+    let card = load_cards();
+    let work = work_dir("running-done");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let at = claims.join(format!("press-{}-1.done", card.ts));
+    std::fs::write(
+        &at,
+        claim_doc(json!({"heal": [], "settled": [sec("SETTLED-ROW")]})),
+    )
+    .unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&at)
+        .unwrap();
+    held.lock().unwrap();
+    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(asked(&side, "/consumption"), 0);
+    assert!(
+        written(&side).iter().all(|b| !b.contains("SETTLED-ROW")),
+        "a running press's row was drawn over"
+    );
+    drop(held);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F9b: a press that failed gives its claim back empty, so nobody mistakes it for a dead press.
+#[test]
+fn a_press_that_failed_leaves_its_claim_empty() {
+    let card = load_cards();
+    let work = work_dir("failed-empty");
+    let side = run_side(
+        false,
+        &find_scene(&card, "engine refuses the consumption"),
+        &card,
+        &work,
+    );
+    assert_eq!(failed_events(&side).len(), 1, "{}", side.stderr);
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let text = std::fs::read_to_string(&claim).unwrap();
+    assert!(
+        claim_rows(&text, "settled").is_null(),
+        "the failed press says its effects ran: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F9c, F9d: the next press does not draw over a row whose press is running (its claim is held)
+/// or already settled (`.settled`), even when the card still shows 「진행 중」.
+#[test]
+fn a_held_claim_and_a_settled_claim_are_skipped_by_the_next_press() {
+    let card = load_cards();
+    let work = work_dir("heal-skips");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let held_at = claims.join(format!("press-{}-2", card.ts));
+    std::fs::write(
+        &held_at,
+        claim_doc(json!({"heal": [sec("HEALED-ROW")], "settled": []})),
+    )
+    .unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&held_at)
+        .unwrap();
+    held.lock().unwrap();
+    std::fs::write(
+        claims.join(format!("press-{}-3.settled", card.ts)),
+        claim_doc(json!({"heal": [sec("HEALED-ROW")], "settled": [sec("SETTLED-ROW")]})),
+    )
+    .unwrap();
+    let mut s = find_scene(&card, "advice do");
+    s.cards = Some(pending_card(&card, &[2, 3]));
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    let bodies = written(&side);
+    assert!(
+        bodies.iter().all(|b| !b.contains("HEALED-ROW")),
+        "a held claim was healed"
+    );
+    assert!(
+        bodies.iter().all(|b| !b.contains("SETTLED-ROW")),
+        "a settled claim was drawn again"
+    );
+    drop(held);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// ───────────────── after the independent verification of #596 ─────────────────
+
+fn stuck_claim(card: &Card, work: &Path, idx: i64) -> PathBuf {
+    let claims = own_dir(work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let at = claims.join(format!("press-{}-{idx}", card.ts));
+    std::fs::write(
+        &at,
+        claim_doc(json!({"heal": [sec("HEALED-ROW")], "settled": []})),
+    )
+    .unwrap();
+    at
+}
+
+/// A stuck row is recognised whatever the emoji's spelling (Slack gives colon form on a
+/// re-read) and whatever language it was drawn in.
+#[test]
+fn a_stuck_row_is_recognised_in_every_spelling_and_language() {
+    let card = load_cards();
+    for (n, line) in [
+        "⏳ 진행 중…",
+        ":hourglass_flowing_sand: 진행 중…",
+        "⏳ In progress…",
+        ":hourglass_flowing_sand: In progress…",
+        "⏳ 処理中…",
+        ":hourglass_flowing_sand: 処理中…",
+        "⏳진행 중…",
+        "⏳ 진행 중...",
+        ":hourglass_flowing_sand:진행 중...",
+        "⏳\u{fe0f} In progress...",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let work = work_dir(&format!("spelling-{n}"));
+        let at = stuck_claim(&card, &work, 2);
+        let mut s = find_scene(&card, "advice do");
+        s.cards = Some(pending_card_text(&card, &[2], line));
+        let side = run_side(false, &s, &card, &work);
+        assert!(
+            written(&side).iter().any(|b| b.contains("HEALED-ROW")),
+            "{line}: the stuck row was not given back ({})",
+            side.stderr
+        );
+        assert!(at.exists(), "{line}: the claim file was removed");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// A saved row is never emptied or deleted because the card's state was not recognised.
+#[test]
+fn a_saved_row_is_never_emptied_for_a_state_that_was_not_recognised() {
+    let card = load_cards();
+    let work = work_dir("unrecognised");
+    let at = stuck_claim(&card, &work, 2);
+    let before = std::fs::read_to_string(&at).unwrap();
+    let mut s = find_scene(&card, "advice do");
+    s.cards = Some(pending_card_text(&card, &[2], "🤷 something nobody wrote"));
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert_eq!(std::fs::read_to_string(&at).unwrap(), before);
+    assert!(written(&side).iter().all(|b| !b.contains("HEALED-ROW")));
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Another row's pending line is not this row's: the row number counts.
+#[test]
+fn another_rows_pending_line_does_not_heal_this_row() {
+    let card = load_cards();
+    let work = work_dir("row-number");
+    let at = stuck_claim(&card, &work, 2);
+    let mut s = find_scene(&card, "advice do");
+    s.cards = Some(pending_card(&card, &[3]));
+    let side = run_side(false, &s, &card, &work);
+    assert!(written(&side).iter().all(|b| !b.contains("HEALED-ROW")));
+    assert!(std::fs::metadata(&at).unwrap().len() > 0);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A card that cannot be read is not drawn over, and the log says why.
+#[test]
+fn a_card_that_cannot_be_read_is_not_healed() {
+    let card = load_cards();
+    let work = work_dir("unreadable-heal");
+    let at = stuck_claim(&card, &work, 2);
+    let mut s = find_scene(&card, "advice do");
+    s.cards = Some(pending_card(&card, &[2]));
+    s.over.push((
+        "GET",
+        "/slack/conversations.history",
+        Resp::Json(200, json!({"ok": false, "error": "ratelimited"})),
+    ));
+    let side = run_side(false, &s, &card, &work);
+    assert!(
+        side.stderr.contains("card unreadable"),
+        "the log does not say the card was unreadable: {}",
+        side.stderr
+    );
+    assert!(written(&side).iter().all(|b| !b.contains("HEALED-ROW")));
+    assert!(std::fs::metadata(&at).unwrap().len() > 0);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// An effect ran but its row was never drawn (the card's lock was not given): pressing another
+/// row does not turn that `.done` into `.settled`; pressing the row again draws it settled. No
+/// press is refused in silence.
+#[test]
+fn a_row_whose_effect_ran_but_was_never_drawn_is_drawn_by_its_next_press() {
+    let card = load_cards();
+    let work = work_dir("done-never-drawn");
+    let mut first = find_scene(&card, "advice do");
+    first.hold_forever = true;
+    first.env = vec![("CARD_LOCK_WAIT", "0.4")];
+    let one = run_side(false, &first, &card, &work);
+    assert_eq!(asked(&one, "/consumption"), 1, "{}", one.stderr);
+    assert_eq!(asked(&one, "/slack/chat.update"), 0);
+    let other = run_side(false, &find_scene(&card, "review do, bare"), &card, &work);
+    assert_eq!(other.code, 0, "{}", other.stderr);
+    let claims = own_dir(&work).join("claims");
+    assert!(
+        claims.join(format!("press-{}-1.done", card.ts)).exists(),
+        "the undrawn row's claim was turned into settled"
+    );
+    let again = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(asked(&again, "/consumption"), 0, "the effect ran again");
+    assert!(
+        asked(&again, "/slack/chat.update") >= 1,
+        "the row was never drawn: {}",
+        again.stderr
+    );
+    assert!(claims.join(format!("press-{}-1.settled", card.ts)).exists());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F8: the row a dead press leaves does not call itself a failure.
+#[test]
+fn the_row_a_dying_press_leaves_does_not_claim_a_failure() {
+    let card = load_cards();
+    let work = work_dir("dying-prefix");
+    let mut s = find_scene(&card, "delegate, model agrees");
+    s.model = None;
+    s.failed_row = false;
+    s.ollama = Some((
+        200,
+        json!({"model": "gemma4:12b", "message": {"role": "assistant", "content": "{}"}, "done": true}),
+        3000,
+    ));
+    let (c2, w2) = (card.clone(), work.clone());
+    let run = std::thread::spawn(move || run_side(false, &s, &c2, &w2));
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut text = String::new();
+    while std::time::Instant::now() < deadline {
+        text = std::fs::read_to_string(&claim).unwrap_or_default();
+        if !text.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = run.join();
+    let heal = claim_rows(&text, "heal").to_string();
+    assert!(!heal.contains('✕') && !heal.contains("실패"), "{heal}");
+    assert!(heal.contains("이미 처리됐을 수도"), "{heal}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// F1: after `card_comment` / `card_unclear` is stored and the card's lock is not given, the end
+/// record says the effect ran.
+#[test]
+fn a_stored_comment_or_unclear_is_not_called_not_run_when_the_lock_fails() {
+    let card = load_cards();
+    for name in [
+        "comment submitted on a repair row",
+        "unclear on a review row",
+    ] {
+        let work = work_dir("stored-lock");
+        let mut s = find_scene(&card, name);
+        s.hold_forever = true;
+        s.env = vec![("CARD_LOCK_WAIT", "0.4")];
+        let side = run_side(false, &s, &card, &work);
+        let failed = failed_events(&side);
+        assert_eq!(failed.len(), 1, "{name}: {failed:?} / {}", side.stderr);
+        assert_eq!(stage_of(failed[0]), "card_lock", "{name}");
+        assert!(
+            failed[0].contains("effects done") && !failed[0].contains("not run"),
+            "{name}: {}",
+            failed[0]
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// A late press's notice must not take away the claim of a live [더보기] that took the dead
+/// claim's place meanwhile.
+#[test]
+fn a_late_notice_leaves_the_claim_of_a_live_more_press() {
+    let card = load_cards();
+    let work = work_dir("late-notice");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let name = format!("more-{}-advice.done", card.ts);
+    std::fs::write(claims.join(&name), "").unwrap();
+    let mut s = find_scene(&card, "more advice");
+    s.hold_lock = true;
+    let swapped: &'static str = Box::leak(name.clone().into_boxed_str());
+    s.swap_done = Some(swapped);
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert_eq!(
+        std::fs::read_to_string(claims.join(&name)).ok().as_deref(),
+        Some("live"),
+        "the live press's claim was taken away"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The notice is drawn before the claim is given back: a notice that could not be drawn keeps it.
+#[test]
+fn a_notice_that_could_not_be_drawn_keeps_the_claim() {
+    let card = load_cards();
+    let work = work_dir("notice-undrawn");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let at = claims.join(format!("more-{}-advice.done", card.ts));
+    std::fs::write(&at, "").unwrap();
+    let mut s = find_scene(&card, "more advice");
+    s.over.push((
+        "POST",
+        "/slack/chat.update",
+        Resp::Json(200, json!({"ok": false, "error": "boom"})),
+    ));
+    let _ = run_side(false, &s, &card, &work);
+    assert!(at.exists(), "the claim was given back without a notice");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// One dead press is recorded once even when the door is slow to take the record: the finder keeps
+/// the file locked until the record is in and the file is gone.
+#[test]
+fn a_dead_press_is_recorded_once_while_the_door_is_slow() {
+    let card = load_cards();
+    let work = work_dir("killed-slow-door");
+    let events = own_dir(&work).join("events");
+    let click = json!({"event_type": "block_action", "payload": {
+        "type": "block_actions", "user": {"id": OWNER}, "user_id": OWNER,
+        "message_ts": card.ts, "channel_id": CHANNEL,
+        "actions": [{"action_id": "card:2:drop", "value": "x"}]}})
+    .to_string();
+    put_old(&events.join("4242-1.json"), &click, 1);
+    let mut s = find_scene(&card, "advice do");
+    s.events_delay_ms = 700;
+    s.also = vec![s.payload.clone(); 3];
+    let side = run_side(false, &s, &card, &work);
+    let killed = failed_events(&side)
+        .into_iter()
+        .filter(|r| stage_of(r) == "killed")
+        .count();
+    assert_eq!(killed, 1, "recorded {killed} times");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The default state folder (no `BORING_PRESS_STATE_DIR`) is refused when it is a link, like the
+/// configured one.
+#[test]
+fn a_default_state_folder_that_is_a_link_is_refused() {
+    let card = load_cards();
+    let work = work_dir("default-link");
+    let behind = work.join("behind");
+    std::fs::create_dir_all(&behind).unwrap();
+    std::fs::create_dir_all(work.join(".cache/oh-my-boring")).unwrap();
+    std::os::unix::fs::symlink(&behind, work.join(".cache/oh-my-boring/card-press")).unwrap();
+    let mut s = find_scene(&card, "advice do");
+    s.env = vec![("BORING_PRESS_STATE_DIR", "")];
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(side.code, 1, "{}", side.stderr);
+    assert_eq!(std::fs::read_dir(&behind).unwrap().count(), 0);
+    assert_eq!(asked(&side, "/consumption"), 0);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// ───────────── the claim file is only appended to: a kill at each step of its writes ─────────────
+
+/// What the press does next, after a press on row 1 was killed at `step` of its claim's writes.
+/// Returns (the claim files left, the effect count of the killed press, the other-row press's
+/// redraws as text, the effect count of a second press on row 1 afterwards).
+fn after_kill(step: &str) -> (Vec<String>, usize, String, usize, String) {
+    let card = load_cards();
+    let work = work_dir(&format!("kill-{step}"));
+    let mut dying = find_scene(&card, "advice do");
+    dying.env = vec![(
+        "PRESS_TEST_KILL_AT",
+        Box::leak(step.to_owned().into_boxed_str()),
+    )];
+    let killed = run_side(false, &dying, &card, &work);
+    assert_ne!(killed.code, 0, "{step}: the press was not killed");
+    let claims = own_dir(&work).join("claims");
+    let listed = |dir: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let left = listed(&claims);
+    let first_effects = asked(&killed, "/consumption");
+    // another row is pressed; the card shows row 1 as the dead press left it: in progress
+    let mut other = find_scene(&card, "review do, bare");
+    other.cards = Some(pending_card(&card, &[1]));
+    let o = run_side(false, &other, &card, &work);
+    assert_eq!(o.code, 0, "{step}: {}", o.stderr);
+    // (the bodies are escaped text: read them as JSON to compare words)
+    let drawn = written(&o)
+        .iter()
+        .map(|b| {
+            serde_json::from_str::<Value>(b).map_or_else(|_| (*b).to_owned(), |v| v.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // the same row is pressed again
+    let again = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    let after = listed(&claims);
+    (
+        left,
+        first_effects,
+        drawn,
+        asked(&again, "/consumption"),
+        after.join(" "),
+    )
+}
+
+#[test]
+fn a_kill_before_the_effect_leaves_a_heal_line_and_the_effect_runs_once() {
+    let (left, first, drawn, again, _) = after_kill("heal");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(first, 0);
+    // the card never showed the row in progress in the dead press's world: nothing to give back
+    let _ = drawn;
+    assert_eq!(again, 1, "the row's press was refused or run twice");
+}
+
+/// The one window that cannot be closed: the effect ran, the settled line was not yet written.
+/// The row is given back with the line that says so; a press on the row itself runs it again.
+#[test]
+fn a_kill_between_the_effect_and_the_settled_line_is_told_to_the_owner() {
+    let (left, first, drawn, again, _) = after_kill("effect");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(!left[0].contains(".done"), "{left:?}");
+    assert_eq!(first, 1);
+    assert!(drawn.contains("이미 처리됐을 수도"), "{drawn}");
+    assert_eq!(again, 1, "a press on the row was refused");
+}
+
+#[test]
+fn a_kill_after_the_settled_line_is_an_effect_that_ran() {
+    for step in ["line", "rename"] {
+        let (left, first, drawn, again, after) = after_kill(step);
+        assert_eq!(left.len(), 1, "{step}: {left:?}");
+        assert_eq!(first, 1, "{step}");
+        assert!(
+            !drawn.contains("이미 처리됐을 수도") && drawn.contains("✓ 채택"),
+            "{step}: the settled row was not drawn: {drawn}"
+        );
+        assert_eq!(again, 0, "{step}: the effect ran twice");
+        assert!(after.ends_with(".settled"), "{step}: {after}");
+    }
+}
+
+#[test]
+fn a_half_written_settled_line_is_not_there() {
+    let (left, first, drawn, again, _) = after_kill("torn");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(first, 1);
+    assert!(drawn.contains("이미 처리됐을 수도"), "{drawn}");
+    assert_eq!(again, 1);
+}
+
+/// The file is never cut: a press that ends without its effects leaves its heal line, and a second
+/// press on the same row appends to it.
+#[test]
+fn a_claim_file_is_only_ever_appended_to() {
+    let card = load_cards();
+    let work = work_dir("append-only");
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-1", card.ts));
+    let mut s = find_scene(&card, "advice do");
+    s.env = vec![("PRESS_TEST_KILL_AT", "effect")];
+    let _ = run_side(false, &s, &card, &work);
+    let first = std::fs::read_to_string(&claim).unwrap();
+    // the press that finds the dead one draws the notice and writes `ended`; the next one runs
+    let _ = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    let second = std::fs::read_to_string(&claim).unwrap();
+    assert!(second.starts_with(&first) && second.len() > first.len());
+    let _ = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    let renamed = format!("{}.settled", claim.display());
+    let last = std::fs::read_to_string(&renamed)
+        .or_else(|_| std::fs::read_to_string(format!("{}.done", claim.display())))
+        .unwrap();
+    assert!(
+        last.starts_with(&second),
+        "the file was rewritten: {second:?} -> {last:?}"
+    );
+    assert!(last.len() > second.len());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A full disk: the settled line cannot be written, the rename to `.done` still says "ran".
+#[test]
+fn a_full_disk_leaves_the_rename_to_say_the_effect_ran() {
+    let card = load_cards();
+    let work = work_dir("full-disk-rename");
+    let mut s = find_scene(&card, "advice do");
+    s.env = vec![("PRESS_TEST_CLAIM_WRITE_FAILS", "1")];
+    let first = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&first, "/consumption"), 1, "{}", first.stderr);
+    let again = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(asked(&again, "/consumption"), 0, "the effect ran twice");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// ───────────── the `ended` line, the notice before a second run, the file as bytes ─────────────
+
+fn plain_bodies(side: &Side) -> String {
+    written(side)
+        .iter()
+        .map(|b| {
+            serde_json::from_str::<Value>(b).map_or_else(|_| (*b).to_owned(), |v| v.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn kill_row_one_at(card: &Card, work: &Path, step: &'static str) {
+    let mut dying = find_scene(card, "advice do");
+    dying.env = vec![("PRESS_TEST_KILL_AT", step)];
+    let killed = run_side(false, &dying, card, work);
+    assert_ne!(killed.code, 0, "{step}: the press was not killed");
+}
+
+/// A press that finds a press that died half way on its row says so and does not run; the press
+/// after that runs. So a second run always comes after a notice.
+#[test]
+fn a_press_that_finds_a_dead_press_draws_the_notice_and_the_next_one_runs() {
+    let card = load_cards();
+    for step in ["effect", "heal", "torn"] {
+        let work = work_dir(&format!("notice-first-{step}"));
+        kill_row_one_at(&card, &work, step);
+        let meet = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+        assert_eq!(
+            asked(&meet, "/consumption"),
+            0,
+            "{step}: ran before the notice"
+        );
+        assert!(
+            plain_bodies(&meet).contains("이미 처리됐을 수도"),
+            "{step}: no notice: {}",
+            meet.stderr
+        );
+        let next = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+        assert_eq!(asked(&next, "/consumption"), 1, "{step}: {}", next.stderr);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// Several presses of the row at once, after a death: none runs before the notice is drawn.
+#[test]
+fn presses_that_come_together_after_a_death_run_only_after_the_notice() {
+    let card = load_cards();
+    let work = work_dir("notice-together");
+    kill_row_one_at(&card, &work, "effect");
+    let mut s = find_scene(&card, "advice do");
+    s.also = vec![s.payload.clone(); 3];
+    let side = run_side(false, &s, &card, &work);
+    let first_run = side.seen.iter().position(|r| r.1 == "/consumption");
+    let first_notice = side.seen.iter().position(|r| {
+        r.1 == "/slack/chat.update" && {
+            let t = serde_json::from_str::<Value>(&r.3)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            t.contains("이미 처리됐을 수도")
+        }
+    });
+    assert!(first_notice.is_some(), "no notice drawn: {}", side.stderr);
+    if let Some(run) = first_run {
+        assert!(first_notice < Some(run), "an effect ran before the notice");
+    }
+    assert!(asked(&side, "/consumption") <= 1, "{}", side.stderr);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The notice cannot be followed by `ended` (a full disk): the file goes instead, so the next press
+/// runs. It does not draw the notice again and again.
+#[test]
+fn a_full_disk_does_not_keep_the_notice_for_ever() {
+    let card = load_cards();
+    let work = work_dir("notice-full-disk");
+    kill_row_one_at(&card, &work, "effect");
+    let mut s = find_scene(&card, "advice do");
+    s.env = vec![("PRESS_TEST_ENDED_FAILS", "1")];
+    let meet = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&meet, "/consumption"), 0);
+    let next = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(
+        asked(&next, "/consumption"),
+        1,
+        "the notice came again: {}",
+        next.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A press that ended without its effects leaves `ended`: the press of another row does not read
+/// the card for it nor hold it.
+#[test]
+fn an_ended_claim_is_not_read_for_in_another_presss_heal() {
+    let card = load_cards();
+    // 0: no claim of row 3 · 1: row 3's press failed and ended · 2: the same file without its
+    // `ended` line (a press that died half way)
+    let reads = |claim: u8| {
+        let work = work_dir("ended-no-read");
+        if claim > 0 {
+            let failed = run_side(
+                false,
+                &find_scene(&card, "engine refuses the consumption"),
+                &card,
+                &work,
+            );
+            assert_eq!(failed_events(&failed).len(), 1);
+            let at = own_dir(&work)
+                .join("claims")
+                .join(format!("press-{}-3", card.ts));
+            let text = std::fs::read_to_string(&at).unwrap();
+            assert!(text.contains("\"ended\""), "{text}");
+            if claim == 2 {
+                let kept = text
+                    .lines()
+                    .filter(|l| !l.contains("\"ended\""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                assert!(kept.len() < text.len());
+                std::fs::write(&at, kept).unwrap();
+            }
+        }
+        let mut s = find_scene(&card, "advice do");
+        s.cards = Some(pending_card(&card, &[3]));
+        let side = run_side(false, &s, &card, &work);
+        // (the read carries a query string: `asked` matches whole paths only, and counted 0)
+        let n = side
+            .seen
+            .iter()
+            .filter(|r| r.1.starts_with("/slack/conversations.history"))
+            .count();
+        let _ = std::fs::remove_dir_all(&work);
+        n
+    };
+    let (none, ended, dead) = (reads(0), reads(1), reads(2));
+    assert!(
+        dead > ended,
+        "the control reads no more than the ended one: none {none}, ended {ended}, dead {dead}"
+    );
+    assert_eq!(ended, none, "a Slack read for a claim that had ended");
+}
+
+/// A press whose effect failed and whose failure row could not be drawn either leaves the row in
+/// progress on the card: its claim is not ended, so the next press draws the notice (and does not
+/// run), instead of the row staying "in progress" for good.
+#[test]
+fn a_failure_that_could_not_be_drawn_is_not_ended_and_the_next_press_draws_the_notice() {
+    let card = load_cards();
+    let work = work_dir("failed-undrawn");
+    let mut s = find_scene(&card, "engine refuses the consumption");
+    s.over.push((
+        "POST",
+        "/slack/chat.update",
+        Resp::Json(200, json!({"ok": false, "error": "boom"})),
+    ));
+    let first = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&first, "/consumption"), 1, "{}", first.stderr);
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let text = std::fs::read_to_string(&claim).unwrap();
+    assert!(
+        !text.contains("\"ended\""),
+        "ended after a failure nobody saw: {text}"
+    );
+    let next = run_side(
+        false,
+        &find_scene(&card, "engine refuses the consumption"),
+        &card,
+        &work,
+    );
+    assert_eq!(
+        asked(&next, "/consumption"),
+        0,
+        "ran before the notice: {}",
+        next.stderr
+    );
+    assert!(
+        plain_bodies(&next).contains("이미 처리됐을 수도"),
+        "no notice: {}",
+        next.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A press that finds a dead press while the card cannot be read still draws the notice, on the
+/// card the click carried, and does not run. It does not end silently.
+#[test]
+fn a_dead_press_is_told_even_when_the_card_cannot_be_read() {
+    let card = load_cards();
+    let work = work_dir("dead-unreadable");
+    kill_row_one_at(&card, &work, "effect");
+    let mut s = find_scene(&card, "advice do");
+    s.over.push((
+        "GET",
+        "/slack/conversations.history",
+        Resp::Json(200, json!({"ok": false, "error": "ratelimited"})),
+    ));
+    let meet = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&meet, "/consumption"), 0, "{}", meet.stderr);
+    assert!(
+        plain_bodies(&meet).contains("이미 처리됐을 수도"),
+        "ended without a word: {}",
+        meet.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Probe 1 of the verification as a scene: a row whose press failed, then a press of another row
+/// whose card read is slow, and the failed row pressed meanwhile. It is not dropped.
+#[test]
+fn a_press_on_a_failed_row_is_not_dropped_while_another_rows_press_reads_the_card() {
+    let card = load_cards();
+    let work = work_dir("probe-one");
+    let failed = run_side(
+        false,
+        &find_scene(&card, "engine refuses the consumption"),
+        &card,
+        &work,
+    );
+    assert_eq!(failed_events(&failed).len(), 1);
+    let mut s = find_scene(&card, "advice do");
+    s.history_delay_ms = 600;
+    // row 3 is pressed while row 1's press is in its closing card read (its first read takes 600 ms,
+    // then the effect, then this one: it is under way from about 1250 ms on, with the fake)
+    s.also_delay_ms = 1500;
+    s.also = vec![find_scene(&card, "review do, bare").payload];
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(
+        asked(&side, "/consumption"),
+        2,
+        "a press was dropped: {}",
+        side.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// `heal` keeps the claim it draws for until it is done: a press that reads the card meanwhile
+/// finds the file locked.
+#[test]
+fn heal_holds_the_claim_of_the_row_it_draws_for() {
+    let card = load_cards();
+    let work = work_dir("heal-holds");
+    kill_row_one_at(&card, &work, "effect");
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-1", card.ts));
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = {
+        let (held, stop, claim) = (held.clone(), stop.clone(), claim.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(f) = std::fs::File::open(&claim)
+                    && f.try_lock_shared().is_err()
+                {
+                    held.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        })
+    };
+    let mut s = find_scene(&card, "review do, bare");
+    s.cards = Some(pending_card(&card, &[1]));
+    s.history_delay_ms = 700;
+    let side = run_side(false, &s, &card, &work);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = poller.join();
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    assert!(
+        held.load(std::sync::atomic::Ordering::SeqCst),
+        "the claim was not held while the card was read"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A `.done` file nobody may write to is still read: the row is drawn (it was in a92d53a).
+#[test]
+fn a_read_only_done_claim_still_draws_the_row() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let card = load_cards();
+    let work = work_dir("read-only-done");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let at = claims.join(format!("press-{}-1.done", card.ts));
+    std::fs::write(
+        &at,
+        claim_doc(json!({"heal": [], "settled": [sec("SETTLED-ROW")]})),
+    )
+    .unwrap();
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let side = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(asked(&side, "/consumption"), 0, "the effect ran again");
+    assert!(
+        written(&side).iter().any(|b| b.contains("SETTLED-ROW")),
+        "the row was refused without a word: {}",
+        side.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A merge whose row the door settles itself is `.settled` at once, not left at `.done`.
+#[test]
+fn a_merge_row_the_door_settles_is_not_left_at_done() {
+    let card = load_cards();
+    let work = work_dir("merge-settled");
+    let side = run_side(false, &find_scene(&card, "repair do, bare"), &card, &work);
+    assert_eq!(side.code, 0, "{}", side.stderr);
+    let claims = std::fs::read_dir(own_dir(&work).join("claims"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        claims.iter().all(|c| !c.contains(".done")),
+        "left at .done: {claims:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A [더보기] whose page was recorded as sent is drawn from the `.done` it took over, and that
+/// claim is then `.settled`.
+#[test]
+fn a_more_press_that_took_over_a_done_claim_settles_it() {
+    let card = load_cards();
+    let work = work_dir("more-takeover-settled");
+    let claims = own_dir(&work).join("claims");
+    std::fs::create_dir_all(&claims).unwrap();
+    let at = claims.join(format!("more-{}-advice.done", card.ts));
+    std::fs::write(&at, "").unwrap();
+    let mut s = find_scene(&card, "more advice");
+    s.events = vec![(
+        "card_more",
+        vec![
+            json!({"id": 1, "observed_at": "2026-09-21T13:00:00+00:00", "attributes": {
+            "card_ts": card.ts, "lane": "advice", "n": 2, "ts": "1790000100.000200"}}),
+        ],
+    )];
+    let side = run_side(false, &s, &card, &work);
+    assert_eq!(
+        asked(&side, "/slack/chat.postMessage"),
+        0,
+        "{}",
+        side.stderr
+    );
+    assert!(
+        claims
+            .join(format!("more-{}-advice.settled", card.ts))
+            .exists()
+            && !at.exists(),
+        "not settled: {}",
+        side.stderr
     );
     let _ = std::fs::remove_dir_all(&work);
 }

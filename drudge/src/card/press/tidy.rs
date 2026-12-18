@@ -70,17 +70,57 @@ pub fn event_file(pid: u32, nanos: u128) -> String {
     format!("{pid}-{nanos}.json")
 }
 
-fn plain(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+/// A card's ts as the names carry it: digits, dots (and the `_` that [`safe`] puts for the rest).
+fn ts_part(p: &str) -> bool {
+    !p.is_empty()
+        && p.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
 }
 
+/// `press-<ts>-<idx>` or `more-<ts>-<lane>`, with `.done` or `.settled` after it, as
+/// [`press_claim`] and [`more_claim`] make them; nothing else is ours.
 fn is_claim(name: &str) -> bool {
-    (name.starts_with("press-") || name.starts_with("more-")) && plain(name)
+    let base = name
+        .strip_suffix(DONE)
+        .or_else(|| name.strip_suffix(SETTLED))
+        .unwrap_or(name);
+    if let Some(rest) = base.strip_prefix("press-") {
+        return rest.split_once('-').is_some_and(|(ts, idx)| {
+            ts_part(ts) && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())
+        });
+    }
+    if let Some(rest) = base.strip_prefix("more-") {
+        return rest.split_once('-').is_some_and(|(ts, lane)| {
+            ts_part(ts) && !lane.is_empty() && lane.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    }
+    false
 }
 
+/// `card-<ts>.lock`, as [`card_lock`] makes it.
 fn is_lock(name: &str) -> bool {
-    name.starts_with("card-") && name.strip_suffix(".lock").is_some() && plain(name)
+    name.strip_prefix("card-")
+        .and_then(|rest| rest.strip_suffix(".lock"))
+        .is_some_and(ts_part)
+}
+
+/// Is `file` an event file of ours: named as [`event_file`] names it, a plain file, in the
+/// `events` folder of `state`? A press removes its event file only then.
+#[must_use]
+pub fn is_own_event(state: &Path, file: &Path) -> bool {
+    let named = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_event);
+    let plain_file = std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file());
+    let there = match (
+        file.parent().map(std::fs::canonicalize),
+        std::fs::canonicalize(state.join("events")),
+    ) {
+        (Some(Ok(a)), Ok(b)) => a == b,
+        _ => false,
+    };
+    named && plain_file && there
 }
 
 /// `<digits>-<digits>.json`, as [`event_file`] makes it.
@@ -152,12 +192,9 @@ fn old_files(dir: &Path, ours: fn(&str) -> bool, age: Duration, now: SystemTime)
 
 /// Remove `path` unless a press holds its lock right now.
 fn remove_unheld(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+    let Ok(Locked::Got(file)) = lock_path(path, false) else {
         return false;
     };
-    if file.try_lock().is_err() {
-        return false;
-    }
     let removed = std::fs::remove_file(path).is_ok();
     drop(file);
     removed
@@ -244,18 +281,83 @@ pub fn tidy(state: &Path, now: SystemTime, keep: Duration) -> Tidied {
     }
 }
 
+/// Is `file` (already open) still what `path` names now, not a link and not a file put there since?
+fn is_same_file(path: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        file.metadata()
+            .is_ok_and(|f| (m.dev(), m.ino()) == (f.dev(), f.ino()))
+    })
+}
+
+/// What [`lock_path`] found.
+pub enum Locked {
+    /// The file, locked, and still the one `path` names.
+    Got(File),
+    /// Another process holds it.
+    Held,
+    /// `path` names another file than the one that was opened (renamed or replaced meanwhile).
+    Moved,
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: what happens between the open and the lock (a file is swapped in).
+    pub static AFTER_OPEN: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Open `path` (made when `create`), lock it, and only then check that the path still names the
+/// file that was locked: a name can be given to another file between the open and the lock, and
+/// an inode number is reused at once on some file systems, so the check is on the name, after.
+pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
+    let open = |append: bool| {
+        OpenOptions::new()
+            .read(true)
+            .append(append)
+            .create(create && append)
+            .truncate(false)
+            .open(path)
+    };
+    // a file nobody may write to (read-only) is still locked and read: only appending is lost
+    let file = match open(true) {
+        Err(e) if !create && e.kind() == std::io::ErrorKind::PermissionDenied => open(false)?,
+        other => other?,
+    };
+    #[cfg(test)]
+    AFTER_OPEN.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(path);
+        }
+    });
+    if file.try_lock().is_err() {
+        return Ok(Locked::Held);
+    }
+    Ok(if is_same_file(path, &file) {
+        Locked::Got(file)
+    } else {
+        Locked::Moved
+    })
+}
+
 /// Event files that no press holds and that are old enough to be a press that never ended: the
 /// press took the file's lock at its start and held it to its end, so a free lock on an old file
-/// is a press that was killed. Each comes back with its text; the caller records it and removes it.
-pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String)> {
+/// is a press that was killed. Each comes back with its text and with the file still locked: the
+/// caller records it, removes it, and only then lets go — so presses that come together find a
+/// dead press once. A file that was removed after it was opened is not handed out.
+pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String, File)> {
     old_files(&state.join("events"), is_event, UNFINISHED_AFTER, now)
         .into_iter()
         .filter_map(|path| {
-            let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-            file.try_lock().ok()?;
+            let Ok(Locked::Got(mut file)) = lock_path(&path, false) else {
+                return None;
+            };
             let mut text = String::new();
             let _ = file.read_to_string(&mut text);
-            Some((path, text))
+            Some((path, text, file))
         })
         .collect()
 }
@@ -282,6 +384,69 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::now()
+    }
+
+    #[test]
+    fn a_dead_events_lock_is_kept_until_the_finder_lets_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let events = tmp.path().join("events");
+        put(&events, &event_file(4242, 1), DAY);
+        let first = unfinished_events(tmp.path(), now());
+        assert_eq!(first.len(), 1);
+        // while the first finder holds it, a second finds nothing
+        assert!(unfinished_events(tmp.path(), now()).is_empty());
+        drop(first);
+        assert_eq!(unfinished_events(tmp.path(), now()).len(), 1);
+    }
+
+    /// Swap `path` for a new file the first time the hook is reached.
+    fn swap_once() {
+        let done = std::cell::Cell::new(false);
+        AFTER_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if !done.replace(true) {
+                    std::fs::remove_file(p).unwrap();
+                    std::fs::write(p, "other").unwrap();
+                }
+            }));
+        });
+    }
+
+    #[test]
+    fn a_path_that_changed_hands_between_the_open_and_the_lock_is_not_handed_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(&tmp.path().join("events"), &event_file(4242, 1), DAY);
+        swap_once();
+        let found = unfinished_events(tmp.path(), now());
+        assert!(
+            found.is_empty(),
+            "a file that was swapped out was handed out"
+        );
+        AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+        // and a claim being tidied: the new file is not removed under the old one's lock
+        let claim = put(&tmp.path().join("claims"), &press_claim("1.2", 0), DAY * 20);
+        swap_once();
+        assert_eq!(tidy(tmp.path(), now(), claim_keep(23.0)).removed, 0);
+        AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+        assert_eq!(std::fs::read_to_string(&claim).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_file_put_in_the_place_of_the_one_opened_is_not_the_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = put(tmp.path(), "a.json", Duration::ZERO);
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(is_same_file(&path, &open));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        assert!(!is_same_file(&path, &open));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &path).unwrap();
+        assert!(!is_same_file(&path, &open));
     }
 
     #[test]
@@ -403,6 +568,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, old);
         assert!(held.exists() && young.exists());
+        // while the first finder holds it, nobody else is handed the file
+        assert!(unfinished_events(tmp.path(), now()).is_empty());
     }
 
     #[test]
@@ -515,8 +682,20 @@ mod tests {
         assert!(is_lock(&card_lock("1790000000.000100")));
         assert!(is_event(&event_file(123, 456_789)));
         // what a hostile ts cannot do: climb out or break the pattern
-        assert!(is_claim(&press_claim("../../etc/x", 0)));
+        assert!(is_claim(&press_claim("../../1.2", 0)));
         assert!(!press_claim("../../etc/x", 0).contains('/'));
+        // and names that only look like ours are not ours
+        for name in [
+            "press-release.pdf",
+            "press-2024-report",
+            "more-notes-2024",
+            "more-1.2-advice.bak",
+            "press-1.2-3.done.old",
+            "press-1.2-",
+        ] {
+            assert!(!is_claim(name), "{name}");
+        }
+        assert!(!is_lock("card-photo.lock") && !is_lock("card-1.2.lock.bak"));
         assert!(!is_event("1-2-3.json") && !is_event("a-b.json") && !is_event("1-2.jsonx"));
     }
 }

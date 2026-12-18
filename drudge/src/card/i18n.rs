@@ -84,6 +84,8 @@ pub struct Strings {
     pub repair_owner_held: &'static str,
     pub progress_pending: &'static str,
     pub progress_failed: &'static str,
+    /// Rust only: the prefix of a row a dead press left, which does not claim a failure.
+    pub progress_unfinished: &'static str,
     pub progress_merged: &'static str,
     pub comment_received: &'static str,
     pub comment_modal_title: &'static str,
@@ -95,6 +97,8 @@ pub struct Strings {
     /// Rust only (the plugin never leaves a press half done): the line a row shows when a press
     /// ended before its end and the next press gives the buttons back.
     pub press_unfinished_reason: &'static str,
+    /// Rust only: the line a 더보기 shows when its page was posted but never recorded.
+    pub more_unrecorded_reason: &'static str,
     pub pressed_line: &'static str,
     pub more_sent: &'static str,
 }
@@ -224,6 +228,7 @@ static EN: Strings = Strings {
     repair_owner_held: " · owner notes left as they are {n}: {notes}",
     progress_pending: "⏳ In progress…",
     progress_failed: "✕ Failed — {reason}",
+    progress_unfinished: "⚠️ Please check — {reason}",
     progress_merged: "✓ Done — merged, {deleted} rows deleted · {reread} notes reread",
     comment_received: "💬 Got it — {head}",
     comment_modal_title: "Comment",
@@ -232,7 +237,8 @@ static EN: Strings = Strings {
     comment_modal_close: "Close",
     row_unread_reason: "could not read this row's details",
     comment_open_failed_reason: "could not open the comment window",
-    press_unfinished_reason: "the press did not finish — press again",
+    press_unfinished_reason: "the press stopped half way — it may already have been done, so check before pressing again",
+    more_unrecorded_reason: "the page may already be posted — look below first; press again to post it once more",
     pressed_line: "✅ {name} · {label} · {time} (KST)",
     more_sent: "↓ Sent the rest below ({n})",
 };
@@ -321,6 +327,7 @@ static KO: Strings = Strings {
     repair_owner_held: " · 그대로 둔 소유자 노트 {n}: {notes}",
     progress_pending: "⏳ 진행 중…",
     progress_failed: "✕ 실패 — {reason}",
+    progress_unfinished: "⚠️ 확인해 주세요 — {reason}",
     progress_merged: "✓ 완료 — 합침, 지운 행 {deleted} · 다시 읽은 노트 {reread}",
     comment_received: "💬 받았어요 — {head}",
     comment_modal_title: "코멘트",
@@ -329,7 +336,8 @@ static KO: Strings = Strings {
     comment_modal_close: "닫기",
     row_unread_reason: "줄 정보를 못 읽었어요",
     comment_open_failed_reason: "코멘트 창을 못 열었어요",
-    press_unfinished_reason: "누름이 끝나지 않았어요 — 다시 눌러 주세요",
+    press_unfinished_reason: "처리하다가 멈췄어요. 이미 처리됐을 수도 있으니 확인한 뒤에 다시 눌러 주세요",
+    more_unrecorded_reason: "더보기 글이 이미 올라갔을 수 있어요. 아래를 먼저 확인해 보세요. 다시 누르면 한 번 더 올려요",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 이어서 보냈어요 ({n}건)",
 };
@@ -418,6 +426,7 @@ static JA: Strings = Strings {
     repair_owner_held: " · そのままのオーナーノート{n}件: {notes}",
     progress_pending: "⏳ 処理中…",
     progress_failed: "✕ 失敗 — {reason}",
+    progress_unfinished: "⚠️ ご確認ください — {reason}",
     progress_merged: "✓ 完了 — 統合、削除{deleted}行 · 再読込{reread}件",
     comment_received: "💬 受け取りました — {head}",
     comment_modal_title: "コメント",
@@ -426,7 +435,8 @@ static JA: Strings = Strings {
     comment_modal_close: "閉じる",
     row_unread_reason: "行の情報を読めませんでした",
     comment_open_failed_reason: "コメント画面を開けませんでした",
-    press_unfinished_reason: "押下が終わりませんでした — もう一度押してください",
+    press_unfinished_reason: "処理の途中で止まりました。すでに処理済みかもしれないので、確認してからもう一度押してください",
+    more_unrecorded_reason: "「もっと見る」の投稿はすでに済んでいるかもしれません。まず下を確認してください。もう一度押すと、もう一度投稿します",
     pressed_line: "✅ {name} · {label} · {time}(KST)",
     more_sent: "↓ 続きを送りました（{n}件）",
 };
