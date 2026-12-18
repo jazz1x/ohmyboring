@@ -29,10 +29,14 @@ const CLAUDE_CODE_ROLE_SCRIPTS: [&str; 4] = [
     "agents/claude-code/session-start-recall.py",
 ];
 /// `agent_wiring._DRUDGE_HOOK_ROLES`.
-const DRUDGE_HOOK_ROLES: [(&str, &str); 3] = [
+const DRUDGE_HOOK_ROLES: [(&str, &str); 4] = [
     ("recall", "hooks/recall.py"),
     ("rules", "hooks/rules.py"),
     ("distill", "hooks/distill-session.py"),
+    (
+        "session-start",
+        "agents/claude-code/session-start-recall.py",
+    ),
 ];
 const CHECKOUT_MARKER: [&str; 3] = ["agents", "shared", "agent_wiring.py"];
 
@@ -275,7 +279,7 @@ impl Wiring {
             home,
             script_token: Regex::new(r"\S+\.(?:py|sh|mjs|js)\b").ok()?,
             drudge_hook: Regex::new(
-                r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill)\b",
+                r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill|session-start)\b",
             )
             .ok()?,
         })

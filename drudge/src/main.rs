@@ -582,6 +582,10 @@ enum HookCmd {
     Recall,
     /// Inject the standing rules whose trigger words the prompt contains (replaces hooks/rules.py)
     Rules,
+    /// SessionStart: leave the repo table its answer for the cwd, then inject the project's
+    /// context card and what the owner approved today (replaces
+    /// agents/claude-code/session-start-recall.py)
+    SessionStart,
     /// SessionEnd / PreCompact: score what the session did with its injections, queue its text
     /// for the ingest worker (replaces agents/claude-code/distill-session.py)
     Distill,
@@ -636,6 +640,7 @@ async fn main() -> Result<()> {
         let outcome = match sub {
             HookCmd::Recall => drudge::hook::recall::run(&stdin, &env).await,
             HookCmd::Rules => drudge::hook::rules::run(&stdin, &env).await,
+            HookCmd::SessionStart => drudge::hook::session_start::run(&stdin, &env).await,
             HookCmd::Distill => drudge::hook::distill::run(&stdin, &env).await,
             HookCmd::CodexDistill => drudge::hook::codex_distill::run(&stdin, &env).await,
             HookCmd::HermesMemory => drudge::hook::hermes_memory::run(&stdin, &env).await,
