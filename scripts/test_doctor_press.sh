@@ -99,4 +99,40 @@ else
     echo "FAIL: engine answers JSON with no entries — stub did not come up"; fails=$((fails + 1))
 fi
 
+# (d4) resolution quality — same rule as d4c: an engine that cannot be read, or a spool-only sink with no
+# file at the path, is red "cannot measure" with the reason on the line, never the green "no recent ...".
+# scene_d4 <want-mark> <want-text> <label>   (spool at $log, sink as the scenes above left it)
+scene_d4() {
+    out="$(env HOME="$tmp/home" BORING_HOME="$tmp/boring" BORING_EVENT_LOG="$log" \
+        DOCTOR_EVENT_SINK_MODE="$sink_mode" BORING_EVENT_SINK_URL="$sink_url" \
+        BORING_SKIP_LEDGER_PROBE=1 BORING_SKIP_CONFIG_PROBE=1 BORING_HERMES_HOME="$tmp/hermes" \
+        sh "$DOCTOR" 2>&1 || true)"
+    line="$(printf '%s\n' "$out" | grep -e '^✓ .*resolution quality' -e '^✗ .*resolution quality' | head -1)"
+    case "$line" in
+        "$1"*"$2"*) echo "ok - $3" ;;
+        *) echo "FAIL: $3 — wanted '$1 ... $2', saw: ${line:-<no resolution quality line>}"; fails=$((fails + 1)) ;;
+    esac
+}
+
+# the engine is still the dead one from above (sink_mode empty)
+sink_url="http://127.0.0.1:1/events"
+scene_d4 "✗" "cannot measure recent resolution quality failures — drudge events recent-resolution-failures exited 2: [events] engine read failed" \
+    "d4: engine down = red, not 0 from a missing spool"
+if port="$(await_stub_port "$tmp/stub.port")"; then
+    sink_url="http://127.0.0.1:$port/events"
+    scene_d4 "✗" "cannot measure recent resolution quality failures — drudge events recent-resolution-failures exited 2: [events] engine read failed" \
+        "d4: engine answers JSON with no entries = red, not 0"
+else
+    echo "FAIL: d4 engine answers JSON with no entries — stub did not come up"; fails=$((fails + 1))
+fi
+sink_mode=spool; sink_url=""
+log="$tmp/home/.cache/oh-my-boring/none-here.ndjsn"
+scene_d4 "✗" "cannot measure recent resolution quality failures — drudge events recent-resolution-failures exited 2: [events] cannot measure — no log file at $log" \
+    "d4: spool-only, no log file at the path = red with the path, not 0"
+log="$real_log"
+: >"$log"
+scene_d4 "✓" "no recent resolution quality failures" "d4 control: spool-only, empty log file = none"
+printf '{"ts":"%s","event":"distill_resolution","session_id":"s","resolution":"evidence","status":"failed","verifier_status":"failed"}\n' "$(iso_ago 1)" >"$log"
+scene_d4 "✗" "recent resolution quality failures found" "d4 violation: a failed resolution in the window = red (rc 1 unchanged)"
+
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi

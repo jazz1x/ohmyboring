@@ -340,6 +340,72 @@ impl Harness {
     }
 }
 
+impl Harness {
+    /// A case where Rust deliberately is not Python (C-DOCTOR-D4): Python still reads the spool in
+    /// place of an engine it could not read (or raises, exit 1); Rust says "cannot measure" — exit 2,
+    /// nothing on stdout, and never the spool's rows. `Err` = either side left its column.
+    async fn compare_intended(&self, name: &str, spec: &Spec) -> Result<(), String> {
+        let world = self.work.path().join(name.replace(' ', "_"));
+        std::fs::create_dir_all(world.join("home")).unwrap();
+        let world = world.canonicalize().unwrap();
+        let url = if spec.env.iter().any(|(k, v)| k == "ENGINE" && v == "dead") {
+            dead_url()
+        } else {
+            self.url.clone()
+        };
+        let mut spec = spec.clone();
+        spec.env.retain(|(k, _)| k != "ENGINE");
+        let side = |python_side: bool| {
+            let (world, spec, engine, url) = (
+                world.clone(),
+                spec.clone(),
+                self.engine.clone(),
+                url.clone(),
+            );
+            tokio::task::spawn_blocking(move || run_side(&world, &spec, &engine, &url, python_side))
+        };
+        let py = side(true).await.unwrap();
+        let rs = side(false).await.unwrap();
+        let mut bad = Vec::new();
+        if py.code != 1 {
+            bad.push(format!("old (python) exit {} — the table says 1", py.code));
+        }
+        if rs.code != 2 || !rs.stdout.is_empty() {
+            bad.push(format!(
+                "after (rust) exit {} stdout {:?} — wanted exit 2 and no stdout",
+                rs.code, rs.stdout
+            ));
+        }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "FAIL (intended difference) {name}\n{}",
+                bad.join("\n")
+            ))
+        }
+    }
+}
+
+/// The d4 scenes where Rust is not Python on purpose: engine unreadable, so no spool read in its
+/// place (old = Python, before = trunk Rust, which copied Python; after = rc 2, "cannot measure").
+const D4_INTENDED: &[&str] = &[
+    "engine-refuses-falls-back-to-the-spool",
+    "engine-down-falls-back-to-the-spool",
+    "engine-reply-not-json-falls-back",
+    "engine-entries-not-a-list-falls-back",
+    "sink-timeout-nan-raises-instead-of-reading-the-spool",
+    "sink-timeout-negative-raises",
+    "sink-timeout-infinite-raises",
+    "sink-timeout-ten-billion-seconds-raises",
+    "sink-timeout-first-overflowing-float-raises",
+    "sink-timeout-zero-warns-and-reads-the-spool",
+    "sink-timeout-negative-zero-warns-and-reads-the-spool",
+    "engine-reply-not-utf8-raises-instead-of-reading-the-spool",
+    "engine-reply-not-utf8-with-timeout-zero-reads-the-spool",
+    "engine-reply-not-utf8-with-negative-zero-reads-the-spool",
+];
+
 fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
         .iter()
@@ -843,6 +909,7 @@ async fn recent_resolution_failures_read_like_events_py() {
     ];
     let mut failures = Vec::new();
     let mut count = 0;
+    let mut intended = 0;
     for (name, spec) in cases {
         let mut spec = spec;
         // the one case that spells the log path itself needs the world's real directory
@@ -856,13 +923,27 @@ async fn recent_resolution_failures_read_like_events_py() {
                 );
             }
         }
+        if D4_INTENDED.contains(&name) {
+            match h.compare_intended(name, &spec).await {
+                Ok(()) => intended += 1,
+                Err(why) => failures.push(why),
+            }
+            continue;
+        }
         match h.compare(name, &spec).await {
             Ok(_) => count += 1,
             Err(why) => failures.push(why),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    println!("PASS events parity recent-resolution-failures: {count} cases");
+    assert_eq!(
+        intended,
+        D4_INTENDED.len(),
+        "an intended-difference case is missing"
+    );
+    println!(
+        "PASS events parity recent-resolution-failures: {count} cases equal, {intended} intended differences"
+    );
 }
 
 // ───────────────────────── --stale-gates ─────────────────────────
