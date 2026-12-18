@@ -30,7 +30,7 @@
 //! | current_claims `split_part(c.anchor, ':', 2) LIKE`   | `claim.anchor`                       |
 //! | current_claims `c.stale_at IS NULL`                  | `claim.stale_us`                     |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -1088,7 +1088,7 @@ mod graph_tx;
 mod projection_dirty;
 pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
-use fill_guard::{FILL_DONE, FILL_RUNNING};
+use fill_guard::{FILL_DONE, marked_tables};
 pub use fill_guard::{WAY_OUT, Wipe};
 pub use graph_tx::GraphOp;
 pub use projection_dirty::{ChangedDocs, EdgeChange};
@@ -2388,6 +2388,55 @@ impl SurrealClient {
         self.fill_with(store, Wipe::Anyway).await
     }
 
+    /// The statements that ready `chunk` and the project tables for the copy, and the `(table, key)`
+    /// rows they hold now. A table is written over, not removed: `REMOVE TABLE` deletes every key
+    /// and index entry in one in-memory transaction (40,000 chunks of 1,024 dimensions killed a
+    /// 2 GiB server). Only the table of a project pg no longer has is removed.
+    async fn chunk_tables_to_write_over(
+        &self,
+        projects: &Placed,
+        dim: usize,
+    ) -> Result<(String, HashSet<(String, String)>)> {
+        let of_this_dim = format!(" HNSW DIMENSION {dim} ");
+        let mut wanted = vec!["chunk"];
+        wanted.extend(projects.by_table.keys().map(ProjectTable::name));
+        let have = self.table_names().await?;
+        let (mut ddl, mut rows) = (Vec::new(), HashSet::new());
+        for old in self.project_tables().await? {
+            if !wanted.contains(&old.as_str()) {
+                ddl.push(format!("REMOVE TABLE IF EXISTS {};", quote_ident(&old)));
+            }
+        }
+        for table in wanted {
+            let define = chunk_ddl(table, dim);
+            if !have.iter().any(|t| t == table) {
+                ddl.push(define);
+                continue;
+            }
+            let t = quote_ident(table);
+            for (index, def) in self.index_defs(table).await? {
+                if def.contains(" HNSW ") && !def.contains(&of_this_dim) {
+                    let index = quote_ident(&index);
+                    ddl.push(format!("REMOVE INDEX IF EXISTS {index} ON {t};"));
+                }
+            }
+            // Without the HNSW index: defining one on a table with rows conflicts (`swap_table`),
+            // so `ensure_hnsw` does it after the copy.
+            let (schema, _) = define
+                .rsplit_once("DEFINE INDEX ")
+                .ok_or_else(|| anyhow!("{table} 의 정의에 인덱스가 없음"))?;
+            ddl.push(
+                schema
+                    .replace("DEFINE TABLE ", "DEFINE TABLE OVERWRITE ")
+                    .replace("DEFINE FIELD ", "DEFINE FIELD OVERWRITE ")
+                    .replace("DEFINE INDEX ", "DEFINE INDEX IF NOT EXISTS "),
+            );
+            let keys = self.table_keys(&t).await?;
+            rows.extend(keys.into_iter().map(|key| (table.to_owned(), key)));
+        }
+        Ok((ddl.concat(), rows))
+    }
+
     /// `fill_from`, with a say in what the wipe does when the engine has written (`Wipe`).
     ///
     /// # Errors
@@ -2396,13 +2445,6 @@ impl SurrealClient {
     pub async fn fill_with(&self, store: &Store, wipe: Wipe) -> Result<Vec<FillTable>> {
         let dim = store.dim;
         self.define_database().await?;
-        let old_projects: String = self
-            .project_tables()
-            .await?
-            .iter()
-            .map(|t| format!("REMOVE TABLE IF EXISTS {};", quote_ident(t)))
-            .collect::<Vec<_>>()
-            .concat();
         let pg_projects: Vec<(String, String, String)> = store
             .db()
             .await?
@@ -2414,33 +2456,16 @@ impl SurrealClient {
             .collect();
         let project_tables = Placed::of(pg_projects);
         project_tables.report();
-        let project_ddl: String = project_tables
-            .by_table
-            .keys()
-            .map(|t| chunk_ddl(t.name(), dim))
-            .collect();
-        let global_ddl = chunk_ddl("chunk", dim);
-        let marked_tables = format!(
-            "REMOVE TABLE IF EXISTS vector_meta;
-             DEFINE TABLE vector_meta SCHEMALESS;
-             {FILL_RUNNING}
-             REMOVE TABLE IF EXISTS document;
-             {DOCUMENT_DDL}
-             REMOVE TABLE IF EXISTS claim_row;
-             {CLAIM_ROW_DDL}
-             REMOVE TABLE IF EXISTS claim_gone;
-             DEFINE TABLE claim_gone SCHEMALESS;"
-        );
-        self.begin_wipe(&marked_tables, wipe).await?;
+        let (chunk_tables_ddl, mut old_chunks) = self
+            .chunk_tables_to_write_over(&project_tables, dim)
+            .await?;
+        self.begin_wipe(&marked_tables(), wipe).await?;
         self.run(&format!(
-            "{old_projects}
-             REMOVE TABLE IF EXISTS node;
+            "REMOVE TABLE IF EXISTS node;
              {NODE_DDL}
              REMOVE TABLE IF EXISTS edge;
              {EDGE_DDL}
-             REMOVE TABLE IF EXISTS chunk;
-             {global_ddl}
-             {project_ddl}
+             {chunk_tables_ddl}
              REMOVE TABLE IF EXISTS claim;
              DEFINE TABLE claim SCHEMAFULL;
              DEFINE FIELD cid ON claim TYPE string;
@@ -2538,6 +2563,9 @@ impl SurrealClient {
             after = last.get(0);
             let (keys, literals): (Vec<String>, Vec<String>) =
                 rows.iter().map(chunk_literal).unzip();
+            for key in &keys {
+                old_chunks.remove(&("chunk".to_owned(), key.clone()));
+            }
             chunk_keys.extend(keys);
             self.upsert_rows("chunk", &literals).await?;
             let placed = Placed::of(
@@ -2549,11 +2577,22 @@ impl SurrealClient {
                     .collect(),
             );
             for (table, rows) in placed.by_table {
-                let literals: Vec<String> = rows.into_iter().map(|(_, l)| l).collect();
+                let mut literals = Vec::with_capacity(rows.len());
+                for (key, literal) in rows {
+                    old_chunks.remove(&(table.name().to_owned(), key));
+                    literals.push(literal);
+                }
                 self.upsert_rows(table.name(), &literals).await?;
             }
         }
-
+        // What is left is not in pg, or is in another project there.
+        for (table, key) in old_chunks {
+            self.delete_rows(&table, &[key]).await?;
+        }
+        self.ensure_hnsw("chunk", dim).await?;
+        for table in project_tables.by_table.keys() {
+            self.ensure_hnsw(table.name(), dim).await?;
+        }
         self.ensure_text_index().await?;
 
         let mut claim_keys = Vec::new();

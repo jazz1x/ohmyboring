@@ -89,13 +89,13 @@ make doctor     # スタック・フック/MCP・ワーカー/キュー・最新
 
 ## ストレージ: pgvector または SurrealDB
 
-- **原本は pgvector です。** 既定値も pgvector です（`vector.backend` = `pgvector`）。
-- **SurrealDB に切り替えるには**、`docker compose --profile surreal up -d boring-surreal` で起動し、`vector.backend` を `surreal` にしたうえで、エンジンがその上で動く前に一度埋めます。
-  1. エンジンを止めます: `docker compose stop boring-drudge`。埋めている間に `surreal` で動くエンジンが書いたものは上書きされることがあります。その場合、充填は失敗で終わりますが、上書きされた記録は戻りません。
+- **切り替えるまでは pgvector が既定値であり原本です**（`vector.backend` = `pgvector`）。どちらも `BORING_VECTOR=on` が必要で、ないと以下の手順は失敗します。
+- **SurrealDB に切り替えるには**、エンジンのイメージを作り直し（`docker compose build boring-drudge`。古いイメージには `--discard-surreal-writes` がありません）、`docker compose --profile surreal up -d boring-surreal` で SurrealDB を起動し、`vector.backend` を `surreal` にしたうえで、エンジンがその上で動く前に一度埋めます。
+  1. エンジンを止めます: `docker compose stop boring-drudge`。埋めている間に `surreal` で動くエンジンが書いたものは失われることがあり、充填が必ず気づくとは限りません。まだコピーされていない claim やノートを直すと、成功と答えながら何も書かれず、充填も成功で終わります。
   2. 埋めます: `docker compose run --rm boring-drudge drudge vector-fill`。
   3. エンジンを起動します: `docker compose up -d boring-drudge`。以後、ノート・チャンク・claim・グラフのエッジは SurrealDB にだけ書かれ、pgvector には書かれません。
 - **エンジンが一度でも `surreal` で動くと、次の `vector-fill` は拒否します。** 誰もノートを書いていなくても同じです。起動時の sync がエッジを書き直すためです。これは正常で、何も消しません。それでも埋め直すには、エンジンを止め、`make backup-surreal` で控えを取り、手順 2 に `--discard-surreal-writes` を付けて実行し、エンジンを起動します。vault にファイルがあるノートは次の sync で戻りますが、SurrealDB にだけ書いたもの（`used`・`contested` の判定など）はその控えにしか残りません。
-- **原本はまだ移していません。** SurrealDB はまだコピーで、原本を SurrealDB に切り替える作業はまだ行っていません。
+- **充填はコピーで、切り替わるのは手順 3 です。** 手順 2 までは pgvector が原本です。手順 3 からは SurrealDB が原本になり、pgvector は埋めた時点のまま残ります。
 - SurrealDB の検索候補数 `ef` の既定値は **2000** です。
 
 ---

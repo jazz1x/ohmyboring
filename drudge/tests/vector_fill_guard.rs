@@ -724,6 +724,75 @@ async fn a_verdict_between_the_guard_and_the_wipe_is_kept() {
     rig.done().await;
 }
 
+/// The refill writes over the old chunk tables: what pg changed, moved to another project or
+/// dropped since is so here too, in the rows and in the indexes, and a vector index left by another
+/// embedding model is replaced.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_refill_leaves_no_old_chunk_behind() {
+    let refill = ["vector-fill", "--discard-surreal-writes"];
+    let rig = Rig::new("over").await;
+    let read = async |sql: &str| rig.surreal.run(sql).await.unwrap().remove(0);
+    let with_word = async |word: &str| {
+        read(&format!(
+            "SELECT VALUE cid FROM chunk WHERE content @@ '{word}';"
+        ))
+        .await
+    };
+    let change = async |sql: &str| {
+        rig.pg.batch_execute(sql).await.unwrap();
+        let said = rig.drudge(&refill);
+        assert!(said.ok, "{}", said.text);
+    };
+    change("UPDATE chunk SET project = 'old' WHERE source_path = '/w/b.md';").await;
+    assert_eq!(with_word("b").await, json!(["/w/b.md#0"]));
+
+    change(
+        "UPDATE chunk SET content = 'newer words' WHERE source_path = '/w/a.md';
+         UPDATE chunk SET project = 'guard' WHERE source_path = '/w/b.md';",
+    )
+    .await;
+    assert_eq!(with_word("a").await, json!([]));
+    assert_eq!(with_word("newer").await, json!(["/w/a.md#0"]));
+    let tables = read("INFO FOR DB;").await["tables"].to_string();
+    assert!(!tables.contains("chunk_p_old"), "{tables}");
+
+    change(
+        "INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
+           SELECT id || 'x', source_path, 1, origin, 'other', content, embedding FROM chunk
+             WHERE source_path = '/w/a.md';
+         UPDATE chunk SET project = 'other' WHERE source_path = '/w/b.md';",
+    )
+    .await;
+    change("DELETE FROM chunk WHERE id = '/w/a.md#0x';").await;
+    let keys = "SELECT VALUE cid FROM ";
+    for (table, left) in [
+        ("chunk", json!(["/w/a.md#0", "/w/b.md#0"])),
+        ("chunk_p_guard", json!(["/w/a.md#0"])),
+        ("chunk_p_other", json!(["/w/b.md#0"])),
+    ] {
+        assert_eq!(read(&format!("{keys}{table};")).await, left, "{table}");
+        rig.surreal
+            .run(&format!(
+                "DELETE {table}; REMOVE INDEX {table}_embedding ON {table};
+                 DEFINE INDEX {table}_embedding ON {table} FIELDS embedding
+                   HNSW DIMENSION 8 DIST COSINE TYPE F32 EFC 64 M 16;"
+            ))
+            .await
+            .unwrap();
+    }
+    change("SELECT 1;").await;
+    for table in ["chunk", "chunk_p_guard", "chunk_p_other"] {
+        let info = read(&format!("INFO FOR TABLE {table};")).await;
+        let indexes = info["indexes"].to_string();
+        assert!(
+            indexes.contains("HNSW DIMENSION 16 ") && indexes.matches(" HNSW ").count() == 1,
+            "{indexes}"
+        );
+    }
+    rig.done().await;
+}
+
 /// pg without rows, Surreal without rows: equal, and nothing was measured.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
