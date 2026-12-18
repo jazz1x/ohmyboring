@@ -3,6 +3,7 @@
 
 Usage: events_stub.py <ok_n> <failed_n> <dead_n> <port_file>   (answers per the ?status= query)
        events_stub.py down <port_file>                          (answers 500 to everything)
+       events_stub.py wrong <port_file>                         (answers 200 with JSON that has no entries list)
 
 The stub binds port 0 and writes the port the kernel gave it to <port_file> (see stub_port.sh), so
 two suites running at once never fight over a number.
@@ -24,7 +25,7 @@ def publish_port(port_file, port):
 
 
 def main():
-    if sys.argv[1] == "down":
+    if sys.argv[1] in ("down", "wrong"):
         counts, port_file = None, sys.argv[2]
     else:
         counts = {"ok": int(sys.argv[1]), "failed": int(sys.argv[2]), "dead": int(sys.argv[3])}
@@ -32,6 +33,13 @@ def main():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 — http.server's spelling
+            if counts is None and sys.argv[1] == "wrong":
+                body = json.dumps({"rows": []}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if counts is None:
                 self.send_response(500)
                 self.end_headers()

@@ -843,6 +843,35 @@ else
     esac
 fi
 
+# (d4c) Card button presses that failed in the last 24h. The press leaves one card_press_failed
+# 사건 and tells the person nothing more, so without this line nobody reads them. 0 = none,
+# 1 = some, anything else (or an answer with no count line) = cannot measure, never green.
+press_hours=24
+if [ -n "$drudge_why" ]; then
+    note_no_drudge; failed_resolution=1
+else
+    press_out="$(BORING_EVENT_LOG="${BORING_EVENT_LOG:-$HOME/.cache/oh-my-boring/events.ndjson}" "$DRUDGE_BIN" events recent-card-press-failures --max 3 --hours "$press_hours" 2>&1)"
+    press_rc=$?
+    press_head="$(printf '%s\n' "$press_out" | grep 'card press failure(s) in the last' | head -n 1)"
+    press_head="${press_head%% log=*}"
+    case "$press_rc" in
+        0|1)
+            if [ -z "$press_head" ]; then
+                bad "cannot measure card press failures — drudge events recent-card-press-failures exited $press_rc with no count line: $(printf '%s' "$press_out" | head -n 1)"; failed_resolution=1
+            elif [ "$press_rc" = 0 ]; then
+                echo "$press_out"
+                ok "$press_head"
+            else
+                echo "$press_out"
+                bad "$press_head — a card button press failed, inspect make events (card_press_failed) before briefing"; failed_resolution=1
+            fi
+            ;;
+        *)
+            bad "cannot measure card press failures — drudge events recent-card-press-failures exited $press_rc: $(printf '%s' "$press_out" | head -n 1)"; failed_resolution=1
+            ;;
+    esac
+fi
+
 # (d4b) Gate staleness. A gate that stops running looks exactly like a gate that passes:
 # eval_graphrag_gate emitted twenty `ok` rows over four days in July, then went silent for five
 # weeks, and those stale rows were later read as evidence the graph was still covered. Silence

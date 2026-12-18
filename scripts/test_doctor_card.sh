@@ -83,6 +83,7 @@ run_doctor_strict() {
         BORING_HOME="$boring" \
         BORING_URL="$stub_url" \
         BORING_INGEST_EVENTS_URL="$ingest_url" \
+        BORING_EVENT_SINK_URL="$ingest_url/events" \
         DOOR_URL="http://127.0.0.1:1" \
         PATH="$tmp/fakebin:$PATH" \
         DOCKER_BIN="$tmp/fakebin/docker" \
