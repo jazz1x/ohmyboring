@@ -18,7 +18,7 @@ README 는 **설치하고 쓰는 법**이다. 이 파일은 **이미 돌고 있�
 | 서비스 | 하는 일 | 죽으면 |
 |---|---|---|
 | `boring-drudge` | 엔진. 임베드·저장·그래프·`/search`·MCP | 회수와 쓰기 둘 다 멈춘다. 훅은 조용히 no-op |
-| `boring-door` | 문. 엔진 앞 프록시(:7710) — 엔진 경로를 대신 전달하고 `/approved`·`/claim-source`·`/claim-sources`·`/projects?active_days=`·`/repairs/split-subjects` 는 스스로 답한다. 카드는 돌리지 않는다(hermes 크론의 `drudge card run` 이 돌린다) | Claude Code SessionStart 훅이 넣는 「오늘 승인한 것」 절이 빠진다. 엔진 자체는 뒤의 `:7700` 에 살아 있다 |
+| (`boring-door` — 컨테이너 아님) | 퇴역한 파이썬 문. 클라이언트 포트 `:7710` 은 이제 `boring-drudge` 가 직접 답하고(같은 라우터, 두 번째 listen 주소), `boring-door` 는 그 컨테이너에 붙은 네트워크 별칭일 뿐이다(~/.hermes 쪽이 아직 그 이름을 쓴다). 카드는 hermes 크론의 `drudge card run` 이 돌린다 | `:7710` 이 안 답하면 `boring-drudge` 가 죽은 것이다 — 위 첫 행 |
 | `boring-postgres` | pgvector 저장소 | 엔진이 못 뜬다 |
 | `boring-agent` | hermes — 크론 잡의 실행기 | 브리핑·수집 워커가 전부 안 돈다 |
 
