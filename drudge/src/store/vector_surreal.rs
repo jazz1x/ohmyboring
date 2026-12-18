@@ -571,7 +571,7 @@ pub(super) struct SurrealView<'a> {
 
 fn drift(what: &str, table: &str, missing: &[String]) -> anyhow::Error {
     anyhow!(
-        "surreal 순위 표가 가리킨 {what} {n}개가 {table} 표에 없음 (두 표가 갈림, 예: {first}) — vector-fill 을 다시 돌릴 것",
+        "surreal 순위 표가 가리킨 {what} {n}개가 {table} 표에 없음 (두 표가 갈림, 예: {first}) — drudge vector-check 로 볼 것",
         n = missing.len(),
         first = missing.first().map_or("", String::as_str)
     )
@@ -1083,10 +1083,13 @@ mod claim_reads;
 mod claim_tx;
 mod doc_reads;
 mod doc_tx;
+mod fill_guard;
 mod graph_tx;
 mod projection_dirty;
 pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
+pub use fill_guard::WAY_OUT;
+use fill_guard::{FILL_DONE, FILL_RUNNING};
 pub use graph_tx::GraphOp;
 pub use projection_dirty::{ChangedDocs, EdgeChange};
 mod reads;
@@ -1694,6 +1697,23 @@ async fn pg_claim_keys(db: &tokio_postgres::Client) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The key of every pg claim, sealed ones included (what `claim_row` holds).
+async fn pg_claim_row_keys(db: &tokio_postgres::Client) -> Result<Vec<String>> {
+    Ok(db
+        .query(
+            &format!(
+                "SELECT subject, predicate, {valid} FROM claim;",
+                valid = epoch_us("valid_from")
+            ),
+            &[],
+        )
+        .await
+        .context("read claim keys from pgvector")?
+        .iter()
+        .map(|r| claim_key(&r.get::<_, String>(0), &r.get::<_, String>(1), r.get(2)))
+        .collect())
+}
+
 /// The keys one side holds, per table.
 struct TableKeys {
     documents: Vec<String>,
@@ -1789,8 +1809,25 @@ fn tables(pg: TableKeys, surreal: TableKeys) -> Vec<FillTable> {
 }
 
 impl SurrealClient {
-    /// Names of the per-project chunk tables the database has now (`INFO FOR DB`).
+    async fn define_database(&self) -> Result<()> {
+        self.run(&format!(
+            "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
+            ns = self.settings.namespace.as_str(),
+            db = self.settings.database.as_str()
+        ))
+        .await
+        .map(drop)
+    }
+
+    /// Names of the per-project chunk tables the database has now.
     async fn project_tables(&self) -> Result<Vec<String>> {
+        let mut names = self.table_names().await?;
+        names.retain(|n| n.starts_with(PROJECT_TABLE_PREFIX));
+        Ok(names)
+    }
+
+    /// Names of every table the database has now (`INFO FOR DB`).
+    async fn table_names(&self) -> Result<Vec<String>> {
         let info = "INFO FOR DB;";
         let statements = self.run(info).await?;
         let first = statements
@@ -1801,11 +1838,7 @@ impl SurrealClient {
             .get("tables")
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow!("INFO FOR DB has no tables object: {first}"))?;
-        Ok(tables
-            .keys()
-            .filter(|n| n.starts_with(PROJECT_TABLE_PREFIX))
-            .cloned()
-            .collect())
+        Ok(tables.keys().cloned().collect())
     }
 
     /// The project's table when its slug can name one and the table exists; otherwise the global
@@ -2329,19 +2362,7 @@ impl SurrealClient {
         let (pg_documents, pg_nodes, pg_edges) = pg_graph_keys(&db).await?;
         let pg_chunks = pg_chunk_keys(&db).await?;
         let pg_claims = pg_claim_keys(&db).await?;
-        let pg_claim_rows: Vec<String> = db
-            .query(
-                &format!(
-                    "SELECT subject, predicate, {valid} FROM claim;",
-                    valid = epoch_us("valid_from")
-                ),
-                &[],
-            )
-            .await
-            .context("read claim keys from pgvector")?
-            .iter()
-            .map(|r| claim_key(&r.get::<_, String>(0), &r.get::<_, String>(1), r.get(2)))
-            .collect();
+        let pg_claim_rows = pg_claim_row_keys(&db).await?;
         Ok(tables(
             TableKeys {
                 documents: pg_documents,
@@ -2361,16 +2382,12 @@ impl SurrealClient {
     ///
     /// Z4: after bundle B pg does not receive Surreal writes (document, chunk), so the rehearsal
     /// "all-table diff 0/N" is measured after this fill aligns them right before the switch-over.
-    /// It is the switch-over tool only: no normal path calls it (`main.rs` `VectorFill`).
+    /// It is the switch-over tool only: no normal path calls it (`main.rs` `VectorFill`), and it
+    /// wipes without asking: that caller asks `wipe_loss` first.
     #[allow(clippy::too_many_lines)] // schema DDL + two paged copies + the readback: one linear procedure
     pub async fn fill_from(&self, store: &Store) -> Result<Vec<FillTable>> {
         let dim = store.dim;
-        self.run(&format!(
-            "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
-            ns = self.settings.namespace.as_str(),
-            db = self.settings.database.as_str()
-        ))
-        .await?;
+        self.define_database().await?;
         let old_projects: String = self
             .project_tables()
             .await?
@@ -2399,6 +2416,7 @@ impl SurrealClient {
             "{old_projects}
              REMOVE TABLE IF EXISTS vector_meta;
              DEFINE TABLE vector_meta SCHEMALESS;
+             {FILL_RUNNING}
              REMOVE TABLE IF EXISTS document;
              {DOCUMENT_DDL}
              REMOVE TABLE IF EXISTS node;
@@ -2579,6 +2597,15 @@ impl SurrealClient {
             claim_row_keys.extend(keys);
             self.upsert_rows("claim_row", &literals).await?;
         }
+        // The tables were empty of marks when the copy began, so any mark now is a write the copy
+        // may have overwritten. The fill stays `running`: the next fill and check both say so.
+        let marks = self.engine_marks().await?;
+        ensure!(
+            !marks.any(),
+            "vector-fill: 채우는 동안 엔진이 Surreal 에 씀 — 그 기록이 덮였을 수 있어 실패로 둠. {}. {WAY_OUT}",
+            marks.line()
+        );
+        self.run(FILL_DONE).await?;
 
         Ok(tables(
             TableKeys {

@@ -29,6 +29,12 @@ use super::{SurrealClient, edge_key, first_statement, now_micros, text, texts};
 /// Values per `INSIDE [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const BATCH: usize = 500;
 
+/// Goes into every transaction here: `node` and `edge` rows carry no mark of their own, and an
+/// owner's verdict is an edge alone (`fill_guard.rs`). Written once and only looked at after that,
+/// so it is no meeting point for writers the way a counter would be.
+const GRAPH_MARK: &str =
+    "IF !record::exists(vector_meta:graph) { UPSERT vector_meta:graph SET dirty = 1; };";
+
 /// One graph write, in the terms of the pg helpers it replaces (`upsert_node_on`,
 /// `upsert_edge_on`, and the three `DELETE FROM edge` statements).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +178,7 @@ impl SurrealClient {
         let sql = ops
             .iter()
             .map(|op| op_sql(op, now_us))
+            .chain([GRAPH_MARK.to_owned()])
             .collect::<Vec<_>>()
             .join("\n");
         self.retrying(TxPlace::Doc, || async {
@@ -221,15 +228,18 @@ impl SurrealClient {
     /// # Errors
     /// A statement failed, or the rows stayed in conflict for more than `tx_retries` resends.
     pub async fn gc_orphan_entities(&self) -> Result<(usize, usize)> {
-        let sql =
+        // Marked only when something goes: the nightly compact must not block the first fill.
+        let sql = format!(
             "LET $used = array::union((SELECT VALUE src FROM edge), (SELECT VALUE dst FROM edge));
              LET $t = (SELECT VALUE cid FROM node WHERE kind = 'tool' AND !(cid INSIDE $used));
              LET $c = (SELECT VALUE cid FROM node WHERE kind = 'concept' AND !(cid INSIDE $used));
              DELETE node WHERE cid INSIDE $t;
              DELETE node WHERE cid INSIDE $c;
-             RETURN {tool: array::len($t), concept: array::len($c)};";
+             IF array::len($t) + array::len($c) > 0 {{ {GRAPH_MARK} }};
+             RETURN {{tool: array::len($t), concept: array::len($c)}};"
+        );
         self.retrying(TxPlace::Doc, || async {
-            Ok(match self.tx_once(sql).await? {
+            Ok(match self.tx_once(&sql).await? {
                 Attempt::Done(answers) => {
                     let answer: Orphans = serde_json::from_value(
                         answers
@@ -278,6 +288,7 @@ impl SurrealClient {
                 "LET $e = (SELECT VALUE cid FROM edge WHERE src INSIDE {list} OR dst INSIDE {list});
                  DELETE edge WHERE src INSIDE {list} OR dst INSIDE {list};
                  DELETE node WHERE cid INSIDE {list};
+                 {GRAPH_MARK}
                  RETURN array::len($e);"
             );
             edges += self

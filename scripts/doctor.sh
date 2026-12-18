@@ -1412,20 +1412,29 @@ for hermes_plugin in boring-card boring-memory; do
     fi
 done
 
-# (d5e) vector index parity. With `vector.backend=surreal` a failed Surreal write leaves pg ahead
-# of Surreal (the write's error said so), and nothing else would show it later. `drudge
-# vector-check` compares row count and id-set hash of chunk and open claim on both sides and
-# fails when they differ; on pgvector it says "해당 없음". The binary decides the backend (it parses
-# boring.json the way the engine does). No binary: a boring.json that asks for surreal cannot be
+# (d5e) vector index parity. With `vector.backend=surreal`, `drudge vector-check` compares pg and
+# Surreal until the engine has written Surreal directly; from then on pg stands still, so it checks
+# Surreal against itself. On pgvector it says "해당 없음". The binary decides the backend (it parses
+# boring.json the way the engine does) and the side of the cutover. An answer without a verdict,
+# whatever its exit status, is 못 잼 = red. No binary: a boring.json that asks for surreal cannot be
 # measured, which is red; otherwise the backend is pgvector and the line does not apply.
 vector_cli="$BORING_HOME/drudge/target/release/drudge"
 if [ -x "$vector_cli" ]; then
+    vector_verdict=unread
     if vector_out="$("$vector_cli" vector-check 2>&1)"; then
-        ok "vector index parity: $(printf '%s' "$vector_out" | grep -v '^\[' | tr '\n' ' ')"
+        case "$vector_out" in *"해당 없음"*|*"| same"*|*"| 맞음"*) vector_verdict=good ;; esac
     else
-        bad "vector index parity — $(printf '%s' "$vector_out" | grep -v '^\[' | tr '\n' ' ')"
-        failed_engine=1
+        case "$vector_out" in
+            *"못 잼"*) ;;
+            *"| DIFFERENT"*|*"| 어긋남"*) vector_verdict=broken ;;
+        esac
     fi
+    vector_line="$(printf '%s' "$vector_out" | grep -v '^\[' | tr '\n' ' ')"
+    case "$vector_verdict" in
+        good) ok "vector index parity: $vector_line" ;;
+        broken) bad "vector index parity — $vector_line"; failed_engine=1 ;;
+        *) bad "cannot measure vector index parity (못 잼) — ${vector_line:-vector-check answered nothing}"; failed_engine=1 ;;
+    esac
 elif [ -f "$BORING_HOME/boring.json" ] \
      && grep -Eq '"backend"[[:space:]]*:[[:space:]]*"surreal"' "$BORING_HOME/boring.json"; then
     bad "cannot measure vector index parity — boring.json asks for backend=surreal but the host CLI $vector_cli is not built"
