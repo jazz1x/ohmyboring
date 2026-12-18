@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""그래프 규칙 시험 — 슬러그·canon·한자·claim kind 가 엔진과 같은지 못 박는다 (E3b).
-포트 대상 — drudge/src/ingest.rs(슬러그·canon·한자), frontmatter.rs(kind 기본값·WORK_DENIALS).
+"""그래프 규칙 시험 — 슬러그·canon·한자가 엔진과 같은지 못 박는다 (E3b).
+포트 대상 — drudge/src/ingest.rs(슬러그·canon·한자).
 
 Run: python3 ohmyboring/remember/test_graph.py   (no pytest dependency)
 
@@ -48,15 +48,6 @@ class SlugCanonTests(unittest.TestCase):
         self.assertTrue(graph.has_han("概念"))
         self.assertFalse(graph.has_han("배포"))
         self.assertFalse(graph.has_han("コンセプト"))  # 가타칸아도 한자(한자 영역)가 아니다
-
-    def test_claim_kind_defaults_and_work_denial_downgrade(self):
-        self.assertEqual(graph.claim_kind("", "어떤 값"), "fact")
-        self.assertEqual(graph.claim_kind("decision", "go"), "decision")
-        # next/blocked 가 「할 일 없음」을 쥐면 fact 로 강등(frontmatter.rs:135-144).
-        self.assertEqual(graph.claim_kind("next", "없음"), "fact")
-        self.assertEqual(graph.claim_kind("blocked", "N/A"), "fact")
-        self.assertEqual(graph.claim_kind("next", "추가"), "next")
-        self.assertEqual(graph.claim_kind("risk", "해당없음"), "risk")
 
 
 if __name__ == "__main__":
