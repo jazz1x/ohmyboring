@@ -1977,8 +1977,7 @@ def test_registration_check_counts_distill_per_event_not_across_events():
 
 if __name__ == "__main__":
     # Every test_* function in this file runs, in definition order: a hand-kept list left four
-    # of them (three of the session-start ones among them) out of guard.sh.
-    tests = [(n, fn) for n, fn in list(globals().items()) if n.startswith("test_") and callable(fn)]
-    for _name, fn in tests:
-        fn()
-    print(f"ok - agent_wiring: {len(tests)} tests ran")
+    # of them (three of the session-start ones among them) out of guard.sh. Zero found fails.
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "agent_wiring")

@@ -96,10 +96,6 @@ def _assert_raises_value_error(fn):
 
 
 if __name__ == "__main__":
-    test_python_vocabulary_matches_rust_workflow_contract()
-    test_resolution_fields_follow_memory_ingest_graph()
-    test_readiness_fields_project_terminal_state()
-    test_collector_run_fields_cover_empty_success_and_failure()
-    test_worker_fields_cover_offer_events()
-    test_unknown_workflow_projection_is_rejected()
-    print("ok - workflow contract")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "workflow contract")
