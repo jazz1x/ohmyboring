@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::SurrealConfig;
 use drudge::store::{
-    EdgeChange, GraphOp, NoteChunk, NoteWrite, Store, SurrealClient, TxPlace, VectorRoute,
+    EdgeChange, GraphOp, NoteChunk, NoteWrite, Store, SurrealClient, TxPlace, VectorRoute, Wipe,
 };
 use serde_json::json;
 use tokio_postgres::NoTls;
@@ -572,6 +572,155 @@ async fn a_write_during_the_copy_fails_the_fill() {
         !rig.drudge(&["vector-check"]).ok && !rig.drudge(&["vector-fill"]).ok,
         "the store stays red and is not refilled silently"
     );
+    rig.done().await;
+}
+
+/// The guard saw nothing to lose, then the engine wrote, then the wipe: it is called off and the
+/// store is as the engine left it, whether the copy there was finished or had died. Each of the
+/// four kinds of mark alone is enough.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_wipe_called_off_leaves_the_store_as_it_was() {
+    const ALL: &str =
+        "SELECT * FROM vector_meta, document, node, edge, claim_row, claim_gone, claim
+                       ORDER BY id; INFO FOR DB;";
+    for died in [false, true] {
+        for write in [
+            "UPSERT vector_meta:graph SET dirty = 1; UPDATE edge SET judge = 'owner';",
+            "UPDATE document SET via = 'surreal' WHERE source_path = '/w/a.md';",
+            "UPSERT claim_row:x SET cid = 'x', subject = 's', predicate = 'p', value = 'v',
+               source_path = '/w/a.md', valid_from_us = 1, kind = 'fact', confidence = 'certain',
+               era = 'unanchored', via = 'surreal';",
+            "DEFINE TABLE IF NOT EXISTS claim_gone; UPSERT claim_gone:x SET cid = 'x';",
+        ] {
+            let rig = Rig::new("calledoff").await;
+            if died {
+                rig.die_halfway().await;
+            } else {
+                assert!(rig.drudge(&["vector-fill"]).ok);
+            }
+            let store = Store::open(&rig.dsn, DIM).await.expect("open");
+            assert!(!rig.surreal.wipe_loss(&store).await.unwrap().blocks());
+            rig.surreal.run(write).await.expect(write);
+            let before = rig.surreal.run(ALL).await.unwrap();
+
+            let said = rig.surreal.fill_with(&store, Wipe::Unwritten).await;
+            let said = format!("{:#}", said.expect_err(write));
+            assert!(
+                said.contains("비우기 전에 엔진이") && said.contains("--discard-surreal-writes"),
+                "{said}"
+            );
+            assert_eq!(rig.surreal.run(ALL).await.unwrap(), before, "{write}");
+            assert!(
+                !rig.drudge(&["vector-fill"]).ok,
+                "the next fill refuses too"
+            );
+            rig.done().await;
+        }
+    }
+}
+
+/// A write that is open while the wipe commits. One that changes a row the wipe deletes is told so
+/// (the engine sends it again, into the copy); one that only adds a row outlives the wipe, marked.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_write_overlapping_the_wipe_is_seen() {
+    let verdict = "UPDATE edge SET judge = 'owner' WHERE kind = 'about';
+                   IF !record::exists(vector_meta:graph) { UPSERT vector_meta:graph SET dirty = 1; };";
+    let new_row = "UPSERT document:z SET cid = 'z', source_path = '/w/z.md', origin = 'personal',
+                     project = 'guard', kind = 'note', tags = [], sha = 's', extracted_sha = 's',
+                     updated_us = 1, author = 'owner', via = 'surreal';";
+    for (write, meets_the_wipe) in [(verdict, true), (new_row, false)] {
+        let rig = Rig::new("overlap").await;
+        assert!(rig.drudge(&["vector-fill"]).ok);
+        let store = Store::open(&rig.dsn, DIM).await.expect("open");
+        let writer = rig.surreal.clone();
+        let slow = format!("BEGIN; {write} SLEEP 1500ms; COMMIT;");
+        let open = tokio::spawn(async move { writer.run(&slow).await });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let filled = rig.surreal.fill_with(&store, Wipe::Unwritten).await;
+        let wrote = open.await.unwrap();
+        println!("overlap: wrote={wrote:?} filled={}", filled.is_ok());
+        if meets_the_wipe {
+            wrote.expect_err("a row the wipe deletes: not taken");
+            let alone = format!("BEGIN; {write} COMMIT;");
+            rig.surreal
+                .run(&alone)
+                .await
+                .expect("taken when sent again");
+            assert_eq!(rig.owner_edges().await, 1);
+        } else {
+            wrote.expect("a new row meets nothing");
+            assert_eq!(rig.paths().await, ["/w/a.md", "/w/b.md", "/w/z.md"]);
+            assert!(rig.surreal.engine_marks().await.unwrap().any());
+        }
+        rig.done().await;
+    }
+}
+
+/// The built command, stopped between its guard and its wipe by a lock in pg.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_verdict_between_the_guard_and_the_wipe_is_kept() {
+    let rig = Rig::new("gap").await;
+    rig.pg
+        .batch_execute(
+            "INSERT INTO node (id, kind, label)
+               SELECT 'session:' || g, 'session', 't' FROM generate_series(1, 2000) g;
+             INSERT INTO edge (src, dst, kind, judge)
+               SELECT 'session:' || g, 'doc:/w/a.md', 'used', 'inferred'
+                 FROM generate_series(1, 2000) g;",
+        )
+        .await
+        .unwrap();
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    // Inside a transaction pg_stat_activity answers from its first reading until it is cleared.
+    let count = async |sql: &str| {
+        let clear = "SELECT pg_stat_clear_snapshot();";
+        rig.pg.batch_execute(clear).await.unwrap();
+        rig.pg.query_one(sql, &[]).await.unwrap().get::<_, i64>(0)
+    };
+    // The guard's last read of pg is the claim keys; the fill's first is the chunks' projects.
+    let guard_left_pg = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                           AND pid <> pg_backend_pid()
+                           AND query LIKE 'SELECT subject, predicate, %FROM claim;'";
+    let held = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                  AND wait_event_type = 'Lock'";
+    let in_the_gap = format!("{held} AND query LIKE 'SELECT DISTINCT c.project%'");
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(2));
+    // A lap whose lock came too late is an undisturbed refill: try again.
+    let mut met = false;
+    for _ in 0..20 {
+        let mut fill = rig
+            .command(&env("BORING_TEST_SURREAL_URL"), &["vector-fill"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        while count(guard_left_pg).await == 0 && fill.try_wait().unwrap().is_none() {
+            pause().await;
+        }
+        let lock = "BEGIN; LOCK TABLE chunk IN ACCESS EXCLUSIVE MODE;";
+        rig.pg.batch_execute(lock).await.unwrap();
+        while count(held).await == 0 && fill.try_wait().unwrap().is_none() {
+            pause().await;
+        }
+        met = count(&in_the_gap).await == 1;
+        if met {
+            let edge = GraphOp::edge("session:7", "doc:/w/a.md", "used", Some("owner"));
+            rig.surreal.graph_write(&[edge]).await.expect("verdict");
+        }
+        rig.pg.batch_execute("COMMIT;").await.unwrap();
+        let out = fill.wait_with_output().unwrap();
+        if met {
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "filled over a verdict: {said}");
+            assert!(said.contains("비우기 전에 엔진이"), "{said}");
+            assert_eq!(rig.owner_edges().await, 1, "the verdict was wiped");
+            break;
+        }
+    }
+    assert!(met, "no lap stopped in the gap: nothing was tested");
     rig.done().await;
 }
 
