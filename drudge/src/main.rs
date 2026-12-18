@@ -636,6 +636,11 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         println!("{}", check.line());
         println!("{}", marks.line());
         anyhow::ensure!(
+            !check.unfinished_fill,
+            "vector-check: pg 에서 다 옮기지 못한 사본 위에서 엔진이 돎. {}",
+            store::WAY_OUT
+        );
+        anyhow::ensure!(
             check.sound(),
             "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
              백업(make backup-surreal)부터 뜨고 고칠 것"
@@ -648,6 +653,18 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
     }
     let values = client.claim_row_diff(store).await.context(UNREAD)?;
     println!("{}", values.line());
+    // The base tables `SelfCheck::measured` asks for: two empty sides are equal and say nothing.
+    let empty: Vec<&str> = tables
+        .iter()
+        .filter(|t| matches!(t.table, "document" | "chunk" | "claim_row(all)"))
+        .filter(|t| t.pg.rows == 0 && t.surreal.rows == 0)
+        .map(|t| t.table)
+        .collect();
+    anyhow::ensure!(
+        empty.is_empty(),
+        "{UNREAD}: 양쪽 다 빈 표라 견줄 것이 없음 ({})",
+        empty.join(", ")
+    );
     anyhow::ensure!(
         tables.iter().all(store::FillTable::same) && values.same(),
         "vector-check: pg 와 surreal 이 다름 (엔진이 Surreal 에 직접 쓴 흔적은 없음). 전환 전이면 vector-fill 로 맞춤 \
@@ -1203,11 +1220,15 @@ async fn main() -> Result<()> {
                 println!("{}", loss.line());
                 anyhow::ensure!(
                     !loss.blocks(),
-                    "vector-fill 거절: Surreal 을 비우고 pg 로 채우면 pg 에 없는 것이 사라짐 — 아무것도 안 지움. {}. \
-                     그래도 버릴 때만: make backup-surreal 로 떠 둔 뒤 vector-fill --discard-surreal-writes",
-                    loss.line()
+                    "vector-fill 거절: Surreal 을 비우고 pg 로 채우면 아래가 사라짐 — 아무것도 안 지움. {}. {}",
+                    loss.line(),
+                    loss.advice()
                 );
             }
+            println!(
+                "vector-fill: 채우는 동안 엔진이 Surreal 에 쓰면 그 기록이 덮임 — 엔진이 backend=surreal 로 떠 있으면 \
+                 먼저 멈출 것(docker compose stop boring-drudge)"
+            );
             let tables = client.fill_from(store).await?;
             for table in &tables {
                 println!("{}", table.line());

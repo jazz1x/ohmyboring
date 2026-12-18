@@ -4,12 +4,13 @@
 //! `vector.backend=surreal` does not tell: it is set before the first fill as well. What tells is
 //! what the engine leaves behind when it writes Surreal directly, none of which `fill_from` makes:
 //! `via: 'surreal'` on `document` and `claim_row`, rows in `claim_gone`, and a `dirty` count in
-//! `vector_meta` (bumped by every note and claim write, deletions included; an index swap lowers
-//! the count but keeps the row). Any of them = after the cutover: pg stands still, so refilling
-//! from it loses data (`wipe_loss`) and comparing with it says nothing (`self_check`).
+//! `vector_meta` (bumped by every note and claim write, deletions included, and set once by any
+//! `node`/`edge` change, `GRAPH_MARK`; an index swap lowers the count but keeps the row). Any of
+//! them = after the cutover: pg stands still, so refilling from it loses data (`wipe_loss`) and
+//! comparing with it says nothing (`self_check`).
 //!
-//! Not marked: a change to `node`/`edge` alone (`graph_tx.rs`, `gc_orphans`). A new key is still
-//! seen, as a row pg lacks; a raised `judge` or a deleted edge is not.
+//! A new kind of engine write must leave one of these: `every_graph_write_of_the_engine_is_marked`
+//! (tests/vector_fill_guard.rs) lists the graph ones.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,12 +28,19 @@ use crate::store::Store;
 pub(super) const FILL_RUNNING: &str = "UPSERT vector_meta:fill SET state = 'running';";
 pub(super) const FILL_DONE: &str = "UPSERT vector_meta:fill SET state = 'done';";
 
+/// The one safe way out of a copy that died or was raced while the engine wrote on it. No command
+/// just lifts the `running` mark: rows of pg may be missing, and nothing says which.
+pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-surreal \
+     ③ vector-fill --discard-surreal-writes ④ 엔진을 띄움. 볼트에 파일이 있는 노트는 다음 sync 가 다시 넣지만, \
+     소유자 판정(used·contested 간선)처럼 Surreal 에만 쓴 것은 ②의 백업에만 남으니 거기서 옮길 것";
+
 /// What the engine left in Surreal by writing it directly, counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineMarks {
     pub documents: i64,
     pub claim_rows: i64,
     pub claims_gone: i64,
+    /// `vector_meta` rows with a `dirty` count: one per vector table written, one for the graph.
     pub tables_bumped: i64,
 }
 
@@ -46,7 +54,7 @@ impl EngineMarks {
     #[must_use]
     pub fn line(&self) -> String {
         format!(
-            "엔진이 직접 쓴 흔적: document {} · claim_row {} · claim_gone {} · 쓰기 횟수가 남은 벡터 표 {}",
+            "엔진이 직접 쓴 흔적: document {} · claim_row {} · claim_gone {} · 쓰기 표식(벡터 표·그래프) {}",
             self.documents, self.claim_rows, self.claims_gone, self.tables_bumped
         )
     }
@@ -81,11 +89,27 @@ impl WipeLoss {
                 .join(" · ")
         };
         let died = if self.unfinished_fill {
-            " | 지난 채우기가 끝나지 않음"
+            " | 지난 채우기가 끝나지 않은 채임"
         } else {
             ""
         };
         format!("pg 에 없는 행: {only} | {}{died}", self.marks.line())
+    }
+
+    /// What to tell the operator when `blocks`: three situations, three ways on.
+    #[must_use]
+    pub fn advice(&self) -> String {
+        if self.marks.any() && self.unfinished_fill {
+            format!("엔진이 끝나지 않은 사본 위에 씀. {WAY_OUT}")
+        } else if self.marks.any() {
+            "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). 그래도 버릴 때만: 엔진을 멈추고 make backup-surreal 로 떠 둔 뒤 \
+             vector-fill --discard-surreal-writes"
+                .to_owned()
+        } else {
+            "엔진이 쓴 흔적은 없음: 위 행은 채운 뒤 pg 에서 지워졌을 수 있음. pg 가 지운 것이 맞으면 \
+             vector-fill --discard-surreal-writes, pg 가 잃은 것이면 Surreal 이 마지막 사본이니 make backup-surreal 부터"
+                .to_owned()
+        }
     }
 }
 
@@ -138,10 +162,11 @@ impl SelfCheck {
 
     #[must_use]
     pub fn line(&self) -> String {
-        let verdict = if !self.measured() {
+        // First: a half copy explains its own empty tables.
+        let verdict = if self.unfinished_fill {
+            "어긋남: 채우기가 끝나지 않은 채 엔진이 씀"
+        } else if !self.measured() {
             "못 잼: 빈 표가 있음"
-        } else if self.unfinished_fill {
-            "어긋남: 채우기가 끝나지 않은 채 엔진이 쓰기 시작함"
         } else if self.has_broken() {
             "어긋남"
         } else {

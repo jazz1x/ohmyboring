@@ -42,6 +42,23 @@ restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=10
 { [ "$rc" = 0 ] && uploaded && pass "at the limit: imported"; } || fail "at the limit — rc=$rc $out"
 restore ""
 { [ "$rc" = 0 ] && uploaded && pass "no limit set: judged by the default"; } || fail "no limit set — rc=$rc $out"
+# The default itself, one byte either side of 4 GiB (a sparse file: no bytes are written).
+mv "$work/d.surql" "$work/small"
+sparse() { dd if=/dev/zero of="$work/d.surql" bs=1 count=0 seek="$1" 2>/dev/null; }
+sparse 4294967297
+restore ""
+case "$rc:$out" in
+    "1:"*"REFUSED: dump is 4294967297 bytes, t takes 4294967296 "*) ! uploaded && pass "no limit set, over 4 GiB: refused before the upload" || fail "over the default: uploaded first" ;;
+    *) fail "over the default — rc=$rc $out" ;;
+esac
+sed 's/LIMIT:-4294967296/LIMIT:-9223372036854775807/' "$ROOT/scripts/restore-surreal.sh" > "$work/mutant.sh"
+restore "" "$work/mutant.sh"
+{ [ "$rc" = 0 ] && uploaded && pass "mutation: no default limit lets 4 GiB + 1 through"; } || fail "default mutation survived — rc=$rc $out"
+rm "$work/d.surql"
+sparse 4294967296
+restore ""
+{ [ "$rc" = 0 ] && uploaded && pass "no limit set, exactly 4 GiB: imported"; } || fail "at the default — rc=$rc $out"
+mv "$work/small" "$work/d.surql"
 restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=16GiB
 case "$rc:$out" in
     "0:"*"size not checked"*) pass "a limit that is not plain bytes: says it did not check" ;;

@@ -10,11 +10,13 @@
 //!   cargo test --test vector_fill_guard -- --ignored --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::SurrealConfig;
-use drudge::store::{GraphOp, NoteChunk, NoteWrite, Store, SurrealClient};
+use drudge::store::{
+    EdgeChange, GraphOp, NoteChunk, NoteWrite, Store, SurrealClient, TxPlace, VectorRoute,
+};
 use serde_json::json;
 use tokio_postgres::NoTls;
 
@@ -102,8 +104,36 @@ impl Rig {
         }
     }
 
-    fn drudge_at(&self, url: &str, args: &[&str]) -> Said {
-        let out = Command::new(env!("CARGO_BIN_EXE_drudge"))
+    /// The store the engine runs on once `backend=surreal`.
+    async fn routed(&self) -> Store {
+        Store::open(&self.dsn, DIM)
+            .await
+            .expect("open")
+            .with_vector_route(VectorRoute::Surreal(self.surreal.clone()))
+    }
+
+    /// A fill that dies after the chunks: pg's claim table is away while it runs.
+    async fn die_halfway(&self) {
+        let store = Store::open(&self.dsn, DIM).await.expect("open");
+        let away = "ALTER TABLE claim RENAME TO claim_away;";
+        self.pg.batch_execute(away).await.unwrap();
+        self.surreal.fill_from(&store).await.expect_err("dies");
+        let back = "ALTER TABLE claim_away RENAME TO claim;";
+        self.pg.batch_execute(back).await.unwrap();
+    }
+
+    async fn owner_edges(&self) -> usize {
+        let out = self
+            .surreal
+            .run("SELECT VALUE cid FROM edge WHERE judge = 'owner';")
+            .await
+            .expect("edges");
+        out[0].as_array().unwrap().len()
+    }
+
+    fn command(&self, url: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drudge"));
+        command
             .args(args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -112,9 +142,12 @@ impl Rig {
             .env("BORING_VECTOR", "on")
             .env("PG_DSN", &self.dsn)
             .env("BORING_SURREAL_URL", url)
-            .env("BORING_SURREAL_PASSWORD", env("BORING_SURREAL_PASSWORD"))
-            .output()
-            .expect("run drudge");
+            .env("BORING_SURREAL_PASSWORD", env("BORING_SURREAL_PASSWORD"));
+        command
+    }
+
+    fn drudge_at(&self, url: &str, args: &[&str]) -> Said {
+        let out = self.command(url, args).output().expect("run drudge");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -231,14 +264,16 @@ async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
     assert_eq!(rig.paths().await, ["/w/a.md"], "the deletion stands");
     rig.done().await;
 
-    // An edge only: graph writes leave no engine mark, the missing key is the evidence.
+    // An edge only: marked as an engine write, so nobody is told pg may have dropped it.
     let rig = Rig::new("edge").await;
     assert!(rig.drudge(&["vector-fill"]).ok);
     let edge = GraphOp::edge("doc:/w/b.md", "doc:/w/a.md", "supersedes", Some("owner"));
     rig.surreal.graph_write(&[edge]).await.expect("edge");
     let said = rig.drudge(&["vector-fill"]);
     assert!(
-        !said.ok && said.text.contains("pg 에 없는 행: edge 1"),
+        !said.ok
+            && said.text.contains("pg 에 없는 행: edge 1")
+            && !said.text.contains("pg 에서 지워졌을 수 있음"),
         "{}",
         said.text
     );
@@ -256,7 +291,16 @@ async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
         .unwrap();
     let check = rig.drudge(&["vector-check"]);
     assert!(!check.ok && check.text.contains("DIFFERENT"));
-    assert!(!rig.drudge(&["vector-fill"]).ok);
+    let said = rig.drudge(&["vector-fill"]);
+    assert!(
+        !said.ok
+            && said.text.contains("pg 에서 지워졌을 수 있음")
+            && said
+                .text
+                .contains("pg 에 없는 행: document 1 · chunk 1 · claim_row 1"),
+        "no engine mark: the refusal says pg may have dropped them, with counts: {}",
+        said.text
+    );
     assert_eq!(rig.paths().await, ["/w/a.md", "/w/b.md"]);
     rig.done().await;
 }
@@ -267,19 +311,10 @@ async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_fill_that_died_halfway_runs_again_without_the_override() {
     let rig = Rig::new("partial").await;
-    let store = Store::open(&rig.dsn, DIM).await.expect("open");
-    rig.pg
-        .batch_execute("ALTER TABLE claim RENAME TO claim_away;")
-        .await
-        .unwrap();
-    rig.surreal
-        .fill_from(&store)
-        .await
-        .expect_err("the claim table is gone, the fill dies after the chunks");
+    rig.die_halfway().await;
     rig.pg
         .batch_execute(
-            "ALTER TABLE claim_away RENAME TO claim;
-             DELETE FROM claim WHERE source_path = '/w/b.md';
+            "DELETE FROM claim WHERE source_path = '/w/b.md';
              DELETE FROM document WHERE source_path = '/w/b.md';",
         )
         .await
@@ -298,24 +333,7 @@ async fn a_fill_that_died_halfway_runs_again_without_the_override() {
 
     // The same half copy, but the engine started writing on it: no longer a mere copy.
     let rig = Rig::new("partial_live").await;
-    let store = Store::open(&rig.dsn, DIM).await.expect("open");
-    rig.pg
-        .batch_execute("ALTER TABLE claim RENAME TO claim_away;")
-        .await
-        .unwrap();
-    rig.surreal.fill_from(&store).await.expect_err("dies");
-    rig.pg
-        .batch_execute("ALTER TABLE claim_away RENAME TO claim;")
-        .await
-        .unwrap();
-    rig.surreal
-        .run(
-            "UPSERT claim_row:x SET cid = 'x', subject = 's', predicate = 'p', value = 'v', \
-             source_path = '/w/a.md', valid_from_us = 1, kind = 'fact', confidence = 'certain', \
-             era = 'unanchored';",
-        )
-        .await
-        .expect("a claim row, so that only the unfinished fill is left to report");
+    rig.die_halfway().await;
     rig.engine_writes_note("/w/new.md").await;
     assert!(!rig.drudge(&["vector-fill"]).ok);
     let check = rig.drudge(&["vector-check"]);
@@ -325,6 +343,269 @@ async fn a_fill_that_died_halfway_runs_again_without_the_override() {
         check.text
     );
     rig.done().await;
+}
+
+const A: &str = "/w/a.md";
+
+/// A filled rig with graph rows to change, and the store the live engine would use on it.
+async fn live(case: &str) -> (Rig, Store) {
+    let rig = Rig::new(case).await;
+    rig.pg
+        .batch_execute(
+            "INSERT INTO node (id, kind, label) VALUES ('session:old', 'session', 't0'),
+               ('concept:c', 'concept', 'c');
+             INSERT INTO edge (src, dst, kind, judge) VALUES
+               ('session:old', 'doc:/w/a.md', 'used', 'inferred'),
+               ('doc:/w/a.md', 'doc:/w/b.md', 'supersedes', 'inferred'),
+               ('doc:/w/a.md', 'concept:c', 'about', NULL),
+               ('session:old', 'doc:/w/a.md', 'handed', NULL);",
+        )
+        .await
+        .expect("seed graph");
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    let store = rig.routed().await;
+    (rig, store)
+}
+
+/// The owner's verdict on what a session used, as the `verdict` tool records it.
+async fn owner_verdict(store: &Store, session: &str, used: &[&str], contested: &[&str]) {
+    let own = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let mut conn = store.conn().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    Store::record_consumption_with(
+        store.doc_lookup(),
+        &tx,
+        session,
+        "t1",
+        &own(used),
+        &own(contested),
+        &[],
+        Some("owner"),
+    )
+    .await
+    .expect("verdict");
+    tx.commit().await.unwrap();
+}
+
+/// Every way the engine changes the graph alone, each on a fresh fill: none may leave the store
+/// looking like a mere copy of pg. Two controls change nothing and must leave no mark.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn every_graph_write_of_the_engine_is_marked() {
+    const WRITES: [&str; 10] = [
+        "verdict on a new session",
+        "judge of an existing used edge raised to owner",
+        "handed to a new session",
+        "handed again to the same session",
+        "semantic edges of a note deleted",
+        "every edge at a node deleted",
+        "node label only",
+        "orphan concept collected",
+        "nodes deleted with their edges",
+        "ingested_us only",
+    ];
+    let mut unmarked = Vec::new();
+    for (i, what) in WRITES.iter().enumerate() {
+        let (rig, store) = live(&format!("mark{i}")).await;
+        let c = &rig.surreal;
+        assert!(!c.engine_marks().await.unwrap().any(), "before: {what}");
+        match i {
+            0 => owner_verdict(&store, "fresh", &[A], &[]).await,
+            1 => owner_verdict(&store, "old", &[A], &[]).await,
+            2 => drop(
+                store
+                    .handover_in_tx("n", "t", &[A.to_owned()])
+                    .await
+                    .unwrap(),
+            ),
+            3 => drop(
+                store
+                    .handover_in_tx("old", "t9", &[A.to_owned()])
+                    .await
+                    .unwrap(),
+            ),
+            4 => store.clear_semantic_edges(A).await.unwrap(),
+            5 => {
+                let id = "session:old".to_owned();
+                c.graph_write(&[GraphOp::DeleteEdgesAt { id }])
+                    .await
+                    .unwrap();
+            }
+            6 => c
+                .graph_write(&[GraphOp::node("concept:c", "concept", "renamed", None)])
+                .await
+                .unwrap(),
+            7 => {
+                c.run("DELETE edge WHERE dst = 'concept:c';").await.unwrap();
+                assert_eq!(c.gc_orphan_entities().await.unwrap(), (0, 1));
+            }
+            8 => {
+                let ids = ["concept:c".to_owned()];
+                assert_eq!(c.delete_nodes_with_edges(&ids).await.unwrap(), 1);
+            }
+            _ => c
+                .bump_ingested_if_edges_changed(
+                    A,
+                    &[("uses".into(), "tool:q".into())],
+                    EdgeChange::Replaced,
+                )
+                .await
+                .unwrap(),
+        }
+        let marks = c.engine_marks().await.unwrap();
+        println!("graph write | {what} | marked={}", marks.any());
+        if !marks.any() {
+            unmarked.push(*what);
+        }
+        rig.done().await;
+    }
+    println!("marked {}/{}", WRITES.len() - unmarked.len(), WRITES.len());
+    assert!(unmarked.is_empty(), "left no mark: {unmarked:?}");
+
+    let (rig, store) = live("markless").await;
+    assert_eq!(rig.surreal.gc_orphan_entities().await.unwrap(), (0, 0));
+    store.catch_up_surreal().await.unwrap();
+    store.copy_logs_surreal().await.unwrap();
+    assert!(
+        !rig.surreal.engine_marks().await.unwrap().any(),
+        "a pass that changed nothing must not block the next fill"
+    );
+    rig.done().await;
+}
+
+/// An owner verdict is graph rows only. Raised on an edge the fill copied, every key is in pg too.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn vector_fill_keeps_an_owner_verdict_on_an_edge_pg_also_has() {
+    let (rig, store) = live("judge").await;
+    owner_verdict(&store, "old", &[A], &[]).await;
+    let fill = rig.drudge(&["vector-fill"]);
+    assert_eq!(rig.owner_edges().await, 1, "the owner's verdict was wiped");
+    assert!(!fill.ok);
+    rig.done().await;
+}
+
+/// The fill died, the engine came up on the half copy and wrote graph rows alone.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn vector_fill_keeps_an_owner_verdict_written_on_a_half_copy() {
+    let rig = Rig::new("half").await;
+    rig.die_halfway().await;
+    let store = rig.routed().await;
+    store.catch_up_surreal().await.expect("engine start");
+    owner_verdict(&store, "fresh", &[A], &["/w/b.md"]).await;
+
+    let check = rig.drudge(&["vector-check"]);
+    let fill = rig.drudge(&["vector-fill"]);
+    assert_eq!(
+        rig.owner_edges().await,
+        2,
+        "the owner's verdicts were wiped"
+    );
+    assert!(!fill.ok && !check.ok);
+    for said in [&check.text, &fill.text] {
+        assert!(
+            said.contains("채우기가 끝나지 않은")
+                && said.contains("docker compose stop boring-drudge")
+                && said.contains("make backup-surreal"),
+            "the way out is named in order: {said}"
+        );
+    }
+    rig.done().await;
+}
+
+/// The guard passed, then the engine wrote while the rows were being copied. The pg lock holds the
+/// fill at its claims, so the write lands inside the copy on every run.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_write_during_the_copy_fails_the_fill() {
+    let rig = Rig::new("race").await;
+    rig.pg
+        .batch_execute(
+            "INSERT INTO node (id, kind, label)
+               SELECT 'session:' || g, 'session', 't' FROM generate_series(1, 6000) g;",
+        )
+        .await
+        .unwrap();
+    let mut fill = rig
+        .command(&env("BORING_TEST_SURREAL_URL"), &["vector-fill"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let started = "SELECT VALUE state FROM vector_meta:fill;";
+    while !matches!(rig.surreal.run(started).await, Ok(v) if v[0][0] == "running") {
+        assert!(fill.try_wait().unwrap().is_none(), "ended before the copy");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.pg
+        .batch_execute("BEGIN; LOCK TABLE claim IN ACCESS EXCLUSIVE MODE;")
+        .await
+        .unwrap();
+    let edge = GraphOp::edge("doc:/w/a.md", "doc:/w/b.md", "about", Some("owner"));
+    rig.surreal.graph_write(&[edge]).await.expect("live write");
+    assert!(fill.try_wait().unwrap().is_none(), "the copy was running");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+    let out = fill.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a raced fill reported success");
+    assert!(text.contains("채우는 동안 엔진이"), "{text}");
+    assert!(
+        !rig.drudge(&["vector-check"]).ok && !rig.drudge(&["vector-fill"]).ok,
+        "the store stays red and is not refilled silently"
+    );
+    rig.done().await;
+}
+
+/// pg without rows, Surreal without rows: equal, and nothing was measured.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn two_empty_sides_are_not_measured() {
+    let rig = Rig::new("empty").await;
+    rig.pg
+        .batch_execute(
+            "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
+        )
+        .await
+        .unwrap();
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    let check = rig.drudge(&["vector-check"]);
+    assert!(!check.ok && check.text.contains("못 잼"), "{}", check.text);
+    rig.done().await;
+}
+
+/// The graph mark is one record every graph write looks at. The first writers race to make it; the
+/// cost is bounded by one resend each, and nobody gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn the_first_graph_writers_pay_at_most_one_resend_each() {
+    const WRITERS: usize = 16;
+    for lap in ["first", "later"] {
+        let (rig, _store) = live(&format!("burst_{lap}")).await;
+        if lap == "later" {
+            let node = GraphOp::node("session:w", "session", "t", None);
+            rig.surreal.graph_write(&[node]).await.unwrap();
+        }
+        let before = rig.surreal.tx_count(TxPlace::Doc);
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|i| {
+                let c = rig.surreal.clone();
+                tokio::spawn(async move {
+                    let edge = GraphOp::edge(&format!("session:{i}"), "doc:/w/a.md", "used", None);
+                    c.graph_write(&[edge]).await
+                })
+            })
+            .collect();
+        for w in writers {
+            w.await.unwrap().expect("no writer gives up");
+        }
+        let after = rig.surreal.tx_count(TxPlace::Doc);
+        let resent = after.retries - before.retries;
+        println!("graph mark | {lap} | writers={WRITERS} resends={resent}");
+        assert!(resent <= WRITERS as u64, "{lap}: {resent} resends");
+        assert!(lap == "first" || resent == 0, "{lap}: {resent} resends");
+        rig.done().await;
+    }
 }
 
 /// After the cutover the check reads Surreal against itself: broken is red with the table named,

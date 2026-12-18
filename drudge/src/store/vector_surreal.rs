@@ -1088,6 +1088,7 @@ mod graph_tx;
 mod projection_dirty;
 pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
+pub use fill_guard::WAY_OUT;
 use fill_guard::{FILL_DONE, FILL_RUNNING};
 pub use graph_tx::GraphOp;
 pub use projection_dirty::{ChangedDocs, EdgeChange};
@@ -2596,6 +2597,14 @@ impl SurrealClient {
             claim_row_keys.extend(keys);
             self.upsert_rows("claim_row", &literals).await?;
         }
+        // The tables were empty of marks when the copy began, so any mark now is a write the copy
+        // may have overwritten. The fill stays `running`: the next fill and check both say so.
+        let marks = self.engine_marks().await?;
+        ensure!(
+            !marks.any(),
+            "vector-fill: 채우는 동안 엔진이 Surreal 에 씀 — 그 기록이 덮였을 수 있어 실패로 둠. {}. {WAY_OUT}",
+            marks.line()
+        );
         self.run(FILL_DONE).await?;
 
         Ok(tables(
