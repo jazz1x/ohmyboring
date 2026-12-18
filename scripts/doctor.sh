@@ -371,8 +371,8 @@ if [ -f "$settings" ]; then
         # quotes, and in double quotes (`\"…\"` in the file). A quoted path may hold spaces, so the
         # list goes through `read` one line a path (word splitting cut `'/p/drudge'` to `'/p/drudge`).
         sq="'"
-        reg_re="(\\\\\"[^\"\\\\]*/drudge\\\\\"|${sq}[^${sq}]*/drudge${sq}|[^\" ${sq}\\\\]*/drudge)[[:space:]]+hook (recall|rules|distill)"
-        registered_list=$(grep -oE "$reg_re" "$settings" | sed -E -e 's/^\\"(.*)\\"[[:space:]]+hook .*$/\1/' -e "s/^${sq}(.*)${sq}[[:space:]]+hook .*\$/\\1/" -e 's/[[:space:]]+hook (recall|rules|distill)$//' | sort -u)
+        reg_re="(\\\\\"[^\"\\\\]*/drudge\\\\\"|${sq}[^${sq}]*/drudge${sq}|[^\" ${sq}\\\\]*/drudge)[[:space:]]+hook (recall|rules|distill|session-start)"
+        registered_list=$(grep -oE "$reg_re" "$settings" | sed -E -e 's/^\\"(.*)\\"[[:space:]]+hook .*$/\1/' -e "s/^${sq}(.*)${sq}[[:space:]]+hook .*\$/\\1/" -e 's/[[:space:]]+hook (recall|rules|distill|session-start)$//' | sort -u)
         while IFS= read -r registered; do
             [ -n "$registered" ] || continue
             drudge_hook_bin="$registered"

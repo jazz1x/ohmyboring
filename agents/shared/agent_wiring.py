@@ -119,15 +119,18 @@ _CLAUDE_CODE_ROLE_SCRIPTS = (
 
 _CHECKOUT_MARKER = ("agents", "shared", "agent_wiring.py")
 
-#: The recall, rules and distill hooks are `drudge hook recall|rules|distill` (the engine binary
+#: The recall, rules, distill and session-start hooks are `drudge hook <name>` (the engine binary
 #: built into `<checkout>/drudge/target/release/drudge`), not Python scripts. A registration of
 #: either form is the same role, so the old script path and the new command are recognised as one
 #: hook and the old one is rewritten to the new rather than left beside it (both would fire).
-_DRUDGE_HOOK = re.compile(r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill)\b")
+_DRUDGE_HOOK = re.compile(
+    r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill|session-start)\b"
+)
 _DRUDGE_HOOK_ROLES = {
     "recall": "hooks/recall.py",
     "rules": "hooks/rules.py",
     "distill": "hooks/distill-session.py",
+    "session-start": "agents/claude-code/session-start-recall.py",
 }
 
 
@@ -446,6 +449,7 @@ def wire_claude_code(path: Path | None = None) -> dict:
             commands[name] = _hook_command(role)
             stale.append(name)
     distill, recall, rules = commands["distill"], commands["recall"], commands["rules"]
+    start_recall = commands["session-start"]
     if replacements:
         distill_role = _DRUDGE_HOOK_ROLES["distill"]
         migrated = _migrate_python_hooks(

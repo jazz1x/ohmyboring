@@ -144,7 +144,11 @@ def test_wire_claude_code_adds_session_start():
     """Claude Code wiring adds a SessionStart recall hook alongside existing hooks."""
     with tempfile.TemporaryDirectory() as d:
         settings = Path(d) / "settings.json"
-        result = agent_wiring.wire_claude_code(settings)
+        # No host binary: the SessionStart hook is the Python script, whatever this machine built.
+        home = _fake_checkout(Path(d) / "home")
+        (home / "drudge" / "target" / "release" / "drudge").unlink()
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)), redirect_stderr(io.StringIO()):
+            result = agent_wiring.wire_claude_code(settings)
         assert result["changed"] is True
         data = json.loads(settings.read_text(encoding="utf-8"))
         hooks = data.get("hooks", {})
@@ -987,9 +991,24 @@ def test_claude_code_hook_commands_pin_the_installing_interpreter():
             h["command"] for groups in data["hooks"].values() for group in groups for h in group["hooks"]
         ]
         assert len(commands) == 4
-        # recall, rules and distill are the engine binary now; the one script left stays pinned.
+        # With the binary running every hook, all four are `drudge hook`; no script is left.
+        assert all("drudge hook" in c for c in commands), commands
+
+    # Without the binary the Python scripts are what runs, and each one is pinned.
+    with (
+        tempfile.TemporaryDirectory() as d,
+        mock.patch.object(agent_wiring, "BORING_HOME", str(_with_binary(Path(d) / "home"))),
+        redirect_stderr(io.StringIO()),
+    ):
+        (Path(d) / "home" / "drudge" / "target" / "release" / "drudge").unlink()
+        settings = Path(d) / "settings.json"
+        agent_wiring.wire_claude_code(settings)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        commands = [
+            h["command"] for groups in data["hooks"].values() for group in groups for h in group["hooks"]
+        ]
         scripts = [c for c in commands if "drudge hook" not in c]
-        assert len(scripts) == 1
+        assert len(scripts) == 4
         for command in scripts:
             assert command.split(" ", 1)[0] == sys.executable
         assert os.path.isabs(sys.executable)
@@ -1065,6 +1084,96 @@ def test_without_the_host_binary_recall_and_rules_stay_python_and_install_warns(
         ]
         assert sorted(c.rsplit(" ", 1)[-1] for c in commands) == ["recall", "rules"], commands
         assert all("drudge hook" in c for c in commands), commands
+
+
+def _session_start_commands(settings: Path) -> list[tuple[str, dict]]:
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    return [(h["command"], h) for g in data["hooks"].get("SessionStart", []) for h in g["hooks"]]
+
+
+def test_session_start_is_a_drudge_hook_when_the_binary_knows_it():
+    """The installed binary runs `hook session-start --help` (exit 0): SessionStart registers
+    `drudge hook session-start`, keeps the async flag and timeout, and a second install is a no-op."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        settings = Path(d) / "settings.json"
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)):
+            agent_wiring.wire_claude_code(settings)
+            again = agent_wiring.wire_claude_code(settings)
+        assert again["changed"] is False
+        [(command, entry)] = _session_start_commands(settings)
+        assert command == f"{home}/drudge/target/release/drudge hook session-start"
+        assert entry["timeout"] == 15 and entry["async"] is True
+
+
+def test_session_start_stays_python_when_the_binary_does_not_know_it():
+    """An older build exits 2 on `hook session-start`: registering it would fail every session
+    start. The Python script is registered, the other hooks still move to the binary, and the
+    warning names the hook."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        binary = home / "drudge" / "target" / "release" / "drudge"
+        binary.write_text('#!/bin/sh\n[ "${2:-}" = session-start ] && exit 2\nexit 0\n', encoding="utf-8")
+        settings = Path(d) / "settings.json"
+        err = io.StringIO()
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)), redirect_stderr(err):
+            agent_wiring.wire_claude_code(settings)
+        [(command, _)] = _session_start_commands(settings)
+        assert command.endswith(f"{home}/agents/claude-code/session-start-recall.py"), command
+        assert "hook session-start" in err.getvalue(), err.getvalue()
+        prompts = [
+            h["command"]
+            for g in json.loads(settings.read_text())["hooks"]["UserPromptSubmit"]
+            for h in g["hooks"]
+        ]
+        assert all("drudge hook" in c for c in prompts), prompts
+
+        # The binary is rebuilt: the next install moves the Python entry in place, not beside it.
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)):
+            agent_wiring.wire_claude_code(settings)
+        [(command, entry)] = _session_start_commands(settings)
+        assert command == f"{home}/drudge/target/release/drudge hook session-start"
+        assert entry["timeout"] == 15 and entry["async"] is True
+
+
+def test_the_duplicate_check_sees_both_forms_of_session_start():
+    """Python script and `drudge hook session-start` side by side inject the card twice; a
+    registration whose binary is gone exits 127 at every session start."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        settings = Path(d) / "settings.json"
+        binary_cmd = f"{home}/drudge/target/release/drudge hook session-start"
+        python_cmd = f"python3 {home}/agents/claude-code/session-start-recall.py"
+        settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [
+                            {"matcher": "", "hooks": [{"type": "command", "command": c}]}
+                            for c in (binary_cmd, python_cmd)
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def check() -> tuple[int, str]:
+            err = io.StringIO()
+            with (
+                mock.patch.object(agent_wiring, "BORING_HOME", str(home)),
+                mock.patch.object(agent_wiring, "_REGISTRATION_FILES", (("claude-code", str(settings)),)),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err),
+            ):
+                return agent_wiring._report_duplicate_registrations(), err.getvalue()
+
+        rc, err = check()
+        assert rc != 0 and "hook_registered_twice" in err and "session-start" in err, err
+        (home / "drudge" / "target" / "release" / "drudge").unlink()
+        rc, err = check()
+        assert "hook_binary_missing agent=claude-code hook=session-start" in err, err
 
 
 def test_registration_check_flags_a_drudge_hook_whose_binary_is_missing():

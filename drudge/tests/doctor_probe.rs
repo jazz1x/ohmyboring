@@ -2212,6 +2212,8 @@ fn prompt_hooks(commands: &[&str]) -> String {
 
 const RECALL: &str = "python3 $W/boring/hooks/recall.py";
 const DRUDGE_RECALL: &str = "$W/boring/drudge/target/release/drudge hook recall";
+const DRUDGE_START: &str = "$W/boring/drudge/target/release/drudge hook session-start";
+const PYTHON_START: &str = "python3 $W/boring/agents/claude-code/session-start-recall.py";
 
 /// A checkout with the marker every one of ours carries and the four role scripts.
 fn checkout(v: V, name: &str) -> V {
@@ -2289,6 +2291,26 @@ fn registration_cases() -> Vec<V> {
             "reg-recall-and-rules-are-two-roles",
             &prompt_hooks(&[DRUDGE_RECALL, "$W/boring/drudge/target/release/drudge hook rules"]),
         )),
+        drudge_bin(with(
+            "reg-session-start-drudge-once",
+            &prompt_hooks(&[DRUDGE_START]),
+        )),
+        drudge_bin(with(
+            "reg-session-start-drudge-beside-the-old-python-hook",
+            &prompt_hooks(&[DRUDGE_START, PYTHON_START]),
+        )),
+        drudge_bin(with(
+            "reg-session-start-drudge-twice",
+            &prompt_hooks(&[DRUDGE_START, DRUDGE_START]),
+        )),
+        drudge_bin(with(
+            "reg-session-start-and-recall-are-two-roles",
+            &prompt_hooks(&[DRUDGE_START, DRUDGE_RECALL]),
+        )),
+        with(
+            "reg-session-start-drudge-binary-missing",
+            &prompt_hooks(&[DRUDGE_START]),
+        ),
         drudge_bin(with(
             "reg-drudge-under-tilde-twice",
             &prompt_hooks(&[

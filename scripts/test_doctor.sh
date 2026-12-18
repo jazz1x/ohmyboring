@@ -843,6 +843,26 @@ case "$(cat "$TMP/hooks-drudge-nobin.out")" in
     ;;
 esac
 
+# The SessionStart hook registered as `drudge hook session-start` with its binary gone is the same
+# red: it exits 127 at every session start, and only the registered binary names it.
+make_case "$TMP/hooks-start-nobin" yes
+cat >"$TMP/hooks-start-nobin/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"f=\$(mktemp); cat > \\"\$f\\"; nohup sh -c 'python3 ~/oh-my-boring/hooks/distill-session.py < \\"\$0\\"; rm -f \\"\$0\\"' \\"\$f\\" >/dev/null 2>&1 &"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 ~/oh-my-boring/hooks/recall.py"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"$TMP/hooks-start-nobin/hookbin/drudge hook session-start","async":true}]}]}}
+JSON
+if run_strict "$TMP/hooks-start-nobin" "$TMP/hooks-start-nobin.out"; then
+    cat "$TMP/hooks-start-nobin.out"
+    echo "FAIL: a registered session-start hook with no binary must fail strict doctor" >&2
+    exit 1
+fi
+case "$(cat "$TMP/hooks-start-nobin.out")" in
+  *"registered hook binary"*"missing or not executable"*) ;;
+  *)
+    cat "$TMP/hooks-start-nobin.out"
+    echo "FAIL: strict doctor did not name the missing session-start binary" >&2
+    exit 1
+    ;;
+esac
+
 make_case "$TMP/hooks-partial" yes
 cat >"$TMP/hooks-partial/home/.claude/settings.json" <<'JSON'
 {"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"f=$(mktemp); cat > \"$f\"; nohup sh -c 'python3 ~/oh-my-boring/hooks/distill-session.py < \"$0\"; rm -f \"$0\"' \"$f\" >/dev/null 2>&1 &"}]}]}}
