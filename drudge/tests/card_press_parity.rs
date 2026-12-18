@@ -3942,9 +3942,11 @@ fn a_full_disk_does_not_keep_the_notice_for_ever() {
 #[test]
 fn an_ended_claim_is_not_read_for_in_another_presss_heal() {
     let card = load_cards();
-    let reads = |with_file: bool| {
+    // 0: no claim of row 3 · 1: row 3's press failed and ended · 2: the same file without its
+    // `ended` line (a press that died half way)
+    let reads = |claim: u8| {
         let work = work_dir("ended-no-read");
-        if with_file {
+        if claim > 0 {
             let failed = run_side(
                 false,
                 &find_scene(&card, "engine refuses the consumption"),
@@ -3955,20 +3957,103 @@ fn an_ended_claim_is_not_read_for_in_another_presss_heal() {
             let at = own_dir(&work)
                 .join("claims")
                 .join(format!("press-{}-3", card.ts));
-            assert!(std::fs::read_to_string(&at).unwrap().contains("\"ended\""));
+            let text = std::fs::read_to_string(&at).unwrap();
+            assert!(text.contains("\"ended\""), "{text}");
+            if claim == 2 {
+                let kept = text
+                    .lines()
+                    .filter(|l| !l.contains("\"ended\""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                assert!(kept.len() < text.len());
+                std::fs::write(&at, kept).unwrap();
+            }
         }
         let mut s = find_scene(&card, "advice do");
         s.cards = Some(pending_card(&card, &[3]));
         let side = run_side(false, &s, &card, &work);
-        let n = asked(&side, "/slack/conversations.history");
+        // (the read carries a query string: `asked` matches whole paths only, and counted 0)
+        let n = side
+            .seen
+            .iter()
+            .filter(|r| r.1.starts_with("/slack/conversations.history"))
+            .count();
         let _ = std::fs::remove_dir_all(&work);
         n
     };
-    assert_eq!(
-        reads(true),
-        reads(false),
-        "a Slack read for a claim that had ended"
+    let (none, ended, dead) = (reads(0), reads(1), reads(2));
+    assert!(
+        dead > ended,
+        "the control reads no more than the ended one: none {none}, ended {ended}, dead {dead}"
     );
+    assert_eq!(ended, none, "a Slack read for a claim that had ended");
+}
+
+/// A press whose effect failed and whose failure row could not be drawn either leaves the row in
+/// progress on the card: its claim is not ended, so the next press draws the notice (and does not
+/// run), instead of the row staying "in progress" for good.
+#[test]
+fn a_failure_that_could_not_be_drawn_is_not_ended_and_the_next_press_draws_the_notice() {
+    let card = load_cards();
+    let work = work_dir("failed-undrawn");
+    let mut s = find_scene(&card, "engine refuses the consumption");
+    s.over.push((
+        "POST",
+        "/slack/chat.update",
+        Resp::Json(200, json!({"ok": false, "error": "boom"})),
+    ));
+    let first = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&first, "/consumption"), 1, "{}", first.stderr);
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let text = std::fs::read_to_string(&claim).unwrap();
+    assert!(
+        !text.contains("\"ended\""),
+        "ended after a failure nobody saw: {text}"
+    );
+    let next = run_side(
+        false,
+        &find_scene(&card, "engine refuses the consumption"),
+        &card,
+        &work,
+    );
+    assert_eq!(
+        asked(&next, "/consumption"),
+        0,
+        "ran before the notice: {}",
+        next.stderr
+    );
+    assert!(
+        plain_bodies(&next).contains("이미 처리됐을 수도"),
+        "no notice: {}",
+        next.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A press that finds a dead press while the card cannot be read still draws the notice, on the
+/// card the click carried, and does not run. It does not end silently.
+#[test]
+fn a_dead_press_is_told_even_when_the_card_cannot_be_read() {
+    let card = load_cards();
+    let work = work_dir("dead-unreadable");
+    kill_row_one_at(&card, &work, "effect");
+    let mut s = find_scene(&card, "advice do");
+    s.over.push((
+        "GET",
+        "/slack/conversations.history",
+        Resp::Json(200, json!({"ok": false, "error": "ratelimited"})),
+    ));
+    let meet = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&meet, "/consumption"), 0, "{}", meet.stderr);
+    assert!(
+        plain_bodies(&meet).contains("이미 처리됐을 수도"),
+        "ended without a word: {}",
+        meet.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// Probe 1 of the verification as a scene: a row whose press failed, then a press of another row

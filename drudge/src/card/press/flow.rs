@@ -1228,7 +1228,8 @@ impl Handler<'_> {
                     "press card_ts={} idx={} found a press that died half way — drawing its notice, not running",
                     press.key.card_ts, press.key.idx
                 ));
-                if self.push(&card, &[], Ok(saved.heal)).await {
+                // (the click's own card stands in where Slack's cannot be read, as everywhere else)
+                if self.push(&card, snapshot, Ok(saved.heal)).await {
                     claim.end();
                 }
                 return;
@@ -1272,9 +1273,11 @@ impl Handler<'_> {
         let settled =
             row_pressed(snapshot, &press, &self.lang, None, self.live.now).unwrap_or_default();
         claim.begin(&heal);
-        self.run_press(&press, snapshot, &mut claim, &settled).await;
-        if !claim.ran {
-            // ended without its effects (a refusal, a failure shown on the row): nothing pending
+        let drawn = self.run_press(&press, snapshot, &mut claim, &settled).await;
+        if !claim.ran && drawn {
+            // ended without its effects (a refusal, a failure shown on the row): nothing pending.
+            // A row that could not be drawn stays "in progress" on the card: the claim is not
+            // ended, so the next press finds it and draws the notice.
             claim.end();
         }
     }
@@ -1302,6 +1305,8 @@ impl Handler<'_> {
         }
     }
 
+    /// Returns whether the row on the card says where the press ended: `false` when a failure
+    /// could not be drawn over the 「진행 중」 row it left.
     #[allow(clippy::too_many_lines)] // the effect, then the row, in the one order
     async fn run_press(
         &mut self,
@@ -1309,7 +1314,7 @@ impl Handler<'_> {
         snapshot: &[J],
         claim: &mut Claim,
         settled_row: &[J],
-    ) {
+    ) -> bool {
         let key: &Key = &press.key;
         let card = Card {
             channel: &key.channel,
@@ -1331,10 +1336,12 @@ impl Handler<'_> {
         let list: Vec<Effect> = match effects(press, delegated.as_ref()) {
             Ok(list) => list,
             Err(why) => {
-                return self.log(&format!(
+                self.log(&format!(
                     "press card_ts={} idx={} {why}",
                     key.card_ts, key.idx
                 ));
+                // the 「진행 중」 row drawn above is not replaced by anything
+                return false;
             }
         };
         let mut results: Vec<RepairResult> = Vec::new();
@@ -1352,7 +1359,7 @@ impl Handler<'_> {
                     };
                     let shown =
                         row_progress(snapshot, key.idx, &Mark::Failed(reason.clone()), &self.lang);
-                    self.push(&card, snapshot, shown).await;
+                    let drawn = self.push(&card, snapshot, shown).await;
                     self.log(&format!(
                         "press card_ts={} idx={} effect={} failed — {} effect(s) skipped — {e}",
                         key.card_ts,
@@ -1361,7 +1368,7 @@ impl Handler<'_> {
                         total - i - 1
                     ));
                     self.failed("effect", &card, &reason).await;
-                    return;
+                    return drawn;
                 }
             }
         }
@@ -1404,19 +1411,20 @@ impl Handler<'_> {
             // The door committed the merge and rereads in the background; it settles this row
             // itself when the reread ends, so the row stays "in progress" until then.
             claim.settled();
-            return;
+            return true;
         }
         if let Some(Delegated::Failed(reason)) = &delegated {
             // The model could not answer: the 사건 line is out and no edge was written. No settled
             // line was written, so the owner can press again.
             let shown = row_progress(snapshot, key.idx, &Mark::Failed(reason.clone()), &self.lang);
-            self.push(&card, snapshot, shown).await;
+            let drawn = self.push(&card, snapshot, shown).await;
             self.failed("delegation", &card, reason).await;
-            return;
+            return drawn;
         }
         if self.push(&card, snapshot, shown_final).await {
             claim.settled();
         }
+        true
     }
 }
 
