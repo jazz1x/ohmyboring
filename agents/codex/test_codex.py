@@ -1054,29 +1054,6 @@ def test_acknowledgement_only_session_is_not_substantive():
 
 
 if __name__ == "__main__":
-    test_large_raw_parse_short_marks_retry()
-    test_large_raw_import_only_parse_short_marks_done()
-    test_small_raw_parse_short_marks_done()
-    test_success_passes_session_id_to_shared_core()
-    test_codex_distill_clamps_with_ingest_budget()
-    test_codex_distill_respects_zero_payload_clamp_override()
-    test_collect_scan_classifies_queue_marked_rollout_and_subagent()
-    test_codex_marked_respects_a_fresh_retry_marker()
-    test_collect_scan_excludes_dead_lettered_sessions_from_queue()
-    test_collect_scan_can_include_rollouts_without_subagents()
-    test_collect_scan_skips_unstable_recent_sessions()
-    test_collect_scan_reoffers_stale_pending_but_skips_fresh_pending()
-    test_collect_noop_run_logs_workflow_fields()
-    test_status_mode_reports_queue_worker_and_note_without_mutation()
-    test_newest_codex_note_includes_harvested_rollout()
-    test_status_strict_fails_when_host_worker_missing()
-    test_status_strict_fails_when_hermes_worker_failed()
-    test_status_strict_fails_on_stale_codex_markers()
-    test_scheduler_ownership_issues_matrix()
-    test_worker_readiness_issues_ignores_disabled_hermes()
-    test_collector_lock_blocks_concurrent_acquire_with_reason()
-    test_collector_lock_reclaims_stale_lock()
-    test_collect_run_skips_when_locked_by_another_instance()
-    test_recommended_plugins_block_is_noise()
-    test_acknowledgement_only_session_is_not_substantive()
-    print("ok - codex adapter")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "codex adapter")
