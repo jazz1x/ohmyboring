@@ -644,9 +644,10 @@ fn unmeasured(msg: &str) -> Outcome {
 }
 
 /// `recent-card-press-failures [--max N] [--hours H]`: the `card_press_failed` 사건 of the last
-/// hours, read the way `recent_resolution_failures` reads (the engine, else the spool). Exit 0 =
-/// none, 1 = some (the count and the window on the first line, then the newest `max` as
-/// stage · reason), 2 = the log could not be read.
+/// hours: from the engine when the sink reads it (a failed or oddly shaped answer is exit 2, never
+/// a fall-back to the spool), from the spool only when the sink is spool-only. Exit 0 = none,
+/// 1 = some (the count and the window on the first line, then the newest `max` as stage · reason),
+/// 2 = the log could not be read.
 pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>) -> Outcome {
     let hours = match hours {
         Some(h) => h,
@@ -674,14 +675,33 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
     if hours <= MAX_SINCE_HOURS {
         params.push(("since_hours", since.as_str()));
     }
-    let rows = match fetch_engine_events_query(env, &params, &mut out).await {
-        Ok(Some(rows)) => rows,
-        Ok(None) => match spool_events(env) {
+    let log = events::spool_path(env);
+    let mut note = "";
+    let rows = if events::sink_url(env).is_some() {
+        // The engine is the store. The spool holds rows only where a write to the engine failed, so
+        // reading it in place of a failed engine read would turn "cannot read" into "none".
+        match fetch_engine_events_query(env, &params, &mut out).await {
+            Ok(Some(rows)) => rows,
+            Ok(None) => {
+                let why = out
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("the reply had no entries list");
+                return unmeasured(&format!("engine read failed — {why}"));
+            }
+            Err(e) => return unmeasured(&format!("engine read failed — {e}")),
+        }
+    } else if std::path::Path::new(&log).exists() {
+        match spool_events(env) {
             Ok(rows) => rows,
-            // the engine's "DB read failed" is not the reason; the spool read is
             Err(e) => return unmeasured(&e),
-        },
-        Err(e) => return unmeasured(&e),
+        }
+    } else {
+        // spool-only and nothing was ever written: none, and the line says it is not a read
+        note = " (no log file yet)";
+        Vec::new()
     };
     // a row whose time cannot be read cannot be placed outside the window, so it counts (as d4 does)
     let failures: Vec<&Map<String, Value>> = rows
@@ -689,9 +709,8 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
         .filter(|e| e.get("event").and_then(Value::as_str) == Some(CARD_PRESS_FAILED))
         .filter(|e| parse_ts(&text_of(e, "ts")).is_none_or(|ts| ts >= cutoff))
         .collect();
-    let log = events::spool_path(env);
     out.stdout = format!(
-        "{} card press failure(s) in the last {hours}h log={log}\n",
+        "{} card press failure(s) in the last {hours}h{note} log={log}\n",
         failures.len()
     );
     if failures.is_empty() {
@@ -1064,6 +1083,86 @@ mod tests {
             out.stdout
                 .starts_with("0 card press failure(s) in the last 24h")
         );
+    }
+
+    /// `recent-card-press-failures` with the engine on (sink db) at `url`, and no spool at all.
+    fn press_engine(url: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir
+            .path()
+            .join("no-such.ndjson")
+            .to_string_lossy()
+            .into_owned();
+        let env = Env::from_pairs(&[
+            ("BORING_EVENT_SINK", "db"),
+            ("BORING_EVENT_SINK_URL", url),
+            ("BORING_EVENT_LOG", &log),
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(recent_card_press_failures(&env, 3, Some(24)))
+    }
+
+    /// An engine on a loopback port that answers one request with `body` (HTTP 200).
+    fn engine_answering(body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_dead_engine_is_rc2_not_a_zero_read_from_a_missing_spool() {
+        let out = press_engine("http://127.0.0.1:1/events");
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.contains("engine read failed"), "{}", out.stderr);
+    }
+
+    #[test]
+    fn an_engine_answer_of_the_wrong_shape_is_rc2() {
+        for body in ["not json", r#"{"rows": []}"#, "[]"] {
+            let out = press_engine(&engine_answering(body));
+            assert_eq!(out.exit, 2, "{body}: {}", out.stdout);
+            assert_eq!(out.stdout, "", "{body}");
+            assert!(
+                out.stderr.contains("engine read failed"),
+                "{body}: {}",
+                out.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_answer_with_no_failure_is_rc0() {
+        let out = press_engine(&engine_answering(r#"{"entries": []}"#));
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert!(
+            out.stdout
+                .starts_with("0 card press failure(s) in the last 24h")
+        );
+    }
+
+    #[test]
+    fn in_spool_mode_a_missing_log_is_none_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("no-such.ndjson");
+        let out = press_at(&log.to_string_lossy(), 24, 3);
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("(no log file yet)"), "{}", out.stdout);
     }
 
     #[test]

@@ -349,12 +349,15 @@ make_case_repo() {
 run_strict() {
     case_dir="$1"
     out="$2"
+    # The engine reads of (d4c) need an engine that answers: the stub (an empty entries list for any
+    # query) stands in, so a strict pass is not red for a dead engine. Scenes of their own override it.
     # BORING_HERMES_HOME points at a dir with no cron/jobs.json: the card check's 모름 warn must
     # not read the developer's real ~/.hermes morning-card record into a strict verdict.
     HOME="$case_dir/home" \
     DOCTOR_FAKE_LOOPING="${DOCTOR_FAKE_LOOPING:-}" \
     BORING_HOME="$case_dir/boring" \
     BORING_URL="http://127.0.0.1:7700" \
+    BORING_EVENT_SINK_URL="${BORING_EVENT_SINK_URL:-http://127.0.0.1:$INGEST_STUB_PORT/events}" \
     BORING_EVENT_LOG="$case_dir/home/.cache/oh-my-boring/events.ndjson" \
     BORING_READINESS_NOTE_MAX_HOURS="${BORING_READINESS_NOTE_MAX_HOURS:-48}" \
     BORING_HERMES_HOME="${DOCTOR_TEST_HERMES_HOME:-$case_dir/hermes.absent}" \

@@ -27,8 +27,11 @@ row() {  # row <event> <hours ago> <stage> <reason>
 }
 
 # scene <label> <want-mark ✗|✓> <want-text>   (the spool at $log is the caller's)
+sink_mode=spool   # the spool is read only when the sink is spool-only; a scene on the engine says so
+sink_url=""
 scene() {
     out="$(env HOME="$tmp/home" BORING_HOME="$tmp/boring" BORING_EVENT_LOG="$log" \
+        DOCTOR_EVENT_SINK_MODE="$sink_mode" BORING_EVENT_SINK_URL="$sink_url" \
         BORING_SKIP_LEDGER_PROBE=1 BORING_SKIP_CONFIG_PROBE=1 BORING_HERMES_HOME="$tmp/hermes" \
         sh "$DOCTOR" 2>&1 || true)"
     line="$(printf '%s\n' "$out" | grep -e '^✓ .*card press' -e '^✗ .*card press' | head -1)"
@@ -56,5 +59,32 @@ rm -f "$log"
 mkdir "$log"  # exists, and cannot be read as a file
 scene "✗" "cannot measure card press failures — drudge events recent-card-press-failures exited 2: [events] cannot read" \
     "unreadable spool = red with the reason on the line"
+
+# Spool-only and no log file: nothing was ever written, so none — and the line says which it is.
+rm -rf "$log"
+scene "✓" "0 card press failure(s) in the last 24h" "spool-only, no log file yet = none"
+case "$out" in
+    *"(no log file yet)"*) echo "ok - green output is not hidden: the no-log note is shown" ;;
+    *) echo "FAIL: green output hid the no-log note"; fails=$((fails + 1)) ;;
+esac
+
+# The engine is the sink (the production default). A dead or wrong-shaped engine is not "no failures",
+# and the spool is not read in its place — here there is none, which is exactly the lie to refuse.
+sink_mode=""
+sink_url="http://127.0.0.1:1/events"
+scene "✗" "cannot measure card press failures — drudge events recent-card-press-failures exited 2: [events] engine read failed" \
+    "engine down = red, not 0 from a missing spool"
+
+. "$ROOT/scripts/lib/stub_port.sh"
+python3 "$ROOT/scripts/lib/events_stub.py" wrong "$tmp/stub.port" &
+srv=$!
+trap 'kill "$srv" 2>/dev/null; rm -rf "$tmp"' EXIT
+if port="$(await_stub_port "$tmp/stub.port")"; then
+    sink_url="http://127.0.0.1:$port/events"
+    scene "✗" "cannot measure card press failures — drudge events recent-card-press-failures exited 2: [events] engine read failed" \
+        "engine answers JSON with no entries = red, not 0"
+else
+    echo "FAIL: engine answers JSON with no entries — stub did not come up"; fails=$((fails + 1))
+fi
 
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi

@@ -859,9 +859,10 @@ else
             if [ -z "$press_head" ]; then
                 bad "cannot measure card press failures — drudge events recent-card-press-failures exited $press_rc with no count line: $(printf '%s' "$press_out" | head -n 1)"; failed_resolution=1
             elif [ "$press_rc" = 0 ]; then
+                echo "$press_out"
                 ok "$press_head"
             else
-                printf '%s\n' "$press_out" | grep '^  stage='
+                echo "$press_out"
                 bad "$press_head — a card button press failed, inspect make events (card_press_failed) before briefing"; failed_resolution=1
             fi
             ;;
