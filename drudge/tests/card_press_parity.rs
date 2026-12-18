@@ -4033,6 +4033,112 @@ fn a_failure_that_could_not_be_drawn_is_not_ended_and_the_next_press_draws_the_n
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// How many times a press wrote a row of this event (`/events` posts whose body names it).
+fn wrote_event(side: &Side, event: &str) -> usize {
+    side.seen
+        .iter()
+        .filter(|r| r.0 == "POST" && r.1 == "/events" && r.3.contains(event))
+        .count()
+}
+
+/// A press whose first effect was applied and whose second failed (an advice press writes its
+/// `card_verdict` row, then the consumption) does not end its claim: the effect that ran must not
+/// run again. The next press draws the notice and runs no effect.
+#[test]
+fn a_press_that_failed_after_an_effect_ran_is_not_ended_and_the_next_press_draws_the_notice() {
+    let card = load_cards();
+    let work = work_dir("failed-partial");
+    let mut s = find_scene(&card, "advice do");
+    s.over.push((
+        "POST",
+        "/consumption",
+        Resp::Json(500, json!({"detail": "down"})),
+    ));
+    let first = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&first, "/consumption"), 1, "{}", first.stderr);
+    assert_eq!(wrote_event(&first, "card_verdict"), 1, "{}", first.stderr);
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-1", card.ts));
+    let text = std::fs::read_to_string(&claim).unwrap();
+    assert!(
+        !text.contains("\"ended\""),
+        "ended after an effect had run: {text}"
+    );
+    let next = run_side(false, &find_scene(&card, "advice do"), &card, &work);
+    assert_eq!(
+        asked(&next, "/consumption"),
+        0,
+        "ran again: {}",
+        next.stderr
+    );
+    assert_eq!(
+        wrote_event(&next, "card_verdict"),
+        0,
+        "the effect that ran was written twice: {}",
+        next.stderr
+    );
+    assert!(
+        plain_bodies(&next).contains("이미 처리됐을 수도"),
+        "no notice: {}",
+        next.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The control: the first effect fails, nothing was applied, so the claim ends and the next press
+/// runs the effects again.
+#[test]
+fn a_press_whose_first_effect_failed_is_ended_and_the_next_press_runs_again() {
+    let card = load_cards();
+    let work = work_dir("failed-first");
+    let s = find_scene(&card, "engine refuses the consumption");
+    let first = run_side(false, &s, &card, &work);
+    assert_eq!(asked(&first, "/consumption"), 1, "{}", first.stderr);
+    let claim = own_dir(&work)
+        .join("claims")
+        .join(format!("press-{}-3", card.ts));
+    let text = std::fs::read_to_string(&claim).unwrap();
+    assert!(text.contains("\"ended\""), "not ended: {text}");
+    let next = run_side(false, &s, &card, &work);
+    assert_eq!(
+        asked(&next, "/consumption"),
+        1,
+        "did not run again: {}",
+        next.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A delegate press whose model could not answer, and whose failure row could not be drawn, is not
+/// ended either: the row stays "in progress", the next press draws the notice.
+#[test]
+fn a_delegation_failure_that_could_not_be_drawn_is_not_ended() {
+    let card = load_cards();
+    let work = work_dir("delegation-undrawn");
+    let mut s = find_scene(&card, "delegate, model agrees");
+    s.events.clear(); // no 제안 사건: the delegation fails
+    s.over.push((
+        "POST",
+        "/slack/chat.update",
+        Resp::Json(200, json!({"ok": false, "error": "boom"})),
+    ));
+    let first = run_side(false, &s, &card, &work);
+    assert!(!failed_events(&first).is_empty(), "{}", first.stderr);
+    let claims = own_dir(&work).join("claims");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&claims).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        seen += 1;
+        assert!(
+            !text.contains("\"ended\""),
+            "ended after a failure nobody saw: {text}"
+        );
+    }
+    assert_eq!(seen, 1, "one claim expected in {claims:?}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// A press that finds a dead press while the card cannot be read still draws the notice, on the
 /// card the click carried, and does not run. It does not end silently.
 #[test]

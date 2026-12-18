@@ -439,6 +439,26 @@ struct Card<'a> {
     idx: i64,
 }
 
+/// How a press that did not settle its row leaves the claim; `press` folds it in one place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    /// The row on the card says where the press ended and no effect was applied (a refusal, a
+    /// failure shown on the row, or a press that settled): nothing is pending, the claim ends.
+    Closed,
+    /// A failure that could not be drawn: the row is still "in progress" on the card, so the claim
+    /// stays open and the next press draws the notice.
+    Undrawn,
+    /// An effect had been applied when a later one failed: running the list again would apply it
+    /// twice, so the claim stays open and the next press draws the notice and runs nothing.
+    PartlyApplied,
+}
+
+impl Ending {
+    const fn of_drawn(drawn: bool) -> Self {
+        if drawn { Self::Closed } else { Self::Undrawn }
+    }
+}
+
 struct Handler<'a> {
     env: &'a Env,
     live: Live<'a>,
@@ -1273,11 +1293,12 @@ impl Handler<'_> {
         let settled =
             row_pressed(snapshot, &press, &self.lang, None, self.live.now).unwrap_or_default();
         claim.begin(&heal);
-        let drawn = self.run_press(&press, snapshot, &mut claim, &settled).await;
-        if !claim.ran && drawn {
-            // ended without its effects (a refusal, a failure shown on the row): nothing pending.
-            // A row that could not be drawn stays "in progress" on the card: the claim is not
-            // ended, so the next press finds it and draws the notice.
+        let ending = self.run_press(&press, snapshot, &mut claim, &settled).await;
+        if !claim.ran && ending == Ending::Closed {
+            // ended without its effects (a refusal, a failure on the first effect shown on the
+            // row): nothing pending. A row that could not be drawn stays "in progress" on the
+            // card, and a press that failed after an effect ran has nothing safe to run again:
+            // the claim is not ended, so the next press finds it and draws the notice.
             claim.end();
         }
     }
@@ -1305,8 +1326,8 @@ impl Handler<'_> {
         }
     }
 
-    /// Returns whether the row on the card says where the press ended: `false` when a failure
-    /// could not be drawn over the 「진행 중」 row it left.
+    /// Returns how the press left its claim (see `Ending`): `Undrawn` when a failure could not be
+    /// drawn over the 「진행 중」 row it left, `PartlyApplied` when an effect ran before the failure.
     #[allow(clippy::too_many_lines)] // the effect, then the row, in the one order
     async fn run_press(
         &mut self,
@@ -1314,7 +1335,7 @@ impl Handler<'_> {
         snapshot: &[J],
         claim: &mut Claim,
         settled_row: &[J],
-    ) -> bool {
+    ) -> Ending {
         let key: &Key = &press.key;
         let card = Card {
             channel: &key.channel,
@@ -1341,7 +1362,7 @@ impl Handler<'_> {
                     key.card_ts, key.idx
                 ));
                 // the 「진행 중」 row drawn above is not replaced by anything
-                return false;
+                return Ending::Undrawn;
             }
         };
         let mut results: Vec<RepairResult> = Vec::new();
@@ -1368,7 +1389,12 @@ impl Handler<'_> {
                         total - i - 1
                     ));
                     self.failed("effect", &card, &reason).await;
-                    return drawn;
+                    // an earlier effect already ran: the claim stays open, drawn or not
+                    return if i > 0 {
+                        Ending::PartlyApplied
+                    } else {
+                        Ending::of_drawn(drawn)
+                    };
                 }
             }
         }
@@ -1411,7 +1437,7 @@ impl Handler<'_> {
             // The door committed the merge and rereads in the background; it settles this row
             // itself when the reread ends, so the row stays "in progress" until then.
             claim.settled();
-            return true;
+            return Ending::Closed;
         }
         if let Some(Delegated::Failed(reason)) = &delegated {
             // The model could not answer: the 사건 line is out and no edge was written. No settled
@@ -1419,12 +1445,12 @@ impl Handler<'_> {
             let shown = row_progress(snapshot, key.idx, &Mark::Failed(reason.clone()), &self.lang);
             let drawn = self.push(&card, snapshot, shown).await;
             self.failed("delegation", &card, reason).await;
-            return drawn;
+            return Ending::of_drawn(drawn);
         }
         if self.push(&card, snapshot, shown_final).await {
             claim.settled();
         }
-        true
+        Ending::Closed
     }
 }
 
