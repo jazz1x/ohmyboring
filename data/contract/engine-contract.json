@@ -76,6 +76,7 @@
     "GET /claim-priors",
     "GET /claim-source",
     "GET /claim-sources",
+    "GET /closed-claims",
     "GET /events",
     "GET /health",
     "GET /mcp",
@@ -114,6 +115,7 @@
     "POST /stalled",
     "POST /status",
     "POST /sync",
+    "POST /uptake-edges",
     "POST /weekly"
   ],
   "mcp_tools": {

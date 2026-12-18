@@ -27,6 +27,9 @@ from datetime import datetime
 from math import ceil
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agents", "shared"))
+# `events.py --verdict-spool-loss` loads this file by path (spec_from_file_location), where the
+# script's own folder is not on sys.path and `engine_read` sits beside it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import distill_core  # noqa: E402
 import engine_read  # noqa: E402

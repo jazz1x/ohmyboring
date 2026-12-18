@@ -1,5 +1,5 @@
 //! C-PORT-NODB1: the reads three hand-run measurement scripts (`secretary_daily.py`,
-//! `uptake-by-note.py`, `uptake-verdict.py --source db`) used to make with `docker exec psql`.
+//! `uptake-by-note.py`, `uptake-verdict.py --source paged`, once `--source db`) used to make with `docker exec psql`.
 //! Each is the SQL that script ran, once per backend: pg as written there, `backend=surreal` out
 //! of the `claim_row` / `edge` / `document` rows. Read-only; plain rows come back and the
 //! scripts do the counting.
