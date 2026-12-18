@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Changed
 
+- **손으로 돌리는 측정 스크립트 셋이 `docker exec psql` 대신 엔진을 읽는다 (C-PORT-NODB1)** — `secretary_daily.py`(닫힘 claim) · `uptake-by-note.py`(주입 이벤트·`handed`/`supersedes` 간선) · `uptake-verdict.py --source paged`(옛 `--source db`)가 엔진의 읽기 전용 `GET /closed-claims` · `POST /uptake-edges` · `GET /events?before_id=` 를 부른다(pg·Surreal 양쪽). `before_id` 는 1000행 쪽 한도를 넘겨 창 전체를 걷는 커서. 스크립트의 `pg_path_refusal` 거부도 없앴다 — 이제 pg 를 직접 읽지 않는다.
 - **카드 크론 넷이 Rust 카드 입구(`run-*.sh` → `drudge card run`)를 부른다 (C-PORT-S9-6)** — 기본 크론(`morning-card` · `weekly-card`)의 `script` 와 설치기가 `~/.hermes/scripts` 로 복사하는 목록이 `.py` 에서 `.sh` 로. 설치기는 `.sh` 입구의 import 를 읽지 않는다. 옛 `run-*.py` 는 되돌리기용으로 남긴다. 배달은 S9 날.
 
 ### Fixed

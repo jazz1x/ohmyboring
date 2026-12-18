@@ -199,6 +199,9 @@ impl SurrealClient {
                 now_micros()? - i64::from(hours) * 3_600_000_000
             ));
         }
+        if let Some(before) = f.before_id {
+            conds.push(format!("pid < {before}"));
+        }
         let sql = format!(
             "SELECT pid, observed_us, time_unix_nano, severity_text, severity_number, service_name,
                     component, event_name, status, trace_id, span_id, run_id, session_id, workflow,

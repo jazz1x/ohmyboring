@@ -1738,6 +1738,8 @@ pub(crate) struct EventLogReq {
     pub(crate) workflow: Option<String>,
     #[serde(default)]
     pub(crate) since_hours: Option<i32>,
+    #[serde(default)]
+    pub(crate) before_id: Option<i64>,
 }
 
 fn default_event_log_limit() -> i64 {
@@ -2062,6 +2064,8 @@ fn route_table(state: AppState) -> axum::Router {
             "/otel-events",
             get(http::handle_events).post(http::handle_event_ingest),
         )
+        .route("/closed-claims", get(http::handle_closed_claims))
+        .route("/uptake-edges", post(http::handle_uptake_edges))
         .route("/sync", post(http::handle_sync))
         .route("/compact", post(http::handle_compact))
         .route("/mcp", get(mcp::handle_mcp_get).post(mcp::handle_mcp))
