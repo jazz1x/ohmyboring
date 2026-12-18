@@ -1164,24 +1164,6 @@ def comment_modal(metadata: str, *, lang: str) -> dict:
     }
 
 
-def merged_outcome(done: RepairDone, *, lang: str) -> Done:
-    strings = card_i18n.STRINGS[lang]
-    text = strings["progress_merged"].format(
-        deleted=done.deleted_rows, reread=done.reread_notes
-    ) + _owner_held_suffix(done.owner_held, strings)
-    return Done(text=text)
-
-
-def merge_unanswered_outcome(reason: str, *, lang: str) -> Done:
-    """The row mark when the engine gave the door no answer to a merge: no counts — the rows may
-    already be gone, so 0 would be a lie (the same mark `RepairUnanswered` shows)."""
-    return Done(text=card_i18n.STRINGS[lang]["repair_verdict_unanswered"].format(reason=reason))
-
-
-def reread_failed_outcome(error: object, *, lang: str) -> Failed:
-    return Failed(reason=card_i18n.STRINGS[lang]["reread_failed_reason"].format(error=error))
-
-
 def _project_groups(proposals: list[Proposal]) -> list[tuple[str, list[int]]]:
     """proposals grouped by `.project`, each project's rows kept together in display order —
     in first-seen order, so a priority (아직) pick from project B ahead of project A's own

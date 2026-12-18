@@ -4,7 +4,12 @@ name: db-tests
 # PR 의 CI(ci.yml)는 `cargo test` 를 --ignored 없이 돌리므로 이 시험들은 어느 PR 에서도 돌지 않았다.
 # PR 에서 돌리기엔 surreal 을 띄워야 하고 시험 수가 많아서(숫자는 PR 본문) 정기 실행으로 뗐다.
 #
-# pull_request 트리거는 이 파일을 고치는 PR 에만 걸린다(paths) — 설정을 고치면 그 PR 에서 한 번 돌려 본다.
+# pull_request 트리거는 이 시험들이 깨질 수 있는 파일을 고치는 PR 에 걸린다(paths): 이 파일, 엔진 저장소
+# (drudge/src/store.rs · store/**), 서빙(drudge/src/serve/**), 시험(drudge/tests/**), drudge/Cargo.toml · drudge/Cargo.lock.
+# schedule 은 기본 브랜치에서만 돌아서, 트렁크(feat/migration-python)에 머무는 동안에는 이 PR 실행이 유일한 실행이다 —
+# 엔진 저장소 변경이 이 시험들 없이 머지되지 않게 하려는 것이다. (이 밖의 drudge/src 변경은 ci.yml 의 rust-gate 가 본다.)
+# 아래 명령은 lib·bins·tests/ 전부를 `--ignored` 로 돌린다 — events_walk_tests(src/serve, lib)·tests/measure_reads.rs(3)·
+# tests/surreal_reads.rs(6)는 --skip 목록에 없어 실행된다.
 #
 # 빨강이 어디에 남는가: Actions 탭의 이 워크플로 실행이 실패로 남고(`gh run list --workflow db-tests.yml`),
 # GitHub 은 정기(schedule) 실행의 실패를 이 파일의 cron 줄을 마지막으로 고친 사람에게 알린다.
@@ -16,6 +21,12 @@ on:
   pull_request:
     paths:
       - ".github/workflows/db-tests.yml"
+      - "drudge/src/store.rs"
+      - "drudge/src/store/**"
+      - "drudge/src/serve/**"
+      - "drudge/tests/**"
+      - "drudge/Cargo.toml"
+      - "drudge/Cargo.lock"
 
 permissions:
   contents: read
