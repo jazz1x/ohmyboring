@@ -38,13 +38,13 @@ DEFAULT_HERMES_CRON_JOBS = {
     "morning-card": {
         "enabled": True,
         "schedule": "0 8 * * *",
-        "script": "run-morning-card.py",
+        "script": "run-morning-card.sh",
         "deliver": "local",
     },
     "weekly-card": {
         "enabled": True,
         "schedule": "0 9 * * 1",
-        "script": "run-weekly-card.py",
+        "script": "run-weekly-card.sh",
         "deliver": "local",
     },
     "weekly-briefing": {

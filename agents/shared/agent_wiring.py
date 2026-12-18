@@ -744,10 +744,10 @@ _HERMES_ENTRY_SCRIPT_NAMES = (
     "weekly-briefing.py",
     "codex-collect-sessions.py",
     "ingest-worker.py",
-    "run-morning-card.py",
-    "run-weekly-card.py",
-    "run-repair-judge.py",
-    "run-advice-write.py",
+    "run-morning-card.sh",
+    "run-weekly-card.sh",
+    "run-repair-judge.sh",
+    "run-advice-write.sh",
 )
 
 #: Entries with an installer of their own further down. Copying them here as well would run
@@ -833,6 +833,9 @@ def _hermes_briefing_sources(boring_home: str | None = None) -> tuple[Path, ...]
         src_dir / name for name in _HERMES_ENTRY_SCRIPT_NAMES if name not in _HERMES_SEPARATELY_INSTALLED
     ]
     for entry in entries:
+        # The card entries are shell (`exec drudge card run <name>`): they import nothing.
+        if entry.suffix != ".py":
+            continue
         for dep in sorted(_local_module_deps(entry, (shared_dir,))):
             if dep not in sources and dep.name not in _HERMES_SEPARATELY_INSTALLED:
                 sources.append(dep)

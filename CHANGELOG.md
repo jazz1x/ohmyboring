@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+### Changed
+
+- **카드 크론 넷이 Rust 카드 입구(`run-*.sh` → `drudge card run`)를 부른다 (C-PORT-S9-6)** — 기본 크론(`morning-card` · `weekly-card`)의 `script` 와 설치기가 `~/.hermes/scripts` 로 복사하는 목록이 `.py` 에서 `.sh` 로. 설치기는 `.sh` 입구의 import 를 읽지 않는다. 옛 `run-*.py` 는 되돌리기용으로 남긴다. 배달은 S9 날.
+
 ### Fixed
 
 - **해석 품질 점검(doctor d4)도 엔진을 못 읽으면 0건 초록이 아니라 못 잼 빨강 (C-DOCTOR-D4)** — `drudge events recent-resolution-failures` 는 엔진이 죽었거나 JSON 이 아니거나 `entries` 가 없으면 스풀로 갈아타 0건·종료 0 을 냈다(d4c 는 #600 에서 이미 고침). 이제 d4c 와 같은 읽기 함수(`read_log_strict`) 하나를 함께 쓴다: 엔진 읽기 실패·모양 틀림은 종료 2 와 이유 한 줄, 스풀은 스풀 전용일 때만, 그 경로에 파일이 없으면 종료 2(경로 포함)·빈 파일은 종료 0. doctor 는 종료 2 를 「cannot measure recent resolution quality failures」 빨강으로 접는다(종료 0 출력은 숨기지 않음, 그대로).

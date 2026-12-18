@@ -274,13 +274,13 @@ def test_default_hermes_cron_jobs_hand_the_cards_to_hermes():
     assert jobs["morning-card"] == {
         "enabled": True,
         "schedule": "0 8 * * *",
-        "script": "run-morning-card.py",
+        "script": "run-morning-card.sh",
         "deliver": "local",
     }
     assert jobs["weekly-card"] == {
         "enabled": True,
         "schedule": "0 9 * * 1",
-        "script": "run-weekly-card.py",
+        "script": "run-weekly-card.sh",
         "deliver": "local",
     }
     assert jobs["weekly-briefing"]["enabled"] is False

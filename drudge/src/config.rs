@@ -38,8 +38,8 @@ const COLLECT_FIELDS: &[&str] = &[
     "retry_ttl_seconds",
 ];
 const DEFAULT_HERMES_CRON_JOBS: &str = r#"{
-  "morning-card": {"enabled": true, "schedule": "0 8 * * *", "script": "run-morning-card.py", "deliver": "local"},
-  "weekly-card": {"enabled": true, "schedule": "0 9 * * 1", "script": "run-weekly-card.py", "deliver": "local"},
+  "morning-card": {"enabled": true, "schedule": "0 8 * * *", "script": "run-morning-card.sh", "deliver": "local"},
+  "weekly-card": {"enabled": true, "schedule": "0 9 * * 1", "script": "run-weekly-card.sh", "deliver": "local"},
   "weekly-briefing": {"enabled": false, "schedule": "0 9 * * 1", "script": "weekly-briefing.py"}
 }"#;
 const DEFAULT_EMBED_MODEL: &str = "bge-m3";
