@@ -442,8 +442,9 @@ struct Card<'a> {
 /// How a press that did not settle its row leaves the claim; `press` folds it in one place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ending {
-    /// The row on the card says where the press ended and no effect was applied (a refusal, a
-    /// failure shown on the row, or a press that settled): nothing is pending, the claim ends.
+    /// The row on the card says where the press ended (a refusal, a first effect that failed, a
+    /// failed delegation whose 사건 line is written, or a press that settled): the claim ends and
+    /// the next press may run the list again.
     Closed,
     /// A failure that could not be drawn: the row is still "in progress" on the card, so the claim
     /// stays open and the next press draws the notice.
