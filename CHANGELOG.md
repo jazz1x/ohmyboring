@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+### Fixed
+
+- **해석 품질 점검(doctor d4)도 엔진을 못 읽으면 0건 초록이 아니라 못 잼 빨강 (C-DOCTOR-D4)** — `drudge events recent-resolution-failures` 는 엔진이 죽었거나 JSON 이 아니거나 `entries` 가 없으면 스풀로 갈아타 0건·종료 0 을 냈다(d4c 는 #600 에서 이미 고침). 이제 d4c 와 같은 읽기 함수(`read_log_strict`) 하나를 함께 쓴다: 엔진 읽기 실패·모양 틀림은 종료 2 와 이유 한 줄, 스풀은 스풀 전용일 때만, 그 경로에 파일이 없으면 종료 2(경로 포함)·빈 파일은 종료 0. doctor 는 종료 2 를 「cannot measure recent resolution quality failures」 빨강으로 접는다(종료 0 출력은 숨기지 않음, 그대로).
+
 ### Added
 
 - **카드 버튼 누름이 실패하면 doctor 가 빨간 줄로 알린다 (C-PORT-S10-3)** — 누름이 실패하면 `card_press_failed` 사건 하나만 남고 읽는 곳이 없던 것. `drudge events recent-card-press-failures [--max N] [--hours H]` 가 엔진(없으면 스풀)에서 최근 창의 그 사건을 읽어 첫 줄에 건수와 창(`2 card press failure(s) in the last 24h`), 이어 줄마다 stage·reason 을 찍는다. 종료 코드는 0 없음 · 1 있음 · 2 못 잼(스풀을 못 읽음, 창이 1시간 미만). doctor (d4c) 가 이를 24h 창으로 불러 있음·못 잼을 빨강으로, 없음을 초록으로 낸다. 배달은 S10 날.

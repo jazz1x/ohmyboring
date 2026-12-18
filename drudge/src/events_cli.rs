@@ -539,7 +539,8 @@ fn is_unfinished(event: &Map<String, Value>) -> bool {
         .is_some_and(|r| UNFINISHED_REASONS.contains(&r))
 }
 
-/// `--recent-resolution-failures [--max N] [--hours H]`.
+/// `--recent-resolution-failures [--max N] [--hours H]`: exit 0 = none, 1 = some, 2 = the log could
+/// not be read (engine down or wrong shape; spool-only with no file) — never a 0 read from nothing.
 pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>) -> Outcome {
     let hours = match hours {
         Some(h) => h,
@@ -557,13 +558,11 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
         return crash(&e);
     }
     let mut out = Outcome::default();
-    let rows = match fetch_engine_events(env, 1000, "distill_resolution", &mut out).await {
-        Ok(Some(rows)) => rows,
-        Ok(None) => match spool_events(env) {
-            Ok(rows) => rows,
-            Err(e) => return crash(&e),
-        },
-        Err(e) => return crash(&e),
+    let limit = READ_LIMIT.to_string();
+    let params = [("limit", limit.as_str()), ("event", "distill_resolution")];
+    let rows = match read_log_strict(env, &params, &mut out).await {
+        Ok(rows) => rows,
+        Err(why) => return unmeasured(&why),
     };
     let mut latest: Vec<((String, String), usize)> = Vec::new();
     let mut anonymous: Vec<usize> = Vec::new();
@@ -643,6 +642,39 @@ fn unmeasured(msg: &str) -> Outcome {
     }
 }
 
+/// The rows a doctor check reads, with no fall-back that turns "cannot read" into "none": from the
+/// engine when the sink has one (a failed or oddly shaped answer is `Err`), from the spool only when
+/// the sink is spool-only (a path with no file is `Err`; an empty file is no rows). Shared by d4 and d4c.
+async fn read_log_strict(
+    env: &Env,
+    params: &[(&str, &str)],
+    out: &mut Outcome,
+) -> Result<Vec<Map<String, Value>>, String> {
+    let log = events::spool_path(env);
+    if events::sink_url(env).is_some() {
+        // The engine is the store. The spool holds rows only where a write to the engine failed, so
+        // reading it in place of a failed engine read would turn "cannot read" into "none".
+        match fetch_engine_events_query(env, params, out).await {
+            Ok(Some(rows)) => Ok(rows),
+            Ok(None) => {
+                let why = out
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("the reply had no entries list");
+                Err(format!("engine read failed — {why}"))
+            }
+            Err(e) => Err(format!("engine read failed — {e}")),
+        }
+    } else if std::path::Path::new(&log).exists() {
+        spool_events(env)
+    } else {
+        // A path with no file cannot be told from a path with a letter wrong; an empty file is "none".
+        Err(format!("cannot measure — no log file at {log}"))
+    }
+}
+
 /// `recent-card-press-failures [--max N] [--hours H]`: the `card_press_failed` 사건 of the last
 /// hours: from the engine when the sink reads it (a failed or oddly shaped answer is exit 2, never
 /// a fall-back to the spool), from the spool only when the sink is spool-only. Exit 0 = none,
@@ -676,30 +708,9 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
         params.push(("since_hours", since.as_str()));
     }
     let log = events::spool_path(env);
-    let rows = if events::sink_url(env).is_some() {
-        // The engine is the store. The spool holds rows only where a write to the engine failed, so
-        // reading it in place of a failed engine read would turn "cannot read" into "none".
-        match fetch_engine_events_query(env, &params, &mut out).await {
-            Ok(Some(rows)) => rows,
-            Ok(None) => {
-                let why = out
-                    .stderr
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("the reply had no entries list");
-                return unmeasured(&format!("engine read failed — {why}"));
-            }
-            Err(e) => return unmeasured(&format!("engine read failed — {e}")),
-        }
-    } else if std::path::Path::new(&log).exists() {
-        match spool_events(env) {
-            Ok(rows) => rows,
-            Err(e) => return unmeasured(&e),
-        }
-    } else {
-        // A path with no file cannot be told from a path with a letter wrong; an empty file is "none".
-        return unmeasured(&format!("cannot measure — no log file at {log}"));
+    let rows = match read_log_strict(env, &params, &mut out).await {
+        Ok(rows) => rows,
+        Err(why) => return unmeasured(&why),
     };
     // a row whose time cannot be read cannot be placed outside the window, so it counts (as d4 does)
     let failures: Vec<&Map<String, Value>> = rows
@@ -1152,6 +1163,84 @@ mod tests {
             out.stdout
                 .starts_with("0 card press failure(s) in the last 24h")
         );
+    }
+
+    /// `recent-resolution-failures` with the engine on (sink db) at `url`, and no spool at all.
+    fn d4_engine(url: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir
+            .path()
+            .join("no-such.ndjson")
+            .to_string_lossy()
+            .into_owned();
+        d4_env(&[
+            ("BORING_EVENT_SINK", "db"),
+            ("BORING_EVENT_SINK_URL", url),
+            ("BORING_EVENT_LOG", &log),
+        ])
+    }
+
+    fn d4_env(pairs: &[(&str, &str)]) -> Outcome {
+        let env = Env::from_pairs(pairs);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(recent_resolution_failures(&env, 3, Some(24)))
+    }
+
+    #[test]
+    fn d4_a_dead_engine_is_rc2_not_a_zero_read_from_a_missing_spool() {
+        let out = d4_engine("http://127.0.0.1:1/events");
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.contains("engine read failed"), "{}", out.stderr);
+    }
+
+    #[test]
+    fn d4_an_engine_answer_of_the_wrong_shape_is_rc2() {
+        for body in ["not json", r#"{"rows": []}"#, "[]"] {
+            let out = d4_engine(&engine_answering(body));
+            assert_eq!(out.exit, 2, "{body}: {}", out.stdout);
+            assert_eq!(out.stdout, "", "{body}");
+            assert!(
+                out.stderr.contains("engine read failed"),
+                "{body}: {}",
+                out.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn d4_an_engine_answer_with_no_rows_is_rc0() {
+        let out = d4_engine(&engine_answering(r#"{"entries": []}"#));
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert!(
+            out.stdout
+                .starts_with("resolution_quality recent_failures=0"),
+            "{}",
+            out.stdout
+        );
+    }
+
+    #[test]
+    fn d4_in_spool_mode_a_missing_log_is_rc2_with_its_path_and_an_empty_one_is_rc0() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = dir.path().join("one.ndjsn").to_string_lossy().into_owned();
+        let out = d4_env(&[("BORING_EVENT_SINK", "spool"), ("BORING_EVENT_LOG", &wrong)]);
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .contains(&format!("cannot measure — no log file at {wrong}")),
+            "{}",
+            out.stderr
+        );
+        let empty = dir.path().join("empty.ndjson");
+        std::fs::write(&empty, "").unwrap();
+        let empty = empty.to_string_lossy().into_owned();
+        let out = d4_env(&[("BORING_EVENT_SINK", "spool"), ("BORING_EVENT_LOG", &empty)]);
+        assert_eq!(out.exit, 0, "{}", out.stderr);
     }
 
     #[test]
