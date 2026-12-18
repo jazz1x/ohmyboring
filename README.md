@@ -516,7 +516,7 @@ The old `hooks/` path still works as a set of backward-compatible symlinks, so e
 | Claude Code | `agents/claude-code/recall.py` | `UserPromptSubmit` hook | Pulls relevant snippets and injects them as prompt context |
 | Cursor | `agents/cursor/README.md` | MCP only | `~/.cursor/mcp.json` | Exposes `ohmyboring` as an MCP server |
 | Codex | `agents/codex/README.md` | MCP + host worker backfill | `~/.codex/mcp.json` / launchd or cron / `collect-sessions.py` | Exposes `ohmyboring` as an MCP server and backfills eligible Codex sessions; installed workers harvest stable rollout transcripts but skip true subagents |
-| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | Config-driven cron (`briefing`, `morning-card`, `weekly-card`) + serial backfill workers (`ingest-worker.py`, Codex collector). The card jobs run the card programs through `card_runner.py` (delivery `local` — the tools post to Slack themselves); hermes cron owns the card schedule (the launchd `com.ohmyboring.morning-card` job was removed on 2026-09-28) |
+| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | Config-driven cron (`briefing`, `morning-card`, `weekly-card`) + serial backfill workers (`ingest-worker.py`, Codex collector). The card jobs run the cards through `drudge card run` (delivery `local` — the tools post to Slack themselves); hermes cron owns the card schedule (the launchd `com.ohmyboring.morning-card` job was removed on 2026-09-28) |
 | scheduler | `agents/schedulers/collect-sessions.py` | cron / launchd / manual | Lazy backfill of older Claude Code sessions |
 | shared | `src/ohmyboring/config.py` | imported by adapters | `boring.json` policy loader |
 | shared | `agents/shared/agent_wiring.py` | `install.sh` | Idempotently configures hooks/MCP for enabled agents |
@@ -721,7 +721,7 @@ oh-my-boring/
 │  ├─ codex/                # Codex adapter
 │  ├─ cursor/               # Cursor adapter
 │  ├─ door/                 # the door (:7710)
-│  ├─ hermes/               # hermes-agent cron + card_runner.py
+│  ├─ hermes/               # hermes-agent cron + card entries (run-*.sh)
 │  ├─ memory/               # Deep Agents memory store
 │  ├─ schedulers/           # cron/launchd backfill
 │  ├─ shared/               # policy/config library

@@ -78,6 +78,13 @@ fn config_get_names_the_env_that_took_over_and_lists_unmanaged_jobs() {
         view["hermes_cron_jobs"]["effective"]["morning-card"]["schedule"],
         "0 8 * * *"
     );
+    // The card jobs run the shell entries (`drudge card run`), not the old Python runners.
+    for (job, script) in [
+        ("morning-card", "run-morning-card.sh"),
+        ("weekly-card", "run-weekly-card.sh"),
+    ] {
+        assert_eq!(view["hermes_cron_jobs"]["effective"][job]["script"], script);
+    }
 }
 
 #[test]

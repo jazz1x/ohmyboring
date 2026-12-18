@@ -31,20 +31,20 @@ DEFAULT_ORIGIN = "personal"
 DEFAULT_NOTE_LANG: Lang = "auto"
 
 # The cards used to fire from host launchd (scripts/schedule-card.sh); hermes cron owns the
-# schedule now and runs the same programs itself (run-*-card.py -> agents/hermes/card_runner.py).
+# schedule now and runs the same programs itself (run-*-card.sh -> `drudge card run`).
 # Delivery stays local — the card programs post to Slack themselves, so hermes has nothing
 # to deliver. The old weekly-briefing job stays paused (#425): the weekly card posts itself.
 DEFAULT_HERMES_CRON_JOBS = {
     "morning-card": {
         "enabled": True,
         "schedule": "0 8 * * *",
-        "script": "run-morning-card.py",
+        "script": "run-morning-card.sh",
         "deliver": "local",
     },
     "weekly-card": {
         "enabled": True,
         "schedule": "0 9 * * 1",
-        "script": "run-weekly-card.py",
+        "script": "run-weekly-card.sh",
         "deliver": "local",
     },
     "weekly-briefing": {

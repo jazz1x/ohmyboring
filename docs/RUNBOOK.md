@@ -18,7 +18,7 @@ README 는 **설치하고 쓰는 법**이다. 이 파일은 **이미 돌고 있�
 | 서비스 | 하는 일 | 죽으면 |
 |---|---|---|
 | `boring-drudge` | 엔진. 임베드·저장·그래프·`/search`·MCP | 회수와 쓰기 둘 다 멈춘다. 훅은 조용히 no-op |
-| `boring-door` | 문. 엔진 앞 프록시(:7710) — 엔진 경로를 대신 전달하고 `/approved`·`/claim-source`·`/claim-sources`·`/projects?active_days=`·`/repairs/split-subjects` 는 스스로 답한다. 카드는 돌리지 않는다(hermes 크론의 `card_runner.py` 가 돌린다) | Claude Code SessionStart 훅이 넣는 「오늘 승인한 것」 절이 빠진다. 엔진 자체는 뒤의 `:7700` 에 살아 있다 |
+| `boring-door` | 문. 엔진 앞 프록시(:7710) — 엔진 경로를 대신 전달하고 `/approved`·`/claim-source`·`/claim-sources`·`/projects?active_days=`·`/repairs/split-subjects` 는 스스로 답한다. 카드는 돌리지 않는다(hermes 크론의 `drudge card run` 이 돌린다) | Claude Code SessionStart 훅이 넣는 「오늘 승인한 것」 절이 빠진다. 엔진 자체는 뒤의 `:7700` 에 살아 있다 |
 | `boring-postgres` | pgvector 저장소 | 엔진이 못 뜬다 |
 | `boring-agent` | hermes — 크론 잡의 실행기 | 브리핑·수집 워커가 전부 안 돈다 |
 
@@ -33,7 +33,7 @@ make agent-logs    # hermes 로그 (MCP 연결 진단)
 |---|---|---|
 | `com.ohmyboring.codex-ingest` | 20분 | Codex 세션 하나를 집어 증류·저장 |
 | `com.ohmyboring.maintenance` | 매일 03:00 | `scripts/schedule-maintenance.sh run` — data-steward + retention + recall labels + code-sync, 끝에 읽기 전용 doctor |
-| `com.ohmyboring.morning-card` (launchd 잡 — 2026-09-28 에 지움) | 매일 08:00 | 아침 카드는 이제 hermes 크론 `morning-card`((다) 아래)만 돌린다 — `card_runner.py` 로. 실행·성패 기록은 `~/.hermes/cron/output/<job-id>/` 의 최신 파일(파일 이름이 시각) |
+| `com.ohmyboring.morning-card` (launchd 잡 — 2026-09-28 에 지움) | 매일 08:00 | 아침 카드는 이제 hermes 크론 `morning-card`((다) 아래)만 돌린다 — `drudge card run` 으로. 실행·성패 기록은 `~/.hermes/cron/output/<job-id>/` 의 최신 파일(파일 이름이 시각) |
 | `com.ohmyboring.weekly-card` | 월 09:00 | `scripts/schedule-card.sh run weekly` — 주간 브리핑 카드. 볼트의 매일 브리핑을 먼저 읽어서 문이 필요 없고, 로그는 `/tmp/com.ohmyboring.weekly-card.log`. 이주 중 잡 — hermes 크론 `weekly-card` 가 같은 도구를 문에 시킨다 |
 
 ```bash
@@ -47,8 +47,8 @@ make maintenance                     # 지금 한 번 돌린다
 | 잡 | 주기 | 스크립트 |
 |---|---|---|
 | `memory-ingest-worker` | 20분 | `ingest-worker.py` — 창 훑기가 적격 세션을 공유 증류 큐에 넣고, 한 틱에 큐에서 QUEUE_PER_TICK(기본 3)개를 랭그래프 엔진으로 증류 |
-| `morning-card` | 매일 08:00 | `run-morning-card.py` — `card_runner.py` 로 아침 카드 프로그램을 돌린다. deliver `local`(카드가 스스로 슬랙에 올리니 hermes 가 배달할 것 없음) |
-| `weekly-card` | 월 09:00 | `run-weekly-card.py` — `card_runner.py` 로 주간 카드 프로그램을 돌린다. deliver `local` |
+| `morning-card` | 매일 08:00 | `run-morning-card.sh` — `drudge card run morning-card` 로 아침 카드를 돌린다. deliver `local`(카드가 스스로 슬랙에 올리니 hermes 가 배달할 것 없음) |
+| `weekly-card` | 월 09:00 | `run-weekly-card.sh` — `drudge card run weekly-card` 로 주간 카드를 돌린다. deliver `local` |
 | `morning-briefing` | — | 지금 운영 상태로 꺼져 있다(`~/.hermes/cron/jobs.json` 의 `enabled: false`) — 아침 카드가 그 자리를 한다 |
 | `weekly-briefing` | — | 여전히 멈춰 있다(#425) — 주간은 이제 `weekly-card` 가 문에 시켜 올린다. 예전 hermes 크론 래퍼(「Cronjob Response」 머리말과 마크다운 재변환)는 쓰지 않는다 |
 

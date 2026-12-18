@@ -263,10 +263,13 @@ def test_wire_hermes_adds_hint_and_weekly():
         (scripts / "weekly-briefing.py").write_text("# stub", encoding="utf-8")
         (scripts / "codex-collect-sessions.py").write_text("# stub", encoding="utf-8")
         (scripts / "ingest-worker.py").write_text("# stub", encoding="utf-8")
-        (scripts / "run-morning-card.py").write_text("# stub", encoding="utf-8")
-        (scripts / "run-weekly-card.py").write_text("# stub", encoding="utf-8")
-        (scripts / "run-repair-judge.py").write_text("# stub", encoding="utf-8")
-        (scripts / "run-advice-write.py").write_text("# stub", encoding="utf-8")
+        # Real shell, not valid Python: the installer must not try to read its imports.
+        (scripts / "run-morning-card.sh").write_text(
+            "#!/usr/bin/env bash\nexec /usr/local/bin/drudge card run morning-card\n", encoding="utf-8"
+        )
+        (scripts / "run-weekly-card.sh").write_text("# stub", encoding="utf-8")
+        (scripts / "run-repair-judge.sh").write_text("# stub", encoding="utf-8")
+        (scripts / "run-advice-write.sh").write_text("# stub", encoding="utf-8")
         card_plugin = scripts / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -303,9 +306,10 @@ def test_wire_hermes_adds_hint_and_weekly():
         assert Path(imported.stdout.strip()).resolve() == installed_slack_briefing.resolve()
         assert (fake_home / ".hermes" / "scripts" / "weekly-briefing.py").exists()
         assert (fake_home / ".hermes" / "scripts" / "codex-collect-sessions.py").exists()
-        assert (fake_home / ".hermes" / "scripts" / "run-morning-card.py").exists()
-        assert (fake_home / ".hermes" / "scripts" / "run-weekly-card.py").exists()
-        assert (fake_home / ".hermes" / "scripts" / "run-advice-write.py").exists()
+        assert (fake_home / ".hermes" / "scripts" / "run-morning-card.sh").exists()
+        assert (fake_home / ".hermes" / "scripts" / "run-weekly-card.sh").exists()
+        assert (fake_home / ".hermes" / "scripts" / "run-advice-write.sh").exists()
+        assert (fake_home / ".hermes" / "scripts" / "run-repair-judge.sh").exists()
         assert mock_cron.called is True
 
 
@@ -354,6 +358,9 @@ def test_real_hermes_entry_scripts_ship_every_module_they_import():
     installed |= set(agent_wiring._HERMES_SEPARATELY_INSTALLED)
 
     for name in agent_wiring._HERMES_ENTRY_SCRIPT_NAMES:
+        assert name in installed, f"{name} is an entry the installer never copies"
+        if not name.endswith(".py"):
+            continue
         for dep in agent_wiring._local_module_deps(src_dir / name, (shared_dir,)):
             assert dep.name in installed, (
                 f"{name} imports {dep.name}, which the installer never copies to ~/.hermes/scripts"
@@ -439,10 +446,10 @@ def test_wire_hermes_missing_slack_briefing_has_no_side_effects():
         (source_dir / "weekly-briefing.py").write_text("# stub\n", encoding="utf-8")
         (source_dir / "codex-collect-sessions.py").write_text("# stub\n", encoding="utf-8")
         (source_dir / "ingest-worker.py").write_text("# stub\n", encoding="utf-8")
-        (source_dir / "run-morning-card.py").write_text("# stub\n", encoding="utf-8")
-        (source_dir / "run-weekly-card.py").write_text("# stub\n", encoding="utf-8")
-        (source_dir / "run-repair-judge.py").write_text("# stub\n", encoding="utf-8")
-        (source_dir / "run-advice-write.py").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-morning-card.sh").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-weekly-card.sh").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-repair-judge.sh").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-advice-write.sh").write_text("# stub\n", encoding="utf-8")
         card_plugin = source_dir / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -739,7 +746,7 @@ def test_sync_hermes_cron_jobs_a_declared_deliver_sticks_and_repairs_drift():
                 "morning-card": {
                     "enabled": True,
                     "schedule": "0 8 * * *",
-                    "script": "run-morning-card.py",
+                    "script": "run-morning-card.sh",
                     "deliver": "local",
                 }
             },
@@ -769,7 +776,7 @@ def test_sync_hermes_cron_jobs_a_declared_deliver_sticks_and_repairs_drift():
         saved = mock_save.call_args[0][1]
         job = next(j for j in saved["jobs"] if j["name"] == "morning-card")
         assert job["deliver"] == "local"
-        assert job["script"] == "run-morning-card.py"
+        assert job["script"] == "run-morning-card.sh"
         assert job["schedule"]["expr"] == "0 8 * * *"
 
 
@@ -783,7 +790,7 @@ def test_sync_hermes_cron_jobs_creates_with_the_declared_deliver():
                 "weekly-card": {
                     "enabled": True,
                     "schedule": "0 9 * * 1",
-                    "script": "run-weekly-card.py",
+                    "script": "run-weekly-card.sh",
                     "deliver": "local",
                     "failure_deliver": "slack:D1",
                 }

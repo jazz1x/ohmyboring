@@ -515,7 +515,7 @@ curl -s -X POST http://localhost:7710/mcp \
 | Claude Code | `agents/claude-code/recall.py` | `UserPromptSubmit` hook | 관련 snippet을 가져와 프롬프트 context 주입 |
 | Cursor | `agents/cursor/README.md` | MCP only | `~/.cursor/mcp.json` | `ohmyboring`를 MCP 서버로 노출 |
 | Codex | `agents/codex/README.md` | MCP + 호스트 워커 백필 | `~/.codex/mcp.json` / launchd 또는 cron / `collect-sessions.py` | `ohmyboring`를 MCP 서버로 노출하고 적재 가능한 Codex 세션을 백필. 설치된 워커는 안정화된 rollout transcript를 수확하고 실제 subagent는 건너뜀 |
-| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | 설정 기반 cron(`briefing`, `morning-card`, `weekly-card`) + 직렬 백필 워커(`ingest-worker.py`, Codex 수집기). 카드 job은 `card_runner.py`로 카드 프로그램을 실행합니다(전달은 `local` — 도구가 Slack에 직접 게시). 카드 스케줄은 hermes cron이 맡습니다(launchd `com.ohmyboring.morning-card` job은 2026-09-28에 제거) |
+| hermes-agent | `agents/hermes/` | `hermes cron --script` + MCP | 설정 기반 cron(`briefing`, `morning-card`, `weekly-card`) + 직렬 백필 워커(`ingest-worker.py`, Codex 수집기). 카드 job은 `drudge card run`으로 카드를 실행합니다(전달은 `local` — 도구가 Slack에 직접 게시). 카드 스케줄은 hermes cron이 맡습니다(launchd `com.ohmyboring.morning-card` job은 2026-09-28에 제거) |
 | scheduler | `agents/schedulers/collect-sessions.py` | cron / launchd / 수동 | 오래된 Claude Code 세션 lazy 백필 |
 | shared | `src/ohmyboring/config.py` | 어댑터 import | `boring.json` 정책 로더 |
 | shared | `agents/shared/agent_wiring.py` | `install.sh` | 활성화된 에이전트의 hook/MCP 설정을 idempotent하게 구성 |
@@ -720,7 +720,7 @@ oh-my-boring/
 │  ├─ codex/                # Codex 어댑터
 │  ├─ cursor/               # Cursor 어댑터
 │  ├─ door/                 # 문 (:7710)
-│  ├─ hermes/               # hermes-agent cron + card_runner.py
+│  ├─ hermes/               # hermes-agent cron + 카드 입구(run-*.sh)
 │  ├─ memory/               # Deep Agents 메모리 스토어
 │  ├─ schedulers/           # cron/launchd 백필
 │  ├─ shared/               # 정책/설정 라이브러리
