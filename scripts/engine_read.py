@@ -12,6 +12,7 @@ import urllib.request
 
 DEFAULT_URL = os.environ.get("BORING_URL") or "http://127.0.0.1:7700"
 PAGE = 1000  # the engine's /events clamps `limit` to this
+CURSOR_TOP = 2**62  # a `before_id` above every id: the first page is cut in cursor order too
 
 
 class EngineError(Exception):
@@ -43,22 +44,30 @@ def post_json(base_url, path, body):
 
 
 def events_all(base_url, name, since_hours=None):
-    """Every `/events` row of one event name, newest first, paged back by `before_id` so the
-    1000-row clamp never cuts the window. A page that is not full ends the walk; a page the
-    server calls truncated is followed, not reported as the sample."""
-    rows, before = [], None
+    """Every `/events` row of one event name since `since_hours`, walked back by `before_id`.
+
+    The walk starts with a cursor above any id, because the engine orders a cursored read by `id`
+    alone (an uncursored one is by `observed_at`): every page of one walk is then cut in the same
+    order, and a row whose time and id disagree is neither skipped nor read twice. The lower bound
+    is the server's `since_hours`; nothing here stops early on what a row says. Only the server's
+    own `maybe_truncated: false` ends the walk."""
+    rows, before = [], CURSOR_TOP
     while True:
-        params = {"limit": PAGE, "event": name}
+        params = {"limit": PAGE, "event": name, "before_id": before}
         if since_hours:
             params["since_hours"] = int(since_hours)
-        if before is not None:
-            params["before_id"] = before
         body = get_json(base_url, "/events", **params)
-        page = body.get("entries") or []
+        if not isinstance(body, dict):
+            raise EngineError(f"/events for event={name} answered something that is not an object")
+        page, truncated = body.get("entries"), body.get("maybe_truncated")
+        if not isinstance(page, list) or not isinstance(truncated, bool):
+            raise EngineError(
+                f"/events for event={name} answered without a list `entries` and a bool `maybe_truncated`"
+            )
         rows.extend(page)
-        if not page or not body.get("maybe_truncated"):
+        if not truncated or not page:
             return rows
-        if page[-1]["id"] == before:
+        if page[-1]["id"] >= before:
             # the cursor did not move: the same page again would loop for ever
             raise EngineError(f"/events returned the same page twice for event={name} (before_id={before})")
         before = page[-1]["id"]

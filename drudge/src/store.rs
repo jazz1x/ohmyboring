@@ -331,7 +331,8 @@ pub struct EventLogFilter<'a> {
     pub run_id: Option<&'a str>,
     pub workflow: Option<&'a str>,
     pub since_hours: Option<i32>,
-    /// Only rows with `id` below this: the cursor a caller pages back with (newest first).
+    /// Only rows with `id` below this: the cursor a caller pages back with. With a cursor the rows
+    /// come by `id` descending (not `observed_at`), so every page of a walk is cut in one order.
     pub before_id: Option<i64>,
 }
 
@@ -3900,7 +3901,7 @@ impl Store {
                    AND ($6::text IS NULL OR workflow = $6)
                    AND ($7::int IS NULL OR observed_at >= now() - make_interval(hours => $7))
                    AND ($8::bigint IS NULL OR id < $8)
-                 ORDER BY observed_at DESC, id DESC
+                 ORDER BY (CASE WHEN $8::bigint IS NULL THEN observed_at END) DESC, id DESC
                  LIMIT $1;",
                 &[
                     &filter.limit,

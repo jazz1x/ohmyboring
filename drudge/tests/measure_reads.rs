@@ -82,6 +82,7 @@ async fn seed(db: &tokio_postgres::Client) {
     }
     // closed claims: in the window (next, decision, fact), outside it (before, at `hi`), not closed
     for (i, (value, kind, off)) in [
+        ("닫힘:at-lo", "next", 0), // exactly `lo`: in, the window is [lo, hi)
         ("닫힘:a", "next", 10),
         ("닫힘:b", "decision", 20),
         ("닫힘:c", "fact", 30),
@@ -155,8 +156,8 @@ async fn closed_claims_equal_the_old_sql_on_both_backends() {
     let old: (i64, i64) = (old.get(0), old.get(1));
     assert_eq!(
         old,
-        (3, 2),
-        "the seed holds 3 closed claims in the window, 2 of them next/decision"
+        (4, 3),
+        "the seed holds 4 closed claims in the window (one at lo), 3 of them next/decision"
     );
     for (name, store) in [("pg", &pg), ("surreal", &sur)] {
         let got = store.closed_claims(at(lo), at(hi)).await.unwrap();

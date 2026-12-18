@@ -23,6 +23,8 @@ use crate::wiki_recall;
 #[cfg(test)]
 mod concept_variants_tests;
 #[cfg(test)]
+mod events_walk_tests;
+#[cfg(test)]
 mod gap_tests;
 mod http;
 mod mcp;

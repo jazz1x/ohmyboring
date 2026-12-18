@@ -32,6 +32,9 @@ class FakeEngine:
     def __call__(self, req, timeout=0):
         url = req if isinstance(req, str) else req.full_url
         self.urls.append(url)
+        if len(self.urls) > 50:
+            # a walk that never ends must fail the test, not hang it
+            raise AssertionError("the walk asked for more than 50 pages")
         path, _, qs = url.partition("?")
         query = dict(p.split("=") for p in qs.split("&") if p)
         left = [i for i in self.ids if "before_id" not in query or i < int(query["before_id"])]
@@ -61,6 +64,36 @@ class EventsAll(unittest.TestCase):
         self.assertEqual([r["id"] for r in rows], [5, 4, 3, 2, 1], "every row, none twice")
         self.assertTrue(all("since_hours=48" in u and "event=injection_uptake" in u for u in fake.urls))
         self.assertIn("before_id=4", fake.urls[1], "the cursor is the last id of the page before")
+
+    def test_the_first_page_is_cut_in_cursor_order_too(self):
+        fake = FakeEngine([1, 2, 3], page=10)
+        with mock.patch.object(engine_read.urllib.request, "urlopen", fake):
+            engine_read.events_all("http://e", "x")
+        self.assertIn(f"before_id={engine_read.CURSOR_TOP}", fake.urls[0])
+
+    def test_a_cursor_that_does_not_move_is_an_error_not_a_loop(self):
+        stuck = {"entries": [{"id": 7}], "maybe_truncated": True}
+        fake = FakeEngine([], events=stuck)
+        with mock.patch.object(engine_read.urllib.request, "urlopen", fake):
+            with self.assertRaises(engine_read.EngineError):
+                engine_read.events_all("http://e", "x")
+        self.assertEqual(len(fake.urls), 2, "stops at the second identical page")
+
+    def test_an_answer_without_a_list_of_entries_is_an_error_not_an_empty_window(self):
+        for body in (
+            {"maybe_truncated": False},
+            {"entries": None, "maybe_truncated": False},
+            {"entries": {"id": 1}, "maybe_truncated": False},
+            {"entries": [], "maybe_truncated": None},
+            {"entries": []},
+            [],
+        ):
+            with (
+                self.subTest(body=body),
+                mock.patch.object(engine_read.urllib.request, "urlopen", FakeEngine([], events=body)),
+            ):
+                with self.assertRaises(engine_read.EngineError):
+                    engine_read.events_all("http://e", "x")
 
     def test_an_unreachable_engine_raises_instead_of_reading_as_no_rows(self):
         def boom(*a, **k):
@@ -103,10 +136,19 @@ class Callers(unittest.TestCase):
             "observed_at": "2026-12-09T01:00:00+00:00",
             "attributes": {"session_id": "s9", **attrs},
         }
+        # the window is [since, until): a row at `since` is in, a row at `until` is out
+        at_since = {**inside, "id": 3, "observed_at": "2026-12-10T00:00:00+00:00"}
+        at_until = {
+            "id": 4,
+            "observed_at": "2026-12-11T00:00:00+00:00",
+            "attributes": {"session_id": "s8", **attrs},
+        }
         since, until = ubn.parse_z("2026-12-10T00:00Z"), ubn.parse_z("2026-12-11T00:00Z")
-        with mock.patch.object(ubn.engine_read, "events_all", return_value=[inside, outside]):
+        with mock.patch.object(
+            ubn.engine_read, "events_all", return_value=[at_until, at_since, inside, outside]
+        ):
             sessions, n = ubn.load_events(since, until)
-        self.assertEqual((sessions, n), ({"s1": ("r", 1, 3)}, 1))
+        self.assertEqual((sessions, n), ({"s1": ("r", 2, 6)}, 2))
 
 
 if __name__ == "__main__":
