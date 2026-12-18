@@ -472,6 +472,13 @@ enum EventsCmd {
         #[arg(long, allow_negative_numbers = true)]
         hours: Option<i64>,
     },
+    /// Card button presses that failed in the last hours (exit 1 when there are any, 2 when unreadable)
+    RecentCardPressFailures {
+        #[arg(long, default_value_t = 3, allow_negative_numbers = true)]
+        max: i64,
+        #[arg(long, allow_negative_numbers = true)]
+        hours: Option<i64>,
+    },
     /// Is the CI eval-gate job still running (reads GitHub through `gh`)
     StaleGates,
     /// db | spool | both
@@ -682,6 +689,9 @@ async fn main() -> Result<()> {
             } => drudge::events_cli::record(&env, component, event, status, fields).await,
             EventsCmd::RecentResolutionFailures { max, hours } => {
                 drudge::events_cli::recent_resolution_failures(&env, *max, *hours).await
+            }
+            EventsCmd::RecentCardPressFailures { max, hours } => {
+                drudge::events_cli::recent_card_press_failures(&env, *max, *hours).await
             }
             EventsCmd::StaleGates => {
                 drudge::events_cli::stale_gates(&env, &drudge::events_cli::run_gh, Utc::now())

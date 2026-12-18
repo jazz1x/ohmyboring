@@ -1,4 +1,4 @@
-//! `drudge events <record|recent-resolution-failures|stale-gates|sink-mode>` — the four probes
+//! `drudge events <record|recent-resolution-failures|recent-card-press-failures|stale-gates|sink-mode>` — the probes
 //! `scripts/doctor.sh` ran through `src/ohmyboring/adapters/events.py`, answered by the engine.
 //!
 //! Same stdout bytes and exit codes as the Python (`tests/events_parity.rs` runs both against a
@@ -16,6 +16,10 @@ use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 const DEFAULT_RECENT_HOURS: i64 = 24;
+const CARD_PRESS_FAILED: &str = "card_press_failed";
+/// Rows asked of the engine at once; the door's `since_hours` accepts 1 to 8760.
+const READ_LIMIT: u32 = 1000;
+const MAX_SINCE_HOURS: i64 = 8760;
 const GATE_WORKFLOW: &str = "ci.yml";
 const GATE_JOB: &str = "eval-gate";
 const DEFAULT_GATE_STALE_DAYS: i64 = 7;
@@ -629,6 +633,83 @@ pub async fn recent_resolution_failures(env: &Env, max: i64, hours: Option<i64>)
     out
 }
 
+/// A read that gave no answer: exit 2, which doctor folds into a red "cannot measure" line. Exit 1
+/// is kept for "there are failures", so an unreadable log can never look like either 0 or 1.
+fn unmeasured(msg: &str) -> Outcome {
+    Outcome {
+        stdout: String::new(),
+        stderr: format!("[events] {msg}\n"),
+        exit: 2,
+    }
+}
+
+/// `recent-card-press-failures [--max N] [--hours H]`: the `card_press_failed` 사건 of the last
+/// hours, read the way `recent_resolution_failures` reads (the engine, else the spool). Exit 0 =
+/// none, 1 = some (the count and the window on the first line, then the newest `max` as
+/// stage · reason), 2 = the log could not be read.
+pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>) -> Outcome {
+    let hours = match hours {
+        Some(h) => h,
+        None => match env_int(env, "BORING_EVENT_RECENT_HOURS", DEFAULT_RECENT_HOURS) {
+            Ok(h) => h,
+            Err(e) => return unmeasured(&e),
+        },
+    };
+    if hours < 1 {
+        return unmeasured(&format!("hours must be at least 1, got {hours}"));
+    }
+    let Some(cutoff) = Span::try_hours(hours).and_then(|s| Utc::now().checked_sub_signed(s)) else {
+        return unmeasured("hours out of range");
+    };
+    if events::sink_url(env).is_some()
+        && let Err(e) = events::sink_timeout(env)
+    {
+        return unmeasured(&e);
+    }
+    let mut out = Outcome::default();
+    let limit = READ_LIMIT.to_string();
+    let since = hours.to_string();
+    let mut params = vec![("limit", limit.as_str()), ("event", CARD_PRESS_FAILED)];
+    // the window rides on the engine request; the spool has no such query, so it is cut below too
+    if hours <= MAX_SINCE_HOURS {
+        params.push(("since_hours", since.as_str()));
+    }
+    let rows = match fetch_engine_events_query(env, &params, &mut out).await {
+        Ok(Some(rows)) => rows,
+        Ok(None) => match spool_events(env) {
+            Ok(rows) => rows,
+            // the engine's "DB read failed" is not the reason; the spool read is
+            Err(e) => return unmeasured(&e),
+        },
+        Err(e) => return unmeasured(&e),
+    };
+    // a row whose time cannot be read cannot be placed outside the window, so it counts (as d4 does)
+    let failures: Vec<&Map<String, Value>> = rows
+        .iter()
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some(CARD_PRESS_FAILED))
+        .filter(|e| parse_ts(&text_of(e, "ts")).is_none_or(|ts| ts >= cutoff))
+        .collect();
+    let log = events::spool_path(env);
+    out.stdout = format!(
+        "{} card press failure(s) in the last {hours}h log={log}\n",
+        failures.len()
+    );
+    if failures.is_empty() {
+        return out;
+    }
+    for event in &failures[tail_start(failures.len(), max)..] {
+        let shown = |key: &str| event.get(key).map_or_else(String::new, py_str);
+        let _ = writeln!(
+            out.stdout,
+            "  stage={} reason={}",
+            shown("stage"),
+            shown("reason")
+        );
+    }
+    out.exit = 1;
+    out
+}
+
 // ───────────────────────── the eval gate ─────────────────────────
 
 /// `gh` argv tail → (return code, output). The seam the unit tests replace.
@@ -910,6 +991,96 @@ mod tests {
         assert_eq!(d4(&rows), 0);
         // a skip the model chose is a verdict about the session and still replaces a failure
         assert_eq!(d4(&[failed(), unfinished("llm_skip")]), 0);
+    }
+
+    /// `recent-card-press-failures` against a spool of `(event, hours ago)` rows (each a press
+    /// failure of stage `stage-N` unless the event is another one).
+    fn press(rows: &[(&str, i64)], hours: i64, max: i64) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.ndjson");
+        let lines: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(n, (event, ago))| {
+                let ts = (Utc::now() - Span::hours(*ago)).to_rfc3339();
+                serde_json::json!({
+                    "ts": ts, "component": "slack-card", "event": event, "status": "ok",
+                    "stage": format!("stage-{n}"), "card_ts": "1.2", "idx": 0,
+                    "reason": format!("reason {n}"),
+                })
+                .to_string()
+            })
+            .collect();
+        std::fs::write(&log, lines.join("\n")).unwrap();
+        press_at(&log.to_string_lossy(), hours, max)
+    }
+
+    fn press_at(log: &str, hours: i64, max: i64) -> Outcome {
+        let env = Env::from_pairs(&[("BORING_EVENT_SINK", "spool"), ("BORING_EVENT_LOG", log)]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(recent_card_press_failures(&env, max, Some(hours)))
+    }
+
+    #[test]
+    fn a_press_failure_in_the_window_is_rc1_with_count_and_window_on_one_line() {
+        let out = press(&[("card_press_failed", 1), ("card_press_failed", 2)], 24, 3);
+        assert_eq!(out.exit, 1, "{}", out.stdout);
+        let first = out.stdout.lines().next().unwrap();
+        assert!(
+            first.starts_with("2 card press failure(s) in the last 24h"),
+            "{first}"
+        );
+        assert!(out.stdout.contains("stage=stage-0 reason=reason 0"));
+        assert!(out.stdout.contains("stage=stage-1 reason=reason 1"));
+    }
+
+    #[test]
+    fn max_keeps_the_newest_lines_but_the_count_stays_whole() {
+        let out = press(&[("card_press_failed", 3), ("card_press_failed", 1)], 24, 1);
+        assert_eq!(out.exit, 1);
+        assert!(out.stdout.starts_with("2 card press failure(s)"));
+        assert!(out.stdout.contains("stage=stage-1"));
+        assert!(!out.stdout.contains("stage=stage-0"));
+    }
+
+    #[test]
+    fn no_press_failure_is_rc0_and_other_events_do_not_count() {
+        let out = press(&[("card_press_done", 1), ("distill_resolution", 1)], 24, 3);
+        assert_eq!(out.exit, 0, "{}", out.stdout);
+        assert!(
+            out.stdout
+                .starts_with("0 card press failure(s) in the last 24h")
+        );
+    }
+
+    #[test]
+    fn control_a_failure_outside_the_window_is_rc0() {
+        let out = press(&[("card_press_failed", 30)], 24, 3);
+        assert_eq!(out.exit, 0, "{}", out.stdout);
+        assert!(
+            out.stdout
+                .starts_with("0 card press failure(s) in the last 24h")
+        );
+    }
+
+    #[test]
+    fn a_window_of_no_hours_is_rc2_not_a_clean_zero() {
+        let out = press(&[("card_press_failed", 1)], 0, 3);
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert!(out.stderr.contains("at least 1"), "{}", out.stderr);
+    }
+
+    #[test]
+    fn an_unreadable_spool_is_rc2_not_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        // a directory where the log should be: it exists, and reading it fails
+        let out = press_at(&dir.path().to_string_lossy(), 24, 3);
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert_eq!(out.stdout, "");
+        assert!(out.stderr.contains("cannot read"), "{}", out.stderr);
     }
 
     #[test]
