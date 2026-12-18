@@ -17,11 +17,8 @@ rate answers neither product's question.
 """
 
 import argparse
-import csv
-import io
 import json
 import os
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -30,8 +27,12 @@ from datetime import datetime
 from math import ceil
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agents", "shared"))
+# `events.py --verdict-spool-loss` loads this file by path (spec_from_file_location), where the
+# script's own folder is not on sys.path and `engine_read` sits beside it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import distill_core  # noqa: E402
+import engine_read  # noqa: E402
 import uptake_core  # noqa: E402
 import verdict_core  # noqa: E402
 from verdict_core import collect, coverage, partition_at_repair, unreported  # noqa: E402
@@ -130,67 +131,24 @@ def fetch_events(base_url, limit, since_hours=None):
     return rows
 
 
-#: `--source db` reads through `docker exec psql`, as scripts/data-parity.py does, so no DSN or
-#: password ever sits on a command line; only names come from the environment.
-PSQL_CONTAINER = os.environ.get("UPTAKE_PSQL_CONTAINER", "boring-postgres")
-PSQL_USER = os.environ.get("UPTAKE_PSQL_USER", "boring")
-PSQL_DB = os.environ.get("UPTAKE_PSQL_DB", "boring")
+def fetch_events_paged(base_url, since_hours=None):
+    """The same rows as `fetch_events`, walked past the engine's 1000-row page with `before_id`.
 
-#: The engine's `recent_events` (drudge/src/store.rs:2645-2657) minus its LIMIT, each row shaped
-#: like one `/events` entry (drudge/src/serve/http.rs handle_events): `/events` stops at 1000 rows
-#: newest-first, so a 20-day window never reached its own start. The upper bound stays out of the
-#: SQL on purpose — the window is cut in `collect` alone, for both sources.
-EVENT_ROWS_SQL = """
-SELECT json_build_object(
-  'id', id, 'observed_at', observed_at, 'time_unix_nano', time_unix_nano,
-  'severity_text', severity_text, 'severity_number', severity_number,
-  'service_name', service_name, 'component', component, 'event', event_name, 'status', status,
-  'trace_id', trace_id, 'span_id', span_id, 'run_id', run_id, 'session_id', session_id,
-  'workflow', workflow, 'workflow_node', workflow_node, 'workflow_outcome', workflow_outcome,
-  'body', body, 'attributes', attributes, 'resource', resource,
-  'otel', json_build_object(
-    'observed_timestamp', observed_at, 'time_unix_nano', time_unix_nano,
-    'severity_text', severity_text, 'severity_number', severity_number,
-    'body', body, 'attributes', attributes, 'resource', resource,
-    'trace_id', trace_id, 'span_id', span_id, 'event_name', event_name))
-FROM event_log
-WHERE event_name = :'event_name'
-  AND (NULLIF(:'since_hours', '') IS NULL
-       OR observed_at >= now() - make_interval(hours => NULLIF(:'since_hours', '')::int))
-ORDER BY observed_at DESC, id DESC;
-"""
-
-
-def fetch_events_db(since_hours=None):
-    """The same rows as `fetch_events`, read from the event table without the 1000-row cap.
-
-    None when psql fails, so a broken read exits 2 like an unreachable engine instead of
-    arriving as an empty sample. The session is read-only and in UTC, so `observed_at`
-    serialises as the engine's RFC3339 UTC string.
+    `/events` stops at 1000 rows newest-first, so a 20-day window never reached its own start; the
+    engine reads either backend, so no script touches the database. The upper bound stays out of
+    the request on purpose: the window is cut in `collect` alone, for both sources. None when the
+    engine is unreachable, so a broken read exits 2 instead of arriving as an empty sample.
     """
     rows, counts = [], []
-    for name in VERDICT_EVENT_NAMES:
-        cmd = [
-            "docker", "exec", "-i",
-            "-e", "PGOPTIONS=-c default_transaction_read_only=on -c TimeZone=UTC",
-            PSQL_CONTAINER, "psql", "-U", PSQL_USER, "-d", PSQL_DB,
-            "-X", "--csv", "-v", "ON_ERROR_STOP=1",
-            "-v", f"event_name={name}",
-            "-v", f"since_hours={int(since_hours) if since_hours else ''}",
-            "-f", "-",
-        ]  # fmt: skip
-        try:
-            proc = subprocess.run(cmd, input=EVENT_ROWS_SQL, capture_output=True, text=True)
-        except OSError as exc:
-            print(f"[uptake-verdict] psql could not start: {exc}", file=sys.stderr)
-            return None
-        if proc.returncode != 0:
-            print(f"[uptake-verdict] psql failed for {name!r}: {proc.stderr.strip()}", file=sys.stderr)
-            return None
-        lines = list(csv.reader(io.StringIO(proc.stdout)))[1:]
-        rows.extend(json.loads(line[0]) for line in lines)
-        counts.append(f"{name}={len(lines)}")
-    print(f"[uptake-verdict] db rows: {', '.join(counts)}", file=sys.stderr)
+    try:
+        for name in VERDICT_EVENT_NAMES:
+            got = engine_read.events_all(base_url, name, since_hours)
+            rows.extend(got)
+            counts.append(f"{name}={len(got)}")
+    except engine_read.EngineError as exc:
+        print(f"[uptake-verdict] {exc}", file=sys.stderr)
+        return None
+    print(f"[uptake-verdict] paged rows: {', '.join(counts)}", file=sys.stderr)
     return rows
 
 
@@ -306,9 +264,10 @@ def main(argv=None):
     )
     ap.add_argument(
         "--source",
-        choices=("events", "db"),
+        choices=("events", "paged"),
         default="events",
-        help="events: the engine's /events (1000 rows per name at most); db: the event table read-only",
+        help="events: the engine's /events (1000 rows per name at most); paged: the same route walked"
+        " back with before_id until the window is whole (the engine reads either backend)",
     )
     ap.add_argument("--agent", help="report only this adapter")
     ap.add_argument(
@@ -325,8 +284,8 @@ def main(argv=None):
 
     since_hours = hours_since(args.since)
     rows = (
-        fetch_events_db(since_hours)
-        if args.source == "db"
+        fetch_events_paged(args.url, since_hours)
+        if args.source == "paged"
         else fetch_events(args.url, args.limit, since_hours=since_hours)
     )
     if rows is None:

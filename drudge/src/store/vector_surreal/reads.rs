@@ -199,12 +199,23 @@ impl SurrealClient {
                 now_micros()? - i64::from(hours) * 3_600_000_000
             ));
         }
+        if let Some(before) = f.before_id {
+            conds.push(format!("pid < {before}"));
+        }
+        // With a cursor the order is the cursor's own (`pid` alone): a walk back by id is only whole
+        // when every page is cut in that order.
+        let order = if f.before_id.is_some() {
+            "pid DESC"
+        } else {
+            "observed_us DESC, pid DESC"
+        };
         let sql = format!(
             "SELECT pid, observed_us, time_unix_nano, severity_text, severity_number, service_name,
                     component, event_name, status, trace_id, span_id, run_id, session_id, workflow,
                     workflow_node, workflow_outcome, body, attributes, resource
-               FROM event_log WHERE {} ORDER BY observed_us DESC, pid DESC LIMIT {};",
+               FROM event_log WHERE {} ORDER BY {} LIMIT {};",
             conds.join(" AND "),
+            order,
             f.limit.max(0)
         );
         let rows: Vec<EventRow> = first_statement(&sql, self.rows(&sql).await?)?;

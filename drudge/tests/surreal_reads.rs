@@ -169,11 +169,22 @@ async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
             run_id: None,
             workflow: None,
             since_hours: None,
+            before_id: None,
         };
         f(&mut e);
         e
     };
-    let variants: Vec<(&str, EventLogFilter<'static>)> = vec![
+    // C-PORT-NODB1: the paging cursor cuts at the third row's id, so both backends return the rest
+    let cursor = pg
+        .recent_events(filters(|_| {}))
+        .await
+        .unwrap()
+        .get(2)
+        .map(|r| r.id);
+    assert!(cursor.is_some(), "the seed holds more than two events");
+    let mut paged = filters(|_| {});
+    paged.before_id = cursor;
+    let mut variants: Vec<(&str, EventLogFilter<'static>)> = vec![
         ("recent_events all", filters(|_| {})),
         ("recent_events limit 2", filters(|e| e.limit = 2)),
         (
@@ -201,6 +212,7 @@ async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
             filters(|e| e.since_hours = Some(48)),
         ),
     ];
+    variants.push(("recent_events before_id", paged));
     let mut expected_events = Vec::new();
     for (name, f) in &variants {
         let a = pg.recent_events(clone_filter(f)).await.unwrap();
@@ -259,6 +271,7 @@ fn clone_filter<'a>(f: &EventLogFilter<'a>) -> EventLogFilter<'a> {
         run_id: f.run_id,
         workflow: f.workflow,
         since_hours: f.since_hours,
+        before_id: f.before_id,
     }
 }
 

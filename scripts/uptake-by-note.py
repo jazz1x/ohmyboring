@@ -9,7 +9,7 @@ notes are the session's `handed` edges (session:<id> -> doc:/vault/wiki/wiki-N.m
 phrases are deleted at session end, so phrases are rebuilt from the CURRENT note body: every
 value here is an approximation, and the first output line says so.
 
-Reads only: `psql` under default_transaction_read_only, transcripts, the vault, the open-session
+Reads only: the engine's read-only routes (`/events`, `/uptake-edges`; either backend, no database access from here), transcripts, the vault, the open-session
 ledger. Writes nothing. Hook path only; the recall tool path has no session id and is not here.
 """
 
@@ -19,7 +19,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -27,20 +26,19 @@ from datetime import UTC, datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "agents", "shared"))
 sys.path.insert(0, os.path.join(HERE, ".."))
+sys.path.insert(0, HERE)
 
+import engine_read  # noqa: E402
 import transcript  # noqa: E402
 import uptake_core  # noqa: E402
 import verdict_core  # noqa: E402
 import yaml  # noqa: E402
-
-from agents.door.pg_path_guard import pg_path_refusal  # noqa: E402
 
 MATCH_TOLERANCE = 0.20
 CELL_FLOOR = 100
 CONTROL_PER_SESSION = 20
 POSITIVE_CONTROL_NOTES = 20
 SNIPPET_CHARS = 280  # uptake_core._fingerprints cuts the injected snippet at the same length
-SEP = "\x1f"
 KINDS = ("handoff", "decision", "distilled", "other")
 AGES = ("≤1d", "≤7d", "≤30d", "30d+")
 DEFAULT_VAULT = os.path.expanduser("~/Development/mine/oh-my-boring/vault")
@@ -53,32 +51,6 @@ TRANSCRIPT_GLOBS = (
 
 class Stop(Exception):
     """A guard fired: the output says why instead of printing a number."""
-
-
-def psql(sql):
-    """Rows of a SELECT against the live DB, read-only session."""
-    res = subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "boring-postgres",
-            "psql",
-            "-U",
-            "boring",
-            "-d",
-            "boring",
-            "-At",
-            "-F",
-            SEP,
-            "-q",
-        ],
-        input=f"SET default_transaction_read_only=on;\n{sql};\n",
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return [line.split(SEP) for line in res.stdout.splitlines() if line]
 
 
 def parse_z(text):
@@ -96,51 +68,45 @@ def pct(a, b):
 # ---------------------------------------------------------------- records
 
 
-def load_events(since, until):
-    """session id -> (repo, used_hits, total_hits) summed over the window's injection_uptake events."""
-    rows = psql(
-        "SELECT attributes->>'session_id', coalesce(attributes->>'repo',''), attributes->>'used_hits',"
-        " attributes->>'total_hits' FROM event_log WHERE event_name='injection_uptake'"
-        f" AND observed_at >= '{z(since)}'::timestamptz AND observed_at < '{z(until)}'::timestamptz"
-        " ORDER BY id"
-    )
+def parse_observed(text):
+    return datetime.fromisoformat(text)
+
+
+def load_events(since, until, url=engine_read.DEFAULT_URL):
+    """session id -> (repo, used_hits, total_hits) summed over the window's injection_uptake events.
+
+    The engine's `/events` walked back with `before_id`; the window is cut here, on `observed_at`."""
+    since_hours = max(1, int((datetime.now(UTC) - since).total_seconds() // 3600) + 2)
+    rows = [
+        e
+        for e in engine_read.events_all(url, "injection_uptake", since_hours)
+        if since <= parse_observed(e["observed_at"]) < until
+    ]
+    rows.sort(key=lambda e: e["id"])
     sessions = {}
-    for sid, repo, used, total in rows:
+    for e in rows:
+        attrs = e.get("attributes") or {}
+        sid = attrs.get("session_id")
         prev = sessions.get(sid, ("", 0, 0))
-        sessions[sid] = (repo, prev[1] + int(used), prev[2] + int(total))
+        sessions[sid] = (
+            attrs.get("repo") or "",
+            prev[1] + int(attrs["used_hits"]),
+            prev[2] + int(attrs["total_hits"]),
+        )
     return sessions, len(rows)
 
 
-def load_handed(since, until):
-    """(session id, doc path, handed epoch or None, doc updated epoch or None) for the window's sessions."""
-    rows = psql(
-        "SELECT substr(e.src, 9), substr(e.dst, 5), extract(epoch FROM e.first_seen_at)::bigint,"
-        " extract(epoch FROM d.updated_at)::bigint"
-        " FROM edge e JOIN (SELECT DISTINCT attributes->>'session_id' sid FROM event_log"
-        f" WHERE event_name='injection_uptake' AND observed_at >= '{z(since)}'::timestamptz"
-        f" AND observed_at < '{z(until)}'::timestamptz) s ON e.src = 'session:' || s.sid"
-        " LEFT JOIN document d ON 'doc:' || d.source_path = e.dst WHERE e.kind='handed' ORDER BY 1, 2"
-    )
-    return [(s, p, int(t) if t else None, int(u) if u else None) for s, p, t, u in rows]
+def load_handed(edges):
+    """(session id, doc path, handed epoch or None, doc updated epoch or None) from `/uptake-edges`."""
+    return [(e["session_id"], e["path"], e["handed_at"], e["updated_at"]) for e in edges["handed"]]
 
 
-def load_superseded():
+def load_superseded(edges):
     """doc path -> epochs (None = time unknown) at which a `supersedes` edge made it the older note."""
-    rows = psql(
-        "SELECT substr(dst, 5), extract(epoch FROM first_seen_at)::bigint FROM edge"
-        " WHERE kind='supersedes' AND dst LIKE 'doc:%'"
-    )
     out = defaultdict(list)
-    for path, t in rows:
-        out[path].append(int(t) if t else None)
+    for e in edges["superseded"]:
+        out[e["path"]].append(e["at"])
     return out
-
-
-def null_edges_overall():
-    null, total = psql(
-        "SELECT count(*) FILTER (WHERE first_seen_at IS NULL), count(*) FROM edge WHERE kind='handed'"
-    )[0]
-    return int(null), int(total)
 
 
 def transcript_index():
@@ -286,14 +252,11 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
-    refusal = pg_path_refusal(["uptake-by-note (load_handed reads pg edge/document)"])
-    if refusal is not None:
-        print(f"[uptake-by-note] {refusal}", file=sys.stderr)
-        return 2
     since, until = parse_z(args.since), parse_z(args.until)
     events, event_rows = load_events(since, until)
-    handed = load_handed(since, until)
-    superseded = load_superseded()
+    edges = engine_read.uptake_edges(engine_read.DEFAULT_URL, sorted(s for s in events if s))
+    handed = load_handed(edges)
+    superseded = load_superseded(edges)
     index = transcript_index()
     notes = {}
 
@@ -439,7 +402,7 @@ def main():
     out.append(
         f"버린 기준: 파일 mtime 「바뀜」 쌍 {len(mtime_moved)} / {len(timed)} — sync 가 머리말만 다시 써도 mtime 이 움직여 본문 바뀜을 못 가름"
     )
-    null_all, total_all = null_edges_overall()
+    null_all, total_all = edges["handed_null"], edges["handed_total"]
     out.append(
         f"NULL first_seen_at: 창 세션 쌍 {len(null_time)} / {a_total} (표에서 뺌, 0 이 아니라 시각 모름) · "
         f"전체 handed 간선 {null_all} / {total_all}"
