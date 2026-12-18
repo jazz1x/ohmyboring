@@ -1137,6 +1137,73 @@ def test_session_start_stays_python_when_the_binary_does_not_know_it():
         assert entry["timeout"] == 15 and entry["async"] is True
 
 
+def test_a_binary_rolled_back_to_an_old_build_moves_all_four_hooks_back_to_python():
+    """Installed with a new binary, then the binary goes back to a build that exits 2 on every
+    hook: the next install puts this checkout's four registrations back on the Python scripts in
+    place (timeout and async kept, a foreign hook and another checkout's distill untouched) and
+    the warning is true."""
+    with tempfile.TemporaryDirectory() as d:
+        home = _fake_checkout(Path(d) / "home")
+        other = _fake_checkout(Path(d) / "other")
+        settings = Path(d) / "settings.json"
+        with mock.patch.object(agent_wiring, "BORING_HOME", str(home)):
+            agent_wiring.wire_claude_code(settings)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        foreign = {"type": "command", "command": "/usr/local/bin/their-hook", "timeout": 3}
+        data["hooks"]["UserPromptSubmit"].append({"matcher": "", "hooks": [foreign]})
+        data["hooks"]["PreCompact"] = [
+            {
+                "matcher": "",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{other}/drudge/target/release/drudge hook distill",
+                        "timeout": 130,
+                    }
+                ],
+            }
+        ]
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        before = json.loads(settings.read_text(encoding="utf-8"))
+        assert sum("drudge hook" in c for c, _ in _all_commands(before)) == 5
+
+        (home / "drudge" / "target" / "release" / "drudge").write_text(
+            "#!/bin/sh\nexit 2\n", encoding="utf-8"
+        )
+        err = io.StringIO()
+        out = io.StringIO()
+        with (
+            mock.patch.object(agent_wiring, "BORING_HOME", str(home)),
+            redirect_stderr(err),
+            redirect_stdout(out),
+        ):
+            result = agent_wiring.wire_claude_code(settings)
+            again = agent_wiring.wire_claude_code(settings)
+        assert result["changed"] is True and again["changed"] is False
+        after = json.loads(settings.read_text(encoding="utf-8"))
+        commands = dict(_all_commands(after))
+        for role in (
+            "hooks/distill-session.py",
+            "hooks/recall.py",
+            "hooks/rules.py",
+            "agents/claude-code/session-start-recall.py",
+        ):
+            [(c, h)] = [(c, h) for c, h in _all_commands(after) if c.endswith(f"{home}/{role}")]
+            assert not c.startswith(str(home / "drudge")), c
+        assert not any(c.startswith(f"{home}/drudge") for c in commands), commands
+        assert commands["/usr/local/bin/their-hook"]["timeout"] == 3
+        assert commands[f"{other}/drudge/target/release/drudge hook distill"]["timeout"] == 130
+        start = next(h for c, h in _all_commands(after) if c.endswith("session-start-recall.py"))
+        assert start["timeout"] == 15 and start["async"] is True
+        recall = next(h for c, h in _all_commands(after) if c.endswith("/hooks/recall.py"))
+        assert recall["timeout"] == 10
+        assert "moved 4 `drudge hook` registration(s) back" in out.getvalue(), out.getvalue()
+
+
+def _all_commands(data: dict) -> list[tuple[str, dict]]:
+    return [(h["command"], h) for groups in data["hooks"].values() for g in groups for h in g["hooks"]]
+
+
 def test_the_duplicate_check_sees_both_forms_of_session_start():
     """Python script and `drudge hook session-start` side by side inject the card twice; a
     registration whose binary is gone exits 127 at every session start."""
@@ -1909,62 +1976,9 @@ def test_registration_check_counts_distill_per_event_not_across_events():
 
 
 if __name__ == "__main__":
-    test_install_twice_moves_distill_under_both_events_to_drudge_in_place()
-    test_install_from_another_checkout_repoints_distill_in_place_and_keeps_precompact()
-    test_install_with_a_drudge_distill_of_another_checkout_repoints_it_in_place()
-    test_a_binary_that_does_not_know_hook_distill_leaves_settings_alone_and_warns()
-    test_registered_in_one_checkout_installed_from_another_whose_binary_cannot_run_distill()
-    test_a_distill_registered_in_a_deleted_checkout_becomes_this_checkouts_python_hook_in_place()
-    test_the_same_python_distill_twice_under_one_event_is_cut_to_one_when_the_binary_is_old()
-    test_registration_check_counts_distill_per_event_not_across_events()
-    test_install_reports_failure()
-    test_install_returns_success_when_ok()
-    test_hermes_agent_calls_wire_hermes()
-    test_codex_calls_wire_codex()
-    test_unsupported_agent_is_skipped_without_failure()
-    test_kimi_in_enabled_agents_writes_nothing_and_does_not_fail()
-    test_settings_path_override()
-    test_default_path_when_no_override()
-    test_wire_claude_code_adds_session_start()
-    test_the_same_script_under_a_different_path_spelling_is_not_wired_twice()
-    test_existing_duplicate_registrations_are_collapsed()
-    test_wire_hermes_adds_hint_and_weekly()
-    test_install_hermes_briefing_backs_up_existing_scripts()
-    test_wire_hermes_missing_slack_briefing_has_no_side_effects()
-    test_real_hermes_entry_scripts_ship_every_module_they_import()
-    test_hermes_scripts_ship_the_measurement_modules_the_briefing_notices_import_lazily()
-    test_claude_code_hook_commands_pin_the_installing_interpreter()
-    test_wire_claude_code_adds_the_rules_hook_beside_recall()
-    test_drop_duplicate_hooks_removes_a_role_registered_from_a_deleted_checkout()
-    test_pinning_does_not_re_register_a_hook_already_wired_with_bare_python3()
-    test_local_deps_are_transitive_and_reach_the_shared_dir()
-    test_local_deps_skip_the_ohmyboring_package_but_still_raise_for_missing_flat_modules()
-    test_enable_hermes_plugin_appends_to_the_enabled_list()
-    test_enable_hermes_plugin_is_idempotent()
-    test_enable_hermes_plugin_leaves_everything_outside_the_list_byte_identical()
-    test_enable_hermes_plugin_creates_the_block_when_absent()
-    test_enable_hermes_plugin_replaces_an_inline_empty_list()
-    test_wire_hermes_installs_the_plugins_and_enables_them()
-    test_install_hermes_plugin_sweeps_the_first_generation_leftovers()
-    test_install_codex_host_worker_macos_writes_launch_agent()
-    test_codex_host_worker_plist_pins_the_installing_interpreter()
-    test_next_cron_run_finds_next_monday()
-    test_sync_hermes_cron_jobs_adds_managed_job()
-    test_install_places_ingest_worker_and_job_uses_relative_script()
-    test_installed_ingest_worker_imports_resolve_from_the_scripts_dir()
-    test_ingest_worker_skips_session_inside_stability_window()
-    test_sync_hermes_cron_jobs_repairs_blocked_absolute_worker_path()
-    test_install_removes_a_hermes_codex_job_left_by_an_older_install()
-    test_sync_hermes_cron_jobs_a_declared_deliver_sticks_and_repairs_drift()
-    test_sync_hermes_cron_jobs_creates_with_the_declared_deliver()
-    test_wire_claude_code_repoints_roles_registered_from_another_checkout()
-    test_wire_claude_code_leaves_a_strangers_recall_hook_untouched()
-    test_install_moves_this_checkouts_python_recall_and_rules_to_drudge_hook()
-    test_without_the_host_binary_recall_and_rules_stay_python_and_install_warns()
-    test_registration_check_flags_a_drudge_hook_whose_binary_is_missing()
-    test_duplicate_check_sees_the_python_and_drudge_form_of_one_hook_side_by_side()
-    test_duplicate_registrations_count_the_same_role_from_two_checkouts()
-    test_duplicate_registrations_pass_when_every_role_is_registered_once()
-    test_same_script_under_two_different_events_is_not_a_duplicate()
-    test_same_script_twice_under_one_event_is_still_a_duplicate()
-    print("ok - agent_wiring failure propagation + hermes wiring + settings_path")
+    # Every test_* function in this file runs, in definition order: a hand-kept list left four
+    # of them (three of the session-start ones among them) out of guard.sh.
+    tests = [(n, fn) for n, fn in list(globals().items()) if n.startswith("test_") and callable(fn)]
+    for _name, fn in tests:
+        fn()
+    print(f"ok - agent_wiring: {len(tests)} tests ran")

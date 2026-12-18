@@ -843,6 +843,30 @@ case "$(cat "$TMP/hooks-drudge-nobin.out")" in
     ;;
 esac
 
+# Control for the one below: the same SessionStart registration with a binary that runs is wired and
+# green. Without it, a doctor that cannot strip ` hook session-start` off the registered path would
+# call every working registration missing, and the red case below could not tell that from a find.
+make_case "$TMP/hooks-start-ok" yes
+mkdir -p "$TMP/hooks-start-ok/hookbin"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/hooks-start-ok/hookbin/drudge"
+chmod +x "$TMP/hooks-start-ok/hookbin/drudge"
+cat >"$TMP/hooks-start-ok/home/.claude/settings.json" <<JSON
+{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"f=\$(mktemp); cat > \\"\$f\\"; nohup sh -c 'python3 ~/oh-my-boring/hooks/distill-session.py < \\"\$0\\"; rm -f \\"\$0\\"' \\"\$f\\" >/dev/null 2>&1 &"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"python3 ~/oh-my-boring/hooks/recall.py"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"$TMP/hooks-start-ok/hookbin/drudge hook session-start","async":true}]}]}}
+JSON
+if ! run_strict "$TMP/hooks-start-ok" "$TMP/hooks-start-ok.out"; then
+    cat "$TMP/hooks-start-ok.out"
+    echo "FAIL: a session-start hook registered as 'drudge hook session-start' with a running binary must pass strict doctor" >&2
+    exit 1
+fi
+case "$(cat "$TMP/hooks-start-ok.out")" in
+  *"registered hook binary"*"missing or not executable"*)
+    cat "$TMP/hooks-start-ok.out"
+    echo "FAIL: strict doctor called a working session-start registration missing" >&2
+    exit 1
+    ;;
+esac
+echo "ok - a working \`drudge hook session-start\` registration is not called missing"
+
 # The SessionStart hook registered as `drudge hook session-start` with its binary gone is the same
 # red: it exits 127 at every session start, and only the registered binary names it.
 make_case "$TMP/hooks-start-nobin" yes

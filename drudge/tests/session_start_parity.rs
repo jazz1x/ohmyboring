@@ -481,6 +481,14 @@ fn scenes() -> Vec<Value> {
             json!({"stdin": start(json!({"cwd": "$CWD/"}))}),
         ),
         scene(
+            "repo_root_with_trailing_slash_writes_one_entry",
+            json!({"cwd": "repo", "stdin": start(json!({"cwd": "$CWD/"})), "expect_table_files": 1}),
+        ),
+        scene(
+            "repo_root_with_two_trailing_slashes_writes_one_entry",
+            json!({"cwd": "repo", "stdin": start(json!({"cwd": "$CWD//"})), "expect_table_files": 1}),
+        ),
+        scene(
             "relative_cwd",
             json!({"stdin": start(json!({"cwd": "rel/dir"}))}),
         ),
