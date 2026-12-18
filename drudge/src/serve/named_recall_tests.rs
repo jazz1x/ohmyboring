@@ -1,7 +1,7 @@
 //! C-PORT-S2 parity: MCP `recall` answers the bytes the Python door answered when the prompt names
 //! `wiki-NNNN`. `tests/fixtures/named_recall_python.json` (the answers and the
 //! vault's files, written to a temp dir here) is the output of the real Python modules
-//! (`tests/fixtures/named_recall_python_golden.py`): the
+//! (the generator `named_recall_python_golden.py` was deleted with the Python door, C-PORT-DEL1): the
 //! door's `mcp_recall.augment` over a constant engine answer, "(no experience recalled)".
 //!
 //! The Python golden is `<prefix>\n\n<engine answer>`, or the engine answer alone when the door

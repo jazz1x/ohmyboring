@@ -84,7 +84,7 @@ curl -s -m600 -X POST "$URL/sync" >/dev/null
 echo "▶ Running eval …"
 uv run --locked python data/eval/run_eval.py
 
-# Graph path off vs on (C-GRAPHEVAL1) — once, against the main engine only (not the extra URL below).
+# Graph path off vs on (C-GRAPHEVAL1) — once, against the main engine only.
 # Exit != 0 when no pair is valid or a simple lookup loses its answer; the numbers a/b never fail.
 # A run that exits 0 without printing the report line is also a failure.
 echo "▶ Running graph eval (related off vs on) …"
