@@ -96,11 +96,3 @@ if ! printf '%s\n' "$graph_out" | grep -Eq '^multi-hop off [0-9]+/[0-9]+ · on [
   echo "graph eval: report line 'multi-hop off a/v · on b/v' not printed"
   exit 1
 fi
-
-# BORING_EVAL_EXTRA_URL (set: the door's python /search) — the same golden run, once more
-# against that URL, before cleanup drops the fixtures. Both runs must pass 22/22.
-# Unset: nothing below runs and the script is byte-identical to before.
-if [ -n "${BORING_EVAL_EXTRA_URL:-}" ]; then
-  echo "▶ Running eval against $BORING_EVAL_EXTRA_URL (door python /search) …"
-  BORING_URL="$BORING_EVAL_EXTRA_URL" uv run --locked python data/eval/run_eval.py
-fi

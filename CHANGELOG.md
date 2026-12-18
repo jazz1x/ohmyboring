@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+### Removed
+
+- **퇴역한 파이썬 문(`agents/door/`)과 그 문만 쓰던 모듈·스크립트·시험을 지웠다 (C-PORT-DEL1)** — 문 앱·`compact`·`events`·`gap`·`ingest`·`registers`·`store`·`sync`·`verdict`·`search`(pg·rank·retriever·hits)·`recall`(answer·shadow·wiki)·`remember`(writer·conflict·index·pii·render)·`briefing`(generate·daily·schedule)·`adapters/embed`·`entrypoints/http`, `*-parity.py`·`door-contrast`·`e3c1-verify.py`, 호출자 없던 `hook-timing-shim.py`·빈 `__init__.py` 열 개. `make door` 타깃·`agents/door/Dockerfile`·CI 의 문 기동 단계·`eval-gate.sh` 의 `BORING_EVAL_EXTRA_URL` 두 번째 판·`requirements.txt` 의 fastapi/uvicorn/httpx/starlette 도 같이. 문을 되살리는 `make door` 는 이제 없다 — 엔진(`boring-drudge`)이 7700·7710 을 답한다. 남긴 것: `remember/dedup`·`remember/graph`·`agents/door/pg_path_guard.py`(문 밖의 쓰는 곳이 있다).
+
 ### Changed
 
 - **카드 크론 넷이 Rust 카드 입구(`run-*.sh` → `drudge card run`)를 부른다 (C-PORT-S9-6)** — 기본 크론(`morning-card` · `weekly-card`)의 `script` 와 설치기가 `~/.hermes/scripts` 로 복사하는 목록이 `.py` 에서 `.sh` 로. 설치기는 `.sh` 입구의 import 를 읽지 않는다. 옛 `run-*.py` 는 되돌리기용으로 남긴다. 배달은 S9 날.
