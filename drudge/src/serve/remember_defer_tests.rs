@@ -135,6 +135,7 @@ async fn event_ids(s: &AppState, name: &str) -> Vec<i64> {
             run_id: None,
             workflow: None,
             since_hours: None,
+            before_id: None,
         })
         .await
         .unwrap()
@@ -262,6 +263,7 @@ async fn sync_indexing_the_note_first_leaves_one_document_and_no_second_edge() {
                 run_id: None,
                 workflow: None,
                 since_hours: None,
+                before_id: None,
             })
             .await
             .unwrap();
@@ -288,6 +290,7 @@ async fn refusals(s: &AppState) -> Vec<Value> {
             run_id: None,
             workflow: None,
             since_hours: None,
+            before_id: None,
         })
         .await
         .unwrap()
@@ -389,6 +392,7 @@ async fn the_worker_rechecks_owner_authorship_before_writing_the_edge() {
                 run_id: None,
                 workflow: None,
                 since_hours: None,
+                before_id: None,
             })
             .await
             .unwrap();
