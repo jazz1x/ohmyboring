@@ -1672,6 +1672,9 @@ done
   echo "ok - an unusable spool dir fails readiness" )
 
 ( make_case "$TMP/spool-mode-override" yes
+  # spool-only reads the log, and a log that is not there is red (d4c): the fixture has an empty one
+  mkdir -p "$TMP/spool-mode-override/home/.cache/oh-my-boring"
+  : >"$TMP/spool-mode-override/home/.cache/oh-my-boring/events.ndjson"
   if ! DOCTOR_EVENT_SINK_MODE=spool run_strict "$TMP/spool-mode-override" "$TMP/spool-mode-override.out"; then
       cat "$TMP/spool-mode-override.out"
       echo "FAIL: a deliberate spool-mode override must warn, not fail readiness" >&2

@@ -676,7 +676,6 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
         params.push(("since_hours", since.as_str()));
     }
     let log = events::spool_path(env);
-    let mut note = "";
     let rows = if events::sink_url(env).is_some() {
         // The engine is the store. The spool holds rows only where a write to the engine failed, so
         // reading it in place of a failed engine read would turn "cannot read" into "none".
@@ -699,9 +698,8 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
             Err(e) => return unmeasured(&e),
         }
     } else {
-        // spool-only and nothing was ever written: none, and the line says it is not a read
-        note = " (no log file yet)";
-        Vec::new()
+        // A path with no file cannot be told from a path with a letter wrong; an empty file is "none".
+        return unmeasured(&format!("cannot measure — no log file at {log}"));
     };
     // a row whose time cannot be read cannot be placed outside the window, so it counts (as d4 does)
     let failures: Vec<&Map<String, Value>> = rows
@@ -710,7 +708,7 @@ pub async fn recent_card_press_failures(env: &Env, max: i64, hours: Option<i64>)
         .filter(|e| parse_ts(&text_of(e, "ts")).is_none_or(|ts| ts >= cutoff))
         .collect();
     out.stdout = format!(
-        "{} card press failure(s) in the last {hours}h{note} log={log}\n",
+        "{} card press failure(s) in the last {hours}h log={log}\n",
         failures.len()
     );
     if failures.is_empty() {
@@ -1157,12 +1155,41 @@ mod tests {
     }
 
     #[test]
-    fn in_spool_mode_a_missing_log_is_none_and_says_so() {
+    fn in_spool_mode_a_missing_log_is_rc2_with_its_path_not_a_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("no-such.ndjson");
+        // the file that holds the failure is one.ndjson; the path handed over has a letter missing
+        std::fs::write(
+            dir.path().join("one.ndjson"),
+            serde_json::json!({"ts": Utc::now().to_rfc3339(), "event": "card_press_failed",
+                "stage": "s", "reason": "r"})
+            .to_string(),
+        )
+        .unwrap();
+        let wrong = dir.path().join("one.ndjsn").to_string_lossy().into_owned();
+        let out = press_at(&wrong, 24, 3);
+        assert_eq!(out.exit, 2, "{}", out.stdout);
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.stderr
+                .contains(&format!("cannot measure — no log file at {wrong}")),
+            "{}",
+            out.stderr
+        );
+    }
+
+    #[test]
+    fn in_spool_mode_an_empty_log_file_is_none_rc0() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("empty.ndjson");
+        std::fs::write(&log, "").unwrap();
         let out = press_at(&log.to_string_lossy(), 24, 3);
         assert_eq!(out.exit, 0, "{}", out.stderr);
-        assert!(out.stdout.contains("(no log file yet)"), "{}", out.stdout);
+        assert!(
+            out.stdout
+                .starts_with("0 card press failure(s) in the last 24h log="),
+            "{}",
+            out.stdout
+        );
     }
 
     #[test]

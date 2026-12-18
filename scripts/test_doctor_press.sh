@@ -60,12 +60,24 @@ mkdir "$log"  # exists, and cannot be read as a file
 scene "✗" "cannot measure card press failures — drudge events recent-card-press-failures exited 2: [events] cannot read" \
     "unreadable spool = red with the reason on the line"
 
-# Spool-only and no log file: nothing was ever written, so none — and the line says which it is.
+# Spool-only and no log file at the path: a path with a letter wrong cannot be told from "none", so it
+# is red with the path on the line. The real file holds a failure the wrong path would hide.
 rm -rf "$log"
-scene "✓" "0 card press failure(s) in the last 24h" "spool-only, no log file yet = none"
+real_log="$tmp/home/.cache/oh-my-boring/one.ndjson"
+row card_press_failed 1 draft_post "behind the typo" >"$real_log"
+log="$tmp/home/.cache/oh-my-boring/one.ndjsn"
+scene "✗" "cannot measure card press failures — drudge events recent-card-press-failures exited 2: [events] cannot measure — no log file at $log" \
+    "spool-only, no log file at the path = red with the path, not 0"
+
+# A file that is there and empty is none (control). doctor shows drudge's own line as well as its mark;
+# only the raw line (no mark) comes from the echo, so it proves the output is not hidden.
+log="$real_log"
+: >"$log"
+scene "✓" "0 card press failure(s) in the last 24h" "spool-only, empty log file = none"
 case "$out" in
-    *"(no log file yet)"*) echo "ok - green output is not hidden: the no-log note is shown" ;;
-    *) echo "FAIL: green output hid the no-log note"; fails=$((fails + 1)) ;;
+    *"
+0 card press failure(s) in the last 24h log=$log"*) echo "ok - green output is not hidden: drudge's own line is shown" ;;
+    *) echo "FAIL: green output hid drudge's own line"; fails=$((fails + 1)) ;;
 esac
 
 # The engine is the sink (the production default). A dead or wrong-shaped engine is not "no failures",
