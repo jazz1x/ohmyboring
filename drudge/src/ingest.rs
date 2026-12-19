@@ -240,6 +240,8 @@ impl GraphExtractor for FrontmatterGraphExtractor {
             stats.edges += 1;
         }
 
+        write_mention_edges(lookup, tx, path, body, stats).await?;
+
         // temporal-fact claims — (subject,predicate)→value, a new value supersedes the old.
         // valid_from = when the claim became true (chronological ordering). value embedding via bge-m3 (no generation).
         if !front.claims.is_empty() {
@@ -344,6 +346,113 @@ async fn claim_aliases(
     lookup
         .subject_aliases(tx, &keys.into_iter().collect::<Vec<_>>())
         .await
+}
+
+/// The notes a note names by number in its body: `wiki-` + exactly 11 digits (not followed by
+/// another digit), the note's own number left out, each target once in first-seen order. Shorter
+/// forms and bare numbers are not mentions. `body` is read as given: the caller has already
+/// removed the front matter. Code blocks inside the body count like any other text.
+fn mentioned_note_stems(body: &str, own_stem: &str) -> Vec<String> {
+    const DIGITS: usize = 11;
+    let mut stems: Vec<String> = Vec::new();
+    for (at, _) in body.match_indices("wiki-") {
+        let digits = &body.as_bytes()[at + 5..];
+        let run = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+        if run != DIGITS {
+            continue;
+        }
+        let stem = &body[at..at + 5 + DIGITS];
+        if stem != own_stem && !stems.iter().any(|s| s == stem) {
+            stems.push(stem.to_owned());
+        }
+    }
+    stems
+}
+
+/// The paths a note's body names that have a `document` row, sorted (a mention of a note that is
+/// not here is prose, not a link). One read for all of them: every width spelling of each number
+/// is asked at once and the first that exists wins, as `DocLookup::resolve_path` does.
+async fn mention_targets(
+    lookup: DocLookup<'_>,
+    tx: &Transaction<'_>,
+    path: &str,
+    body: &str,
+) -> Result<Vec<String>> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let own_stem = name.strip_suffix(".md").unwrap_or(name);
+    let stems = mentioned_note_stems(body, own_stem);
+    if stems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let spelled: Vec<Vec<String>> = stems
+        .iter()
+        .map(|stem| {
+            let target = if dir.is_empty() {
+                format!("{stem}.md")
+            } else {
+                format!("{dir}/{stem}.md")
+            };
+            crate::store::wiki_path_spellings(&target)
+        })
+        .collect();
+    let asked: Vec<String> = spelled.iter().flatten().cloned().collect();
+    let known = lookup.known(tx, &asked).await?;
+    let mut found: Vec<String> = spelled
+        .into_iter()
+        .filter_map(|options| options.into_iter().find(|p| known.contains(p)))
+        .filter(|p| p != path)
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// The `doc —mentions→ doc` edges of a changed note, regenerated whole (judge `None`, like
+/// `in_project`/`tagged`): a number the body no longer names loses its edge.
+async fn write_mention_edges(
+    lookup: DocLookup<'_>,
+    tx: &Transaction<'_>,
+    path: &str,
+    body: &str,
+    stats: &mut Stats,
+) -> Result<()> {
+    let targets = mention_targets(lookup, tx, path, body).await?;
+    put_mention_edges(lookup, tx, path, &targets, stats).await
+}
+
+async fn put_mention_edges(
+    lookup: DocLookup<'_>,
+    tx: &Transaction<'_>,
+    path: &str,
+    targets: &[String],
+    stats: &mut Stats,
+) -> Result<()> {
+    Store::replace_mentions_on(lookup, tx, path, targets).await?;
+    stats.mentions += targets.len();
+    stats.edges += targets.len();
+    Ok(())
+}
+
+/// Heal for an unchanged note: the same edges, written only when the ones held differ from what
+/// the body and the notes that exist now say — a target that arrived after this note was
+/// ingested, or a target that is gone. A note whose body names no number is not read at all: its
+/// edges can only be stale after a content change, which takes the full path above. No
+/// embedding, no model: this is how the notes ingested before `mentions` existed get theirs.
+async fn heal_mention_edges(
+    lookup: DocLookup<'_>,
+    tx: &Transaction<'_>,
+    path: &str,
+    body: &str,
+    stats: &mut Stats,
+) -> Result<()> {
+    let targets = mention_targets(lookup, tx, path, body).await?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    if lookup.mention_targets(tx, path).await? == targets {
+        return Ok(());
+    }
+    put_mention_edges(lookup, tx, path, &targets, stats).await
 }
 
 /// The `(kind, dst)` of the `doc —claims→ claim` edges `sorted_claims(front, aliases)` writes.
@@ -522,6 +631,8 @@ pub struct Stats {
     pub claims: usize,
     /// Claims re-asserted with no change — no embedding, no new row. Reported, not hidden.
     pub claims_unchanged: usize,
+    /// `mentions` edges written (also counted in `edges`).
+    pub mentions: usize,
     pub edges: usize,
 }
 
@@ -544,6 +655,7 @@ impl Stats {
             concepts,
             claims,
             claims_unchanged,
+            mentions,
             edges,
         } = *other;
         self.scanned += scanned;
@@ -560,6 +672,7 @@ impl Stats {
         self.concepts += concepts;
         self.claims += claims;
         self.claims_unchanged += claims_unchanged;
+        self.mentions += mentions;
         self.edges += edges;
     }
 }
@@ -818,6 +931,7 @@ async fn ingest_steps<C: Chunker, G: GraphExtractor, E: Embed>(
         // reinserts every edge, resetting each edge's `first_seen_at` on every sync). Edges are
         // cleared only for changed notes (below); here only missing claim edges are inserted.
         heal_claim_edges(store.doc_lookup(), tx, &front, stats).await?;
+        heal_mention_edges(store.doc_lookup(), tx, path, &body, stats).await?;
         stats.unchanged += 1;
         return Ok(FileOutcome::Unchanged);
     }
@@ -999,13 +1113,30 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
         ShaVerdict, SubjectAliases, canon, claim_key, collect_target_paths, content_sha, group_key,
-        has_han, is_managed_path, judge_sha, sha256, slugify, sorted_claims, strip_nul,
+        has_han, is_managed_path, judge_sha, mentioned_note_stems, sha256, slugify, sorted_claims,
+        strip_nul,
     };
     use crate::frontmatter::{self, FrontMatter};
     use std::path::{Path, PathBuf};
 
     fn note(relates_to: &str) -> String {
         format!("---\ntitle: t\nkind: note\nrelates_to:\n- \"[[{relates_to}]]\"\n---\n본문\n")
+    }
+
+    #[test]
+    fn mentions_name_other_notes_by_eleven_digit_number() {
+        let body = "see wiki-00000037040 and wiki-00000000099, again wiki-00000037040, \
+            self wiki-00000000042, short wiki-00037041, bare 37037, long wiki-000000370400.\n";
+        assert_eq!(
+            mentioned_note_stems(body, "wiki-00000000042"),
+            vec!["wiki-00000037040", "wiki-00000000099"]
+        );
+        let ruled = "---\nsee wiki-00000000007\n---\nafter\n```\nwiki-00000000008\n```\n";
+        assert_eq!(
+            mentioned_note_stems(ruled, "wiki-00000000042"),
+            vec!["wiki-00000000007", "wiki-00000000008"],
+            "the body is read as given, rules and code fences included"
+        );
     }
 
     #[test]

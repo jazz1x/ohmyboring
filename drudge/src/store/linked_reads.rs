@@ -1,0 +1,249 @@
+//! C-ONTO1-O2b: the reads the `neighbors` tool adds — the notes one note is linked to by a
+//! `mentions` or `supersedes` edge, in both directions, and what each of them is (title, kind,
+//! decision, handoff). One read per route: pg SQL on `edge`/`node`/`document`, or the same rows
+//! from Surreal. The incoming side is found by `dst` (index `edge_dst` on both backends).
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use super::vector_route::VectorRoute;
+use super::vector_surreal::{SurrealClient, first_statement, text, texts};
+use super::{MENTIONS_KIND, Store};
+
+/// The edge kinds a note is linked to other notes by: what it names and what it replaced.
+pub const LINK_KINDS: [&str; 2] = ["supersedes", MENTIONS_KIND];
+
+/// Tags that mark a session hand-over note (both spellings exist in the vault).
+const HANDOFF_TAGS: [&str; 2] = ["session-handoff", "session_handoff"];
+
+/// One link of a note: the other note's path, the edge kind, and which way the edge points.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkEdge {
+    pub other: String,
+    pub relation: String,
+    /// `true`: the asked note is the edge's `src` (it names, or replaced, `other`).
+    pub outgoing: bool,
+}
+
+/// What the store already knows of a note: nothing is read from the vault file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoteBrief {
+    pub title: Option<String>,
+    pub project: String,
+    pub kind: String,
+    /// A `session-handoff` / `session_handoff` tag.
+    pub handoff: bool,
+    /// The note states a claim of kind `decision` (its claim node's `outcome`).
+    pub decision: bool,
+}
+
+impl NoteBrief {
+    fn of(title: Option<String>, project: String, kind: String, tags: &[String]) -> Self {
+        Self {
+            title,
+            project,
+            kind,
+            handoff: tags.iter().any(|t| HANDOFF_TAGS.contains(&t.as_str())),
+            decision: false,
+        }
+    }
+}
+
+impl Store {
+    /// The paths among `paths` that have a `document` row.
+    ///
+    /// # Errors
+    /// The backend's query failed.
+    pub async fn docs_present(&self, paths: &[String]) -> Result<HashSet<String>> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => Ok(self
+                .db()
+                .await?
+                .query(
+                    "SELECT source_path FROM document WHERE source_path = ANY($1);",
+                    &[&paths],
+                )
+                .await
+                .context("docs present")?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()),
+            VectorRoute::Surreal(client) => client.known_paths(paths).await,
+        }
+    }
+
+    /// Every `mentions` and `supersedes` link of `path`, both directions, each once, sorted.
+    ///
+    /// # Errors
+    /// The backend's query failed.
+    pub async fn link_edges(&self, path: &str) -> Result<Vec<LinkEdge>> {
+        let mut edges = match &self.vector_route {
+            VectorRoute::Pgvector => self.link_edges_pg(path).await?,
+            VectorRoute::Surreal(client) => client.link_edges(path).await?,
+        };
+        edges.sort();
+        edges.dedup();
+        Ok(edges)
+    }
+
+    async fn link_edges_pg(&self, path: &str) -> Result<Vec<LinkEdge>> {
+        let doc_id = format!("doc:{path}");
+        let kinds: Vec<String> = LINK_KINDS.iter().map(|k| (*k).to_owned()).collect();
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT dst, kind, true FROM edge WHERE src = $1 AND kind = ANY($2)
+                 UNION ALL
+                 SELECT src, kind, false FROM edge WHERE dst = $1 AND kind = ANY($2)
+                                                     AND src LIKE 'doc:%';",
+                &[&doc_id, &kinds],
+            )
+            .await
+            .context("link edges")?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let other: String = r.get(0);
+                Some(LinkEdge {
+                    other: other.strip_prefix("doc:")?.to_owned(),
+                    relation: r.get(1),
+                    outgoing: r.get(2),
+                })
+            })
+            .collect())
+    }
+
+    /// The briefs of `paths`, keyed by path (a path with no `document` row is absent).
+    ///
+    /// # Errors
+    /// The backend's query failed.
+    pub async fn note_briefs(&self, paths: &[String]) -> Result<HashMap<String, NoteBrief>> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                let rows = self
+                    .db()
+                    .await?
+                    .query(
+                        "SELECT d.source_path, d.title, d.project, d.kind, d.tags,
+                                EXISTS (SELECT 1 FROM edge e JOIN node n ON n.id = e.dst
+                                        WHERE e.src = 'doc:' || d.source_path
+                                          AND e.kind = 'claims' AND n.outcome = 'decision')
+                         FROM document d WHERE d.source_path = ANY($1);",
+                        &[&paths],
+                    )
+                    .await
+                    .context("note briefs")?;
+                Ok(rows
+                    .iter()
+                    .map(|r| {
+                        let tags: Vec<String> = r.get(4);
+                        let mut brief = NoteBrief::of(r.get(1), r.get(2), r.get(3), &tags);
+                        brief.decision = r.get(5);
+                        (r.get(0), brief)
+                    })
+                    .collect())
+            }
+            VectorRoute::Surreal(client) => client.note_briefs(paths).await,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OtherKind {
+    other: String,
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct BriefRow {
+    source_path: String,
+    #[serde(default)]
+    title: Option<String>,
+    project: String,
+    kind: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct EdgeEnds {
+    src: String,
+    dst: String,
+}
+
+#[derive(Deserialize)]
+struct Cid {
+    cid: String,
+}
+
+impl SurrealClient {
+    /// `Store::link_edges`.
+    pub(super) async fn link_edges(&self, path: &str) -> Result<Vec<LinkEdge>> {
+        let doc_id = text(&format!("doc:{path}"));
+        let kinds: Vec<String> = LINK_KINDS.iter().map(|k| (*k).to_owned()).collect();
+        let sql = format!(
+            "SELECT dst AS other, kind FROM edge WHERE src = {doc_id} AND kind INSIDE {k};
+             SELECT src AS other, kind FROM edge WHERE dst = {doc_id} AND kind INSIDE {k}
+                 AND string::starts_with(src, 'doc:');",
+            k = texts(&kinds)
+        );
+        let mut answers = self.rows::<OtherKind>(&sql).await?.into_iter();
+        let mut out = Vec::new();
+        for outgoing in [true, false] {
+            let rows = answers
+                .next()
+                .context("link edges answered too few statements")?;
+            out.extend(rows.into_iter().filter_map(|r| {
+                Some(LinkEdge {
+                    other: r.other.strip_prefix("doc:")?.to_owned(),
+                    relation: r.kind,
+                    outgoing,
+                })
+            }));
+        }
+        Ok(out)
+    }
+
+    /// `Store::note_briefs`.
+    pub(super) async fn note_briefs(&self, paths: &[String]) -> Result<HashMap<String, NoteBrief>> {
+        let mut briefs = HashMap::new();
+        for batch in paths.chunks(500) {
+            let sql = format!(
+                "SELECT source_path, title, project, kind, tags FROM document WHERE source_path IN {};",
+                texts(batch)
+            );
+            for r in first_statement(&sql, self.rows::<BriefRow>(&sql).await?)? {
+                briefs.insert(
+                    r.source_path,
+                    NoteBrief::of(r.title, r.project, r.kind, &r.tags),
+                );
+            }
+            let ids: Vec<String> = batch.iter().map(|p| format!("doc:{p}")).collect();
+            let edge_sql = format!(
+                "SELECT src, dst FROM edge WHERE kind = 'claims' AND src INSIDE {};",
+                texts(&ids)
+            );
+            let claims: Vec<EdgeEnds> =
+                first_statement(&edge_sql, self.rows::<EdgeEnds>(&edge_sql).await?)?;
+            let dsts: Vec<String> = claims.iter().map(|e| e.dst.clone()).collect();
+            let node_sql = format!(
+                "SELECT cid FROM node WHERE outcome = 'decision' AND cid INSIDE {};",
+                texts(&dsts)
+            );
+            let decisions: HashSet<String> =
+                first_statement(&node_sql, self.rows::<Cid>(&node_sql).await?)?
+                    .into_iter()
+                    .map(|n| n.cid)
+                    .collect();
+            for e in claims.into_iter().filter(|e| decisions.contains(&e.dst)) {
+                if let Some(brief) = e.src.strip_prefix("doc:").and_then(|p| briefs.get_mut(p)) {
+                    brief.decision = true;
+                }
+            }
+        }
+        Ok(briefs)
+    }
+}
