@@ -51,7 +51,34 @@ fn nanos() -> u128 {
         .as_nanos()
 }
 
-async fn pg_store() -> Store {
+/// Raw access to the backend under the store, for states the engine's own calls never leave.
+enum Raw {
+    Pg(tokio_postgres::Client),
+    Surreal(SurrealClient),
+}
+
+impl Raw {
+    /// Drop a note's `document` row and nothing else: its edges stay, as when a delete dies
+    /// half way.
+    async fn drop_document_row(&self, path: &str) {
+        match self {
+            Self::Pg(db) => {
+                db.execute("DELETE FROM document WHERE source_path = $1;", &[&path])
+                    .await
+                    .unwrap();
+            }
+            Self::Surreal(c) => {
+                let sql = format!(
+                    "DELETE document WHERE source_path = {};",
+                    serde_json::to_string(path).unwrap()
+                );
+                c.run(&sql).await.unwrap();
+            }
+        }
+    }
+}
+
+async fn pg_store() -> (Store, Raw) {
     let dsn = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
     let store = Store::open(&dsn, DIM).await.expect("open store");
     // Notes of other tests would be a second vector top-1.
@@ -62,10 +89,10 @@ async fn pg_store() -> Store {
     )
     .await
     .unwrap();
-    store
+    (store, Raw::Pg(db))
 }
 
-async fn surreal_store() -> Store {
+async fn surreal_store() -> (Store, Raw) {
     let dsn = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let ns = format!("onto2b_{}", nanos());
@@ -76,10 +103,11 @@ async fn surreal_store() -> Store {
     .unwrap();
     let client = SurrealClient::new(config.settings(&|n| std::env::var(n).ok()).unwrap()).unwrap();
     client.fill_from(&pg).await.expect("lay the tables down");
-    Store::open(&dsn, DIM)
+    let store = Store::open(&dsn, DIM)
         .await
         .unwrap()
-        .with_vector_route(VectorRoute::Surreal(client))
+        .with_vector_route(VectorRoute::Surreal(client.clone()));
+    (store, Raw::Surreal(client))
 }
 
 fn note(title: &str, tags: &[&str], claim_kind: Option<&str>, body: &str) -> String {
@@ -121,7 +149,7 @@ async fn sync(store: &Store, embed: &FixedEmbed, dir: &str) {
     }
 }
 
-async fn scenario(store: &Store) {
+async fn scenario(store: &Store, raw: &Raw) {
     // Small numbers, so the same note is also reachable as `wiki-7001` (four digits).
     let id = |n: u32| format!("wiki-{:011}", 7000 + n);
     let dir = tempdir().expect("vault dir");
@@ -250,6 +278,67 @@ async fn scenario(store: &Store) {
         "without a vault directory the number cannot be placed"
     );
 
+    // Links to a note whose `document` row is gone (a delete that died half way leaves the
+    // edges): the note is not shown and not counted, in either direction.
+    let (ghost_in, ghost_out) = (path(8), path(9));
+    fs::write(
+        &ghost_in,
+        note("ghost in", &[], None, &format!("names {}", id(1))),
+    )
+    .unwrap();
+    fs::write(&ghost_out, note("ghost out", &[], None, "ghost out")).unwrap();
+    sync(store, &embed, &root).await;
+    store
+        .supersedes_in_tx(&[[a.clone(), ghost_out.clone()]], None)
+        .await
+        .unwrap();
+    let before = graph::query(store, &ask, wiki, &id(1)).await.unwrap();
+    assert_eq!(
+        before.linked_total, 7,
+        "control: both ghosts are linked while their rows exist"
+    );
+    raw.drop_document_row(&ghost_in).await;
+    raw.drop_document_row(&ghost_out).await;
+    // Gone from the vault too, or the next sync reads them back.
+    fs::remove_file(&ghost_in).unwrap();
+    fs::remove_file(&ghost_out).unwrap();
+    let after = graph::query(store, &ask, wiki, &id(1)).await.unwrap();
+    assert_eq!(after.linked_total, 5, "a note with no row is not counted");
+    assert!(
+        after
+            .linked
+            .iter()
+            .all(|l| l.path != ghost_in && l.path != ghost_out),
+        "a note with no row is not shown: {:?}",
+        after.linked
+    );
+    assert_eq!(after.linked.len(), 5);
+
+    // The same pair linked both ways: one row per edge kind, each counted.
+    let (m, n) = (path(21), path(22));
+    fs::write(&m, note("m", &[], None, &format!("m names {}", id(22)))).unwrap();
+    fs::write(&n, note("n", &[], None, "n")).unwrap();
+    sync(store, &embed, &root).await;
+    store
+        .supersedes_in_tx(&[[m.clone(), n.clone()]], None)
+        .await
+        .unwrap();
+    let pair = graph::query(store, &ask, wiki, &id(21)).await.unwrap();
+    let shown: Vec<(&str, &str, &str)> = pair
+        .linked
+        .iter()
+        .map(|l| (l.relation.as_str(), l.direction, l.path.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("supersedes", "out", n.as_str()),
+            ("mentions", "out", n.as_str())
+        ],
+        "the same note twice, once per kind"
+    );
+    assert_eq!(pair.linked_total, 2);
+
     // A note many name: capped, total said.
     for n in 0..45_u32 {
         fs::write(
@@ -278,8 +367,32 @@ async fn scenario(store: &Store) {
         ],
         "the cut keeps supersedes first, then outgoing before incoming"
     );
+    // The whole cut, by path: supersedes out, supersedes in, mentions out, then the notes that
+    // name the entry note in path order. Computed here, so both backends meet the same list.
+    let mut namers: Vec<String> = (0..45_u32)
+        .map(|k| format!("{root}/wiki-{:011}.md", 8000 + k))
+        .collect();
+    namers.push(d.clone());
+    namers.sort();
+    let expected: Vec<(String, &str, String)> = [
+        ("supersedes", "out", f.clone()),
+        ("supersedes", "in", g.clone()),
+        ("mentions", "out", b.clone()),
+        ("mentions", "out", c.clone()),
+    ]
+    .into_iter()
+    .map(|(r, dir, p)| (r.to_owned(), dir, p))
+    .chain(namers.into_iter().map(|p| ("mentions".to_owned(), "in", p)))
+    .take(LINKED_CAP)
+    .collect();
+    let got: Vec<(String, &str, String)> = busy
+        .linked
+        .iter()
+        .map(|l| (l.relation.clone(), l.direction, l.path.clone()))
+        .collect();
+    assert_eq!(got, expected, "the cut list, in order");
 
-    for n in [1, 2, 3, 4, 5, 6, 7] {
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 21, 22] {
         store.delete_document(&path(n)).await.unwrap();
     }
     for n in 0..45_u32 {
@@ -296,11 +409,13 @@ async fn pg_neighbors_enter_at_a_named_note_and_list_its_links() {
         eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
         return;
     }
-    scenario(&pg_store().await).await;
+    let (store, raw) = pg_store().await;
+    scenario(&store, &raw).await;
 }
 
 #[tokio::test]
 #[ignore = "needs a throwaway pg + surreal: see the run command in this file's header"]
 async fn surreal_neighbors_enter_at_a_named_note_and_list_its_links() {
-    scenario(&surreal_store().await).await;
+    let (store, raw) = surreal_store().await;
+    scenario(&store, &raw).await;
 }

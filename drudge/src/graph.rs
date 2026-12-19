@@ -103,6 +103,11 @@ async fn named_anchor(
 /// The links of `path`, capped, with what the store knows of each shown note.
 async fn linked_of(store: &Store, path: &str) -> Result<(Vec<LinkedNote>, usize)> {
     let mut edges: Vec<LinkEdge> = store.link_edges(path).await?;
+    // An edge can outlive the note it reaches (a delete that died half way): that note is not
+    // a link to show, and not one to count.
+    let others: Vec<String> = edges.iter().map(|e| e.other.clone()).collect();
+    let present = store.docs_present(&others).await?;
+    edges.retain(|e| present.contains(&e.other));
     let total = edges.len();
     edges.sort_by(|a, b| {
         (a.relation != "supersedes", !a.outgoing, &a.other).cmp(&(
