@@ -1482,16 +1482,16 @@ impl Fixture {
     }
 }
 
-/// C-ONTO1-O2: a `mentions` edge is not a shared node. P names Y and replaced it, Q names Y: the
-/// notes share one node, below the floor of two, so a change to P does not dirty Q and the
-/// changed-only run writes what the full pass writes.
-#[tokio::test]
-async fn mentions_do_not_dirty_the_note_that_names_the_same_note() {
-    let Some(fx) = Fixture::new().await else {
-        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
-        return;
-    };
-    for id in [801, 802, 803] {
+/// C-ONTO1-O2: P (801) changes; P and Q (802) point at the same two notes (803, 804) with the
+/// edge kinds given. Whether the changed-only run visits Q, after a changed-only run has been
+/// checked against the full pass. The projection holds a group of linked notes first, so a
+/// changed set (not the empty-projection fallback) is what `projection_scope` answers.
+async fn dirty_q_when_p_and_q_point_at_two_notes(p_kind: &str, q_kind: &str) -> bool {
+    let fx = Fixture::new()
+        .await
+        .expect("BORING_TEST_DATABASE_URL is set");
+    fx.put_groups(1).await;
+    for id in [801, 802, 803, 804] {
         // One project each: notes of a project with few links are visited for that reason alone.
         fx.put_note(id, &format!("proj-mention-{id}"), &[], u64::from(id), DAY)
             .await;
@@ -1505,13 +1505,15 @@ async fn mentions_do_not_dirty_the_note_that_names_the_same_note() {
     .expect("connect");
     tokio::spawn(conn);
     let node = |id: u32| format!("doc:{}", fx.path(id).to_string_lossy());
-    for (src, kind) in [(801, "mentions"), (801, "supersedes"), (802, "mentions")] {
-        db.execute(
-            "INSERT INTO edge (src, dst, kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING;",
-            &[&node(src), &node(803), &kind],
-        )
-        .await
-        .expect("edge");
+    for (src, kind) in [(801, p_kind), (802, q_kind)] {
+        for dst in [803, 804] {
+            db.execute(
+                "INSERT INTO edge (src, dst, kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING;",
+                &[&node(src), &node(dst), &kind],
+            )
+            .await
+            .expect("edge");
+        }
     }
     // P changes.
     fx.put_note(801, "proj-mention-801", &[], 801, Duration::ZERO)
@@ -1521,14 +1523,33 @@ async fn mentions_do_not_dirty_the_note_that_names_the_same_note() {
         dirty.contains("wiki-0801.md"),
         "the changed note: {dirty:?}"
     );
-    assert!(
-        !dirty.contains("wiki-0802.md"),
-        "Q shares only a mentioned note with P: {dirty:?}"
-    );
     let before = fx.contents();
     fx.project(false).await;
     let by_changed = fx.contents();
     fx.restore(&before);
     fx.project(true).await;
     assert_eq!(by_changed, fx.contents(), "changed-only run == full pass");
+    dirty.contains("wiki-0802.md")
+}
+
+#[tokio::test]
+async fn mentions_do_not_dirty_a_note_that_replaced_the_same_notes() {
+    if std::env::var("BORING_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    }
+    // The changed note only names them, the other replaced them, and the reverse.
+    assert!(
+        !dirty_q_when_p_and_q_point_at_two_notes("mentions", "supersedes").await,
+        "P names, Q replaced: no shared node"
+    );
+    assert!(
+        !dirty_q_when_p_and_q_point_at_two_notes("supersedes", "mentions").await,
+        "P replaced, Q names: no shared node"
+    );
+    // Control: two replaced notes in common do dirty the other note.
+    assert!(
+        dirty_q_when_p_and_q_point_at_two_notes("supersedes", "supersedes").await,
+        "P and Q both replaced the same two notes"
+    );
 }

@@ -456,6 +456,11 @@ async fn heal_mention_edges(
         return Ok(());
     }
     let targets = resolve_mentions(lookup, tx, path, &stems).await?;
+    if targets.is_empty() {
+        // Every number it names is prose now: the edges held to a target that went were removed
+        // with it, and a body that changed takes the full path. No second read to ask.
+        return Ok(());
+    }
     if lookup.mention_targets(tx, path).await? == targets {
         return Ok(());
     }

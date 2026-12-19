@@ -500,3 +500,95 @@ async fn surreal_mentions_are_not_shared_nodes() {
     let (store, read) = surreal_store().await;
     counts_ignore_mentions(&store, &read).await;
 }
+
+/// Each side of the count is filtered on its own. One note names X and Y in its body and nothing
+/// else; the other replaced X and Y: they share no node of one kind, so neither has a neighbour,
+/// as before `mentions` existed. Both directions, asked from both notes: a filter on the asking
+/// note's own nodes and a filter on the other note's nodes are each the only thing that keeps
+/// one of the four answers empty.
+async fn mentions_are_filtered_on_each_side(store: &Store, read: &Reader) {
+    for (round, names_first) in [(0_u128, true), (100, false)] {
+        let base = (nanos() % 90_000_000_000) + 1 + round;
+        let id = |n: u128| format!("wiki-{:011}", base + n);
+        let dir = tempdir().expect("vault dir");
+        let root = dir.path().to_string_lossy().into_owned();
+        let path = |n: u128| format!("{root}/{}.md", id(n));
+        let (x, y, p, q) = (path(0), path(1), path(2), path(3));
+        // `namer` only names X and Y; `replacer` only replaced them.
+        let (namer, replacer) = if names_first { (&p, &q) } else { (&q, &p) };
+        fs::write(&x, note("target x")).unwrap();
+        fs::write(&y, note("target y")).unwrap();
+        for file in [&p, &q] {
+            let body = if file == namer {
+                format!("names {} and {}", id(0), id(1))
+            } else {
+                "replaces two notes".to_owned()
+            };
+            fs::write(file, note(&body)).unwrap();
+        }
+        let embed = CountingEmbed(AtomicUsize::new(0));
+        sync(store, &embed, &root).await;
+        sync(store, &embed, &root).await;
+        store
+            .supersedes_in_tx(
+                &[[replacer.clone(), x.clone()], [replacer.clone(), y.clone()]],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read.dsts(namer, "mentions").await,
+            vec![format!("doc:{x}"), format!("doc:{y}")],
+            "control: the namer holds both mentions"
+        );
+        assert_eq!(
+            read.dsts(replacer, "supersedes").await,
+            vec![format!("doc:{x}"), format!("doc:{y}")],
+            "control: the replacer holds both supersedes"
+        );
+        for (who, from) in [("namer", namer), ("replacer", replacer)] {
+            assert!(
+                store.related_docs(from, 5).await.unwrap().is_empty(),
+                "round {round} {who}: related_docs"
+            );
+            assert!(
+                store.related_doc_content(from, 5).await.unwrap().is_empty(),
+                "round {round} {who}: related_doc_content"
+            );
+        }
+        if let Reader::Surreal(client) = read {
+            for (who, changed, other) in [("namer", namer, replacer), ("replacer", replacer, namer)]
+            {
+                let reached = client
+                    .shared_reach(std::slice::from_ref(changed), &HashMap::new())
+                    .await
+                    .unwrap();
+                assert!(
+                    !reached.contains(other),
+                    "round {round} {who}: shared_reach dirties the other note: {reached:?}"
+                );
+            }
+        }
+        for file in [&x, &y, &p, &q] {
+            store.delete_document(file).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn pg_mentions_are_filtered_on_each_side() {
+    if std::env::var("BORING_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    }
+    let _serial = pg_serial();
+    let (store, read) = pg_store().await;
+    mentions_are_filtered_on_each_side(&store, &read).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway pg + surreal: see the run command in this file's header"]
+async fn surreal_mentions_are_filtered_on_each_side() {
+    let (store, read) = surreal_store().await;
+    mentions_are_filtered_on_each_side(&store, &read).await;
+}
