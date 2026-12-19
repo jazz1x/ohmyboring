@@ -635,6 +635,11 @@ enum VaultCmd {
 async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Result<()> {
     const UNREAD: &str = "vector-check 못 잼";
     let marks = client.engine_marks().await.context(UNREAD)?;
+    // Equal rows say nothing of whether a search on them answers.
+    let faults = client.index_faults().await.context(UNREAD)?;
+    for fault in &faults {
+        println!("검색 인덱스 어긋남: {fault}");
+    }
     if marks.any() {
         let check = client.self_check().await.context(UNREAD)?;
         println!("{}", check.line());
@@ -648,6 +653,10 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
             check.sound(),
             "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
              백업(make backup-surreal)부터 뜨고 고칠 것"
+        );
+        anyhow::ensure!(
+            faults.is_empty(),
+            "vector-check: 행은 맞으나 위 검색 인덱스가 답하지 못함 — 엔진의 다음 sync 가 멈춘 것을 지우고 다시 지음"
         );
         return Ok(());
     }
@@ -673,6 +682,10 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         tables.iter().all(store::FillTable::same) && values.same(),
         "vector-check: pg 와 surreal 이 다름 (엔진이 Surreal 에 직접 쓴 흔적은 없음). 전환 전이면 vector-fill 로 맞춤 \
          (pg 에 없는 행이 있으면 스스로 거절함). 전환한 뒤인데 이 줄이 나오면 Surreal 을 잃은 것이니 백업에서 되살릴 것"
+    );
+    anyhow::ensure!(
+        faults.is_empty(),
+        "vector-check: 행은 같으나 위 검색 인덱스가 답하지 못함 — vector-fill 이 새로 지음"
     );
     Ok(())
 }

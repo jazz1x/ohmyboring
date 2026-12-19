@@ -257,11 +257,16 @@ fn quote_ident(name: &str) -> String {
 /// `chunk_embedding` -> `chunk_embedding_g1` -> `chunk_embedding_g2`: the next name is derived from
 /// the live index name, so a swap never needs a stored generation number.
 fn next_generation(index: &str) -> String {
-    let (base, generation) = index
+    let (base, generation) = generation(index);
+    format!("{base}_g{}", generation + 1)
+}
+
+/// `chunk_embedding_g2` -> `("chunk_embedding", 2)`; a name without a number is generation 0.
+fn generation(index: &str) -> (&str, u64) {
+    index
         .rsplit_once("_g")
         .and_then(|(base, n)| n.parse::<u64>().ok().map(|n| (base, n)))
-        .unwrap_or((index, 0));
-    format!("{base}_g{}", generation + 1)
+        .unwrap_or((index, 0))
 }
 
 /// Full-text analyzer for `chunk.content`. pg indexes `to_tsvector('simple', content)`
@@ -1090,7 +1095,9 @@ pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
 use fill_guard::{FILL_DONE, marked_tables};
 pub use fill_guard::{WAY_OUT, Wipe};
+mod index_state;
 pub use graph_tx::GraphOp;
+use index_state::{FULLTEXT, HNSW};
 pub use projection_dirty::{ChangedDocs, EdgeChange};
 mod reads;
 mod recurrences;
@@ -1912,22 +1919,21 @@ impl SurrealClient {
     }
 
     /// Define the table's HNSW index when it has none (a rebuild that was refused or timed out
-    /// left it bare). Returns how long the table had been without one in this call's reach, or
-    /// `None` when it already had one.
+    /// left it bare) or only one whose build died. Returns how long the table had been without one
+    /// in this call's reach, or `None` when it already had one.
     async fn ensure_hnsw(&self, table: &str, dim: usize) -> Result<Option<Duration>> {
-        if self.hnsw_indexes(table).await?.is_empty() {
-            let started = std::time::Instant::now();
-            let old = format!("{table}_embedding");
-            let def = format!(
-                "DEFINE INDEX {} ON {} FIELDS embedding HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16",
-                quote_ident(&old),
-                quote_ident(table)
-            );
-            self.define_next_generation(table, &old, &def).await?;
-            Ok(Some(started.elapsed()))
-        } else {
-            Ok(None)
+        let started = std::time::Instant::now();
+        if self.settle(table, HNSW).await? {
+            return Ok(None);
         }
+        let old = format!("{table}_embedding");
+        let def = format!(
+            "DEFINE INDEX {} ON {} FIELDS embedding HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16",
+            quote_ident(&old),
+            quote_ident(table)
+        );
+        self.define_next_generation(table, &old, &def).await?;
+        Ok(Some(started.elapsed()))
     }
 
     async fn hnsw_indexes(&self, table: &str) -> Result<Vec<(String, String)>> {
@@ -1935,23 +1941,18 @@ impl SurrealClient {
             .index_defs(table)
             .await?
             .into_iter()
-            .filter(|(_, def)| def.contains(" HNSW "))
+            .filter(|(_, def)| def.contains(HNSW))
             .collect())
     }
 
-    /// Define the BM25 index on `chunk` when the table has none, and wait until it is `ready`.
-    /// Returns whether it was defined by this call.
+    /// Define the BM25 index on `chunk` when the table has none or only one whose build died, and
+    /// wait until it is `ready`. Returns whether it was defined by this call.
     async fn ensure_text_index(&self) -> Result<bool> {
-        let have = self
-            .index_defs("chunk")
-            .await?
-            .iter()
-            .any(|(_, def)| def.contains(" FULLTEXT "));
-        if have {
+        if self.settle("chunk", FULLTEXT).await? {
             return Ok(false);
         }
         self.run(TEXT_ANALYZER_DDL).await?;
-        self.run(&format!("{TEXT_INDEX_DDL} CONCURRENTLY;"))
+        self.define_when_reclaimed("chunk", &format!("{TEXT_INDEX_DDL} CONCURRENTLY;"))
             .await
             .context("전문검색 인덱스 정의 실패")?;
         self.await_ready(&quote_ident("chunk_content_ft"), &quote_ident("chunk"))
@@ -2002,7 +2003,35 @@ impl SurrealClient {
         ))
     }
 
+    /// A swap cut short leaves two indexes, which would fail every later swap (`hnsw_index`). A dead
+    /// next one goes; once the server has built it to the end, the older goes, as that swap would
+    /// have had it. One still at work is another swap's, and nothing is touched.
+    async fn finish_swap(&self, table: &str) -> Result<()> {
+        if self.hnsw_indexes(table).await?.len() < 2 {
+            return Ok(());
+        }
+        self.settle(table, HNSW).await?;
+        let mut left = self.hnsw_indexes(table).await?;
+        for (index, _) in &left {
+            if !self.is_ready(table, index).await? {
+                return Ok(());
+            }
+        }
+        left.sort_by_key(|(index, _)| generation(index).1);
+        left.pop();
+        for (older, _) in left {
+            self.run(&format!(
+                "REMOVE INDEX {} ON {};",
+                quote_ident(&older),
+                quote_ident(table)
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn swap_table(&self, table: &str) -> Result<Swap> {
+        self.finish_swap(table).await?;
         let changed = self.dirty(table).await?;
         if changed == 0 {
             return Ok(Swap::Skipped {
@@ -2390,8 +2419,8 @@ impl SurrealClient {
 
     /// The statements that ready `chunk` and the project tables for the copy, and the `(table, key)`
     /// rows they hold now. A table is written over, not removed: `REMOVE TABLE` deletes every key
-    /// and index entry in one in-memory transaction (40,000 chunks of 1,024 dimensions killed a
-    /// 2 GiB server). Only the table of a project pg no longer has is removed.
+    /// and index entry in one in-memory transaction (40,000 chunks and 20,000 claims of 1,024
+    /// dimensions killed a 2 GiB server at the first or second refill). Only the table of a project pg no longer has is removed.
     async fn chunk_tables_to_write_over(
         &self,
         projects: &Placed,
@@ -2414,10 +2443,23 @@ impl SurrealClient {
                 continue;
             }
             let t = quote_ident(table);
+            // Kept: the plain index, one ready HNSW index of this dimension, the ready text index.
+            // The rest goes, a build a killed server left behind too (`index_state`).
+            let plain = format!("{table}_source_path");
+            let (mut vectors, mut text) = (false, table != "chunk");
             for (index, def) in self.index_defs(table).await? {
-                if def.contains(" HNSW ") && !def.contains(&of_this_dim) {
+                let slot = if def.contains(&of_this_dim) {
+                    &mut vectors
+                } else if def.contains(FULLTEXT) {
+                    &mut text
+                } else {
+                    &mut (index != plain)
+                };
+                if *slot || (index != plain && !self.is_ready(table, &index).await?) {
                     let index = quote_ident(&index);
                     ddl.push(format!("REMOVE INDEX IF EXISTS {index} ON {t};"));
+                } else {
+                    *slot = true;
                 }
             }
             // Without the HNSW index: defining one on a table with rows conflicts (`swap_table`),
@@ -2654,6 +2696,12 @@ impl SurrealClient {
             !marks.any(),
             "vector-fill: 채우는 동안 엔진이 Surreal 에 씀 — 그 기록이 덮였을 수 있어 실패로 둠. {}. {WAY_OUT}",
             marks.line()
+        );
+        let faults = self.index_faults().await?;
+        ensure!(
+            faults.is_empty(),
+            "vector-fill: 검색 인덱스가 ready 가 아님 — 실패로 둠, 다시 돌리면 새로 지음. {}",
+            faults.join(" | ")
         );
         self.run(FILL_DONE).await?;
 

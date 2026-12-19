@@ -793,6 +793,191 @@ async fn a_refill_leaves_no_old_chunk_behind() {
     rig.done().await;
 }
 
+impl Rig {
+    /// Leaves the text index defined and its build at `indexing`, `per_chunk` for each chunk: ten
+    /// minutes is what a server killed half way leaves (defined, not ready, not moving).
+    async fn slow_text_index(&self, per_chunk: &str) {
+        self.surreal
+            .run(&format!(
+                "DEFINE FUNCTION OVERWRITE fn::slow($s: string) {{ SLEEP {per_chunk}; RETURN $s }};
+                 DEFINE ANALYZER OVERWRITE omb_simple FUNCTION fn::slow TOKENIZERS blank, punct
+                   FILTERS lowercase;
+                 REMOVE INDEX chunk_content_ft ON chunk;"
+            ))
+            .await
+            .unwrap();
+        self.surreal
+            .run(
+                "DEFINE INDEX chunk_content_ft ON chunk FIELDS content
+                   FULLTEXT ANALYZER omb_simple BM25 CONCURRENTLY;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            self.build("chunk", "chunk_content_ft").await,
+            json!("indexing")
+        );
+    }
+
+    /// A build that ends in `error`: the rows have another dimension.
+    async fn dead_vector_index(&self, table: &str, index: &str) {
+        let define = format!(
+            "DEFINE INDEX {index} ON {table} FIELDS embedding
+               HNSW DIMENSION 8 DIST COSINE TYPE F32 EFC 64 M 16 CONCURRENTLY;"
+        );
+        self.surreal.run(&define).await.unwrap();
+        for _ in 0..50 {
+            if self.build(table, index).await == json!("error") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(self.build(table, index).await, json!("error"), "{index}");
+    }
+
+    async fn build(&self, table: &str, index: &str) -> serde_json::Value {
+        let info = format!("INFO FOR INDEX {index} ON {table};");
+        self.surreal.run(&info).await.unwrap()[0]["building"]["status"].clone()
+    }
+
+    /// Names of the table's indexes; every one is ready.
+    async fn ready_indexes(&self, table: &str) -> Vec<String> {
+        let info = format!("INFO FOR TABLE {table};");
+        let info = self.surreal.run(&info).await.unwrap().remove(0);
+        let names: Vec<String> = info["indexes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for name in &names {
+            assert_eq!(self.build(table, name).await, json!("ready"), "{name}");
+        }
+        names
+    }
+}
+
+/// A server killed while it built an index leaves the definition and a build standing still: the
+/// check says so although the rows are equal, and the next fill builds it anew.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
+    let rig = Rig::new("stuck").await;
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.slow_text_index("10m").await;
+    rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
+    let project = "REMOVE INDEX chunk_p_guard_embedding ON chunk_p_guard;";
+    rig.surreal.run(project).await.unwrap();
+    rig.dead_vector_index("chunk_p_guard", "chunk_p_guard_embedding_g1")
+        .await;
+
+    let check = rig.drudge(&["vector-check"]);
+    assert!(!check.ok);
+    for stuck in [
+        "chunk.chunk_content_ft: 짓다 멈춤",
+        "chunk.chunk_embedding_g1: 짓다 멈춤",
+        "chunk_p_guard.chunk_p_guard_embedding_g1: 짓다 멈춤",
+    ] {
+        assert!(check.text.contains(stuck), "{stuck}\n{}", check.text);
+    }
+
+    let fill = rig.drudge(&["vector-fill"]);
+    assert!(fill.ok);
+    assert!(
+        !fill.text.contains("짓다 죽은"),
+        "they went before the copy, not after a wait behind it: {}",
+        fill.text
+    );
+    let chunk = ["chunk_content_ft", "chunk_embedding", "chunk_source_path"];
+    assert_eq!(rig.ready_indexes("chunk").await, chunk);
+    assert_eq!(rig.ready_indexes("chunk_p_guard").await.len(), 2);
+    let found = "SELECT VALUE cid FROM chunk WHERE content @@ 'text' ORDER BY cid;";
+    let found = rig.surreal.run(found).await.unwrap().remove(0);
+    assert_eq!(found, json!(["/w/a.md#0", "/w/b.md#0"]));
+    assert!(rig.drudge(&["vector-check"]).ok);
+
+    let gone = "REMOVE INDEX chunk_content_ft ON chunk;";
+    rig.surreal.run(gone).await.unwrap();
+    let check = rig.drudge(&["vector-check"]);
+    assert!(!check.ok && check.text.contains("chunk: FULLTEXT 인덱스 없음"));
+    rig.done().await;
+}
+
+/// The engine may meet a build at work: that one it waits for, a dead one it replaces.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
+    let rig = Rig::new("atwork").await;
+    let many = "INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
+                  SELECT source_path || '#' || g, source_path, g, origin, project, 'more', embedding
+                    FROM chunk, generate_series(1, 1500) g WHERE source_path = '/w/a.md';";
+    rig.pg.batch_execute(many).await.unwrap();
+    let spoil = async {
+        let copied = "SELECT VALUE count() FROM chunk LIMIT 1;";
+        while rig
+            .surreal
+            .run(copied)
+            .await
+            .map_or(true, |v| v[0] == json!([]))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let late = "DEFINE INDEX late ON node FIELDS label HNSW DIMENSION 8 CONCURRENTLY;";
+        rig.surreal.run(late).await.unwrap();
+    };
+    let store = Store::open(&rig.dsn, DIM).await.unwrap();
+    let (filled, ()) = tokio::join!(rig.surreal.fill_from(&store), spoil);
+    let said = format!(
+        "{:#}",
+        filled.expect_err("an index of a filled table is dead")
+    );
+    assert!(said.contains("node.late: 짓다 멈춤"), "{said}");
+    assert!(rig.drudge(&["vector-fill"]).ok, "and the next one is whole");
+
+    rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
+    rig.slow_text_index("5ms").await;
+    let check = rig.drudge(&["vector-check"]);
+    assert!(
+        !check.ok && check.text.contains("chunk.chunk_content_ft: 아직 짓는 중"),
+        "{}",
+        check.text
+    );
+    let swaps = rig.surreal.swap_if_changed().await.unwrap();
+    assert!(!swaps.iter().any(drudge::store::Swap::failed), "{swaps:?}");
+    let names = ["chunk_content_ft", "chunk_embedding", "chunk_source_path"];
+    assert_eq!(rig.ready_indexes("chunk").await, names);
+    let db = rig.surreal.run("INFO FOR DB;").await.unwrap().remove(0);
+    let analyzer = db["analyzers"]["omb_simple"].as_str().unwrap();
+    assert!(
+        analyzer.contains("fn::slow"),
+        "the build at work was not started over: {analyzer}"
+    );
+
+    // A swap whose server died, and whose next index that server then built to the end.
+    let next = "DEFINE INDEX chunk_embedding_g1 ON chunk FIELDS embedding
+                  HNSW DIMENSION 16 DIST COSINE TYPE F32 EFC 64 M 16 CONCURRENTLY;";
+    rig.surreal.run(next).await.unwrap();
+    while rig.build("chunk", "chunk_embedding_g1").await != json!("ready") {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let swaps = rig.surreal.swap_if_changed().await.unwrap();
+    assert!(!swaps.iter().any(drudge::store::Swap::failed), "{swaps:?}");
+    let names = [
+        "chunk_content_ft",
+        "chunk_embedding_g1",
+        "chunk_source_path",
+    ];
+    assert_eq!(rig.ready_indexes("chunk").await, names);
+
+    let only = "REMOVE INDEX chunk_embedding_g1 ON chunk;";
+    rig.surreal.run(only).await.unwrap();
+    rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
+    rig.surreal.catch_up(&store).await.unwrap();
+    assert_eq!(rig.ready_indexes("chunk").await.len(), 3);
+    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.done().await;
+}
+
 /// pg without rows, Surreal without rows: equal, and nothing was measured.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
