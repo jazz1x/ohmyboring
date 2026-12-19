@@ -1460,3 +1460,75 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
         drudge::store::ProjectionScope::Full(drudge::store::FullReason::NoSurrealFull)
     );
 }
+
+impl Fixture {
+    /// The file names of this vault's notes `projection_scope` would visit.
+    async fn dirty_names(&self) -> BTreeSet<String> {
+        let prefix = self.vault.path().to_string_lossy().into_owned();
+        let paths = match self.store.projection_scope(false).await.expect("scope") {
+            drudge::store::ProjectionScope::Changed(paths) => paths,
+            drudge::store::ProjectionScope::Full(reason) => {
+                panic!(
+                    "expected a changed set, got a full pass: {}",
+                    reason.label()
+                )
+            }
+        };
+        paths
+            .iter()
+            .filter(|p| p.starts_with(&prefix))
+            .filter_map(|p| p.rsplit('/').next().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// C-ONTO1-O2: a `mentions` edge is not a shared node. P names Y and replaced it, Q names Y: the
+/// notes share one node, below the floor of two, so a change to P does not dirty Q and the
+/// changed-only run writes what the full pass writes.
+#[tokio::test]
+async fn mentions_do_not_dirty_the_note_that_names_the_same_note() {
+    let Some(fx) = Fixture::new().await else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    for id in [801, 802, 803] {
+        // One project each: notes of a project with few links are visited for that reason alone.
+        fx.put_note(id, &format!("proj-mention-{id}"), &[], u64::from(id), DAY)
+            .await;
+    }
+    fx.project(false).await;
+    let (db, conn) = tokio_postgres::connect(
+        &std::env::var("BORING_TEST_DATABASE_URL").expect("dsn"),
+        NoTls,
+    )
+    .await
+    .expect("connect");
+    tokio::spawn(conn);
+    let node = |id: u32| format!("doc:{}", fx.path(id).to_string_lossy());
+    for (src, kind) in [(801, "mentions"), (801, "supersedes"), (802, "mentions")] {
+        db.execute(
+            "INSERT INTO edge (src, dst, kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING;",
+            &[&node(src), &node(803), &kind],
+        )
+        .await
+        .expect("edge");
+    }
+    // P changes.
+    fx.put_note(801, "proj-mention-801", &[], 801, Duration::ZERO)
+        .await;
+    let dirty = fx.dirty_names().await;
+    assert!(
+        dirty.contains("wiki-0801.md"),
+        "the changed note: {dirty:?}"
+    );
+    assert!(
+        !dirty.contains("wiki-0802.md"),
+        "Q shares only a mentioned note with P: {dirty:?}"
+    );
+    let before = fx.contents();
+    fx.project(false).await;
+    let by_changed = fx.contents();
+    fx.restore(&before);
+    fx.project(true).await;
+    assert_eq!(by_changed, fx.contents(), "changed-only run == full pass");
+}

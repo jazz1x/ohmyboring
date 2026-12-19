@@ -369,21 +369,27 @@ fn mentioned_note_stems(body: &str, own_stem: &str) -> Vec<String> {
     stems
 }
 
-/// The paths a note's body names that have a `document` row, sorted (a mention of a note that is
-/// not here is prose, not a link). One read for all of them: every width spelling of each number
-/// is asked at once and the first that exists wins, as `DocLookup::resolve_path` does.
-async fn mention_targets(
+/// The numbers a note's body names, as note stems: its own number left out.
+fn named_stems(path: &str, body: &str) -> Vec<String> {
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    mentioned_note_stems(body, name.strip_suffix(".md").unwrap_or(name))
+}
+
+/// The paths among `stems` that have a `document` row, sorted (a mention of a note that is not
+/// here is prose, not a link). One read for all of them: every width spelling of each number is
+/// asked at once and the first that exists wins, as `DocLookup::resolve_path` does. A note that
+/// is the note itself under another width (a four-digit old note naming its own eleven-digit
+/// number) is left out.
+async fn resolve_mentions(
     lookup: DocLookup<'_>,
     tx: &Transaction<'_>,
     path: &str,
-    body: &str,
+    stems: &[String],
 ) -> Result<Vec<String>> {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let own_stem = name.strip_suffix(".md").unwrap_or(name);
-    let stems = mentioned_note_stems(body, own_stem);
     if stems.is_empty() {
         return Ok(Vec::new());
     }
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let spelled: Vec<Vec<String>> = stems
         .iter()
         .map(|stem| {
@@ -416,7 +422,7 @@ async fn write_mention_edges(
     body: &str,
     stats: &mut Stats,
 ) -> Result<()> {
-    let targets = mention_targets(lookup, tx, path, body).await?;
+    let targets = resolve_mentions(lookup, tx, path, &named_stems(path, body)).await?;
     put_mention_edges(lookup, tx, path, &targets, stats).await
 }
 
@@ -435,9 +441,9 @@ async fn put_mention_edges(
 
 /// Heal for an unchanged note: the same edges, written only when the ones held differ from what
 /// the body and the notes that exist now say — a target that arrived after this note was
-/// ingested, or a target that is gone. A note whose body names no number is not read at all: its
-/// edges can only be stale after a content change, which takes the full path above. No
-/// embedding, no model: this is how the notes ingested before `mentions` existed get theirs.
+/// ingested, or one whose `document` row is gone. A note whose body names no number is not read
+/// at all: its edges can only be stale after a content change, which takes the full path above.
+/// No embedding, no model: this is how the notes ingested before `mentions` existed get theirs.
 async fn heal_mention_edges(
     lookup: DocLookup<'_>,
     tx: &Transaction<'_>,
@@ -445,10 +451,11 @@ async fn heal_mention_edges(
     body: &str,
     stats: &mut Stats,
 ) -> Result<()> {
-    let targets = mention_targets(lookup, tx, path, body).await?;
-    if targets.is_empty() {
+    let stems = named_stems(path, body);
+    if stems.is_empty() {
         return Ok(());
     }
+    let targets = resolve_mentions(lookup, tx, path, &stems).await?;
     if lookup.mention_targets(tx, path).await? == targets {
         return Ok(());
     }
