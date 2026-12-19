@@ -180,28 +180,100 @@ const SLOTS_UNCHANGED: &str = "IF array::len(array::complement($slots, $planned)
 const BUMP_GUARDS: &str =
     "FOR $g IN $guards { UPSERT type::record('claim_slot', $g) SET n = (n ?? 0) + 1; };";
 
-/// The notes that hold a row in `$slots`, which of them (or of the notes that replaced them) the
-/// owner wrote, and which are retired: `Store`'s `RETIRED_NOTE` over Surreal's rows. A
-/// `supersedes` edge retires its older note when its newer note exists and either the newer note
-/// is owner-written or the older one is not.
-const RETIRED_LETS: &str = "\
-LET $paths = array::distinct(SELECT VALUE source_path FROM claim_row WHERE [subject, predicate] INSIDE $slots);
-LET $dsts = array::distinct(SELECT VALUE string::concat('doc:', source_path) FROM claim_row WHERE [subject, predicate] INSIDE $slots);
-LET $srcs = array::distinct(SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts);
-LET $src_docs = SELECT VALUE source_path FROM document WHERE source_path INSIDE $srcs;
-LET $owners = SELECT VALUE source_path FROM document WHERE author = 'owner' AND source_path INSIDE array::union($paths, $srcs);
-LET $retired = SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners));";
+/// A condition true of the `claim_row` rows in these `(subject, predicate)` slots, each slot once.
+///
+/// It stands where `[subject, predicate] INSIDE $slots` stood: that form is a table scan on
+/// v3.3.5 (`pre_decode_filter: no (unsupported predicate)`, 166,802 rows with their embeddings,
+/// 9.3 seconds); this one is read off the `claim_row_slot` index. No slot is `false`.
+fn slot_filter<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let set: std::collections::BTreeSet<(&str, &str)> = pairs.into_iter().collect();
+    if set.is_empty() {
+        return "false".to_owned();
+    }
+    let each: Vec<String> = set
+        .into_iter()
+        .map(|(s, p)| format!("(subject = {} AND predicate = {})", text(s), text(p)))
+        .collect();
+    each.join(" OR ")
+}
 
-/// Open rows of `$slots` missing from `claim` are put back from `claim_row` with their stored
-/// embedding: pg keeps it on a sealed row, so a promoted row returns with its own floats.
-/// `$force` is the row written now, put in even if present (its embedding may be new).
-const OPEN_ROWS_TO_CLAIM: &str = "\
-LET $have = SELECT VALUE cid FROM claim WHERE [subject, predicate] INSIDE $slots;
-FOR $r IN (SELECT * FROM claim_row WHERE [subject, predicate] INSIDE $slots AND superseded_us = NONE AND embedding != NONE AND origin != NONE AND project != NONE AND (cid = $force OR !(cid INSIDE $have))) {
-    UPSERT type::record('claim', $r.cid) CONTENT {cid: $r.cid, subject: $r.subject, predicate: $r.predicate,
+/// The notes that hold a row in the slots `filter` names, which of them (or of the notes that
+/// replaced them) the owner wrote, and which are retired: `Store`'s `RETIRED_NOTE` over Surreal's
+/// rows. A `supersedes` edge retires its older note when its newer note exists and either the
+/// newer note is owner-written or the older one is not. Documents are read by record key (the
+/// key is the note's path), not by a scan of the table.
+fn retired_lets(filter: &str) -> String {
+    retired_parts(filter)
+        .iter()
+        .map(LetPart::statement)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One `LET $var = <select>;` of a transaction: kept as parts so that the plan test can take each
+/// select to the server's EXPLAIN with the same text the transaction sends.
+pub(super) struct LetPart {
+    var: &'static str,
+    select: String,
+    distinct: bool,
+}
+
+impl LetPart {
+    fn new(var: &'static str, select: String, distinct: bool) -> Self {
+        Self {
+            var,
+            select,
+            distinct,
+        }
+    }
+
+    fn statement(&self) -> String {
+        let Self {
+            var,
+            select,
+            distinct,
+        } = self;
+        if *distinct {
+            format!("LET ${var} = array::distinct({select});")
+        } else {
+            format!("LET ${var} = {select};")
+        }
+    }
+}
+
+pub(super) fn retired_parts(filter: &str) -> Vec<LetPart> {
+    let sel = |s: &str| s.replace("{filter}", filter);
+    vec![
+        LetPart::new("paths", sel("SELECT VALUE source_path FROM claim_row WHERE ({filter})"), true),
+        LetPart::new("dsts", sel("SELECT VALUE string::concat('doc:', source_path) FROM claim_row WHERE ({filter})"), true),
+        LetPart::new("srcs", "SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts".to_owned(), true),
+        LetPart::new("src_docs", "SELECT VALUE source_path FROM array::map($srcs, |$p| type::record('document', $p)) WHERE source_path != NONE".to_owned(), false),
+        LetPart::new("owners", "SELECT VALUE source_path FROM array::map(array::union($paths, $srcs), |$p| type::record('document', $p)) WHERE author = 'owner'".to_owned(), false),
+        LetPart::new("retired", "SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners))".to_owned(), false),
+    ]
+}
+
+/// The select of `open_rows_to_claim`.
+pub(super) fn open_rows_select(filter: &str) -> String {
+    format!(
+        "SELECT * FROM claim_row WHERE ({filter}) AND superseded_us = NONE AND embedding != NONE AND origin != NONE AND project != NONE AND (cid = $force OR !record::exists(type::record('claim', cid)))"
+    )
+}
+
+/// Open rows of the slots `filter` names that are missing from `claim` are put back from
+/// `claim_row` with their stored embedding: pg keeps it on a sealed row, so a promoted row returns
+/// with its own floats. `$force` is the row written now, put in even if present (its embedding may
+/// be new). A `claim` row is keyed by its `cid`, so "missing" is a look at that key.
+fn open_rows_to_claim(filter: &str) -> String {
+    let select = open_rows_select(filter);
+    format!(
+        "FOR $r IN ({select}) {{
+    UPSERT type::record('claim', $r.cid) CONTENT {{cid: $r.cid, subject: $r.subject, predicate: $r.predicate,
         valid_from_us: $r.valid_from_us, source_path: $r.source_path, origin: $r.origin, project: $r.project,
-        kind: $r.kind, anchor: $r.anchor, stale_us: $r.stale_us, embedding: $r.embedding};
-};";
+        kind: $r.kind, anchor: $r.anchor, stale_us: $r.stale_us, embedding: $r.embedding}};
+}};"
+    )
+}
 
 /// The rows a transaction wrote to or took out of the vector `claim` table, added to
 /// `vector_meta:claim.dirty` (what `swap_if_changed` reads). Since C0b1 bundle 3 no copy from pg
@@ -220,12 +292,14 @@ fn slot_sql(w: &ClaimWrite<'_>) -> String {
     };
     let guards = guards_let([(w.subject, w.predicate)]);
     let slots = format!("LET $slots = [[{s},{p}]];");
+    let filter = slot_filter([(w.subject, w.predicate)]);
     let seal = if w.kind == "fact" {
         format!(
             "LET $mx = (SELECT VALUE valid_from_us FROM claim_row WHERE subject = {s} AND predicate = {p} AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1)[0];
              IF $mx != NONE {{
                  LET $latest_owner = array::len(SELECT VALUE cid FROM claim_row WHERE subject = {s} AND predicate = {p} AND valid_from_us = $mx AND source_path INSIDE $owners) > 0;
-                 UPDATE claim_row SET superseded_us = $mx, via = 'surreal' WHERE subject = {s} AND predicate = {p} AND valid_from_us < $mx AND superseded_us != $mx AND (!(source_path INSIDE $owners) OR $latest_owner);
+                 LET $older = SELECT VALUE id FROM claim_row WHERE subject = {s} AND predicate = {p} AND valid_from_us < $mx AND superseded_us != $mx AND (!(source_path INSIDE $owners) OR $latest_owner);
+                 UPDATE $older SET superseded_us = $mx, via = 'surreal';
                  UPDATE claim_row SET superseded_us = NONE, via = 'surreal' WHERE subject = {s} AND predicate = {p} AND superseded_us != NONE AND valid_from_us = $mx;
              }};"
         )
@@ -243,17 +317,19 @@ fn slot_sql(w: &ClaimWrite<'_>) -> String {
          LET $force = {cid};
          {BUMP_GUARDS}
          {slots}
-         LET $d = (SELECT origin, project FROM document WHERE source_path = {sp})[0];
+         LET $d = (SELECT origin, project FROM type::record('document', {sp}))[0];
          UPSERT type::record('claim_row', {cid}) SET cid = {cid}, subject = {s}, predicate = {p},
              value = {value}, source_path = {sp}, valid_from_us = {vf}, kind = {kind},
              confidence = {conf}, anchor = {anchor}, anchor_hash = {ah}, anchor_symbol = {asym},
              era = {era}, origin = $d.origin, project = $d.project, via = 'surreal',
              embedding = {emb};
-         {RETIRED_LETS}
+         {retired}
          {seal}
-         DELETE claim WHERE subject = {s} AND predicate = {p} AND cid INSIDE (SELECT VALUE cid FROM claim_row WHERE subject = {s} AND predicate = {p} AND superseded_us != NONE);
-         {OPEN_ROWS_TO_CLAIM}
+         DELETE (SELECT VALUE type::record('claim', cid) FROM claim_row WHERE subject = {s} AND predicate = {p} AND superseded_us != NONE);
+         {open}
          {bump}",
+        retired = retired_lets(&filter),
+        open = open_rows_to_claim(&filter),
         bump = claim_dirty_bump("1"),
         value = text(w.value),
         vf = w.valid_from_us,
@@ -353,27 +429,51 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
          IF array::len(array::complement($fslots, {facts})) > 0 OR array::len(array::complement({facts}, $fslots)) > 0 OR array::len(array::complement($spelled, $seen)) > 0 OR array::len(array::complement($seen, $spelled)) > 0 {{ THROW {stale}; }};
          LET $slots = {members_lit};
          LET $groups = {groups_lit};
-         {RETIRED_LETS}
+         {retired}
          LET $newest = (SELECT VALUE valid_from_us FROM claim_row WHERE source_path = {n} ORDER BY valid_from_us DESC LIMIT 1)[0];
          LET $stamp = $newest ?? time::micros(time::now());
-         LET $sealed = UPDATE claim_row SET superseded_us = $stamp, via = 'surreal' WHERE source_path = {o} AND superseded_us = NONE AND {o} INSIDE $retired RETURN VALUE cid;
-         DELETE claim WHERE source_path = {o} AND cid INSIDE $sealed;
-         FOR $g IN $groups {{
-             LET $lc = SELECT VALUE valid_from_us FROM claim_row WHERE [subject, predicate] INSIDE $g.c AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
-             LET $lo = SELECT VALUE valid_from_us FROM claim_row WHERE [subject, predicate] INSIDE $g.o AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
-             IF array::len($lc) > 0 {{
-                 UPDATE claim_row SET superseded_us = NONE, via = 'surreal' WHERE [subject, predicate] INSIDE $g.c AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lc[0];
-             }} ELSE IF array::len($lo) > 0 {{
-                 UPDATE claim_row SET superseded_us = NONE, via = 'surreal' WHERE [subject, predicate] INSIDE $g.o AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lo[0];
-             }};
-         }};
+         LET $sealed = SELECT VALUE cid FROM claim_row WHERE source_path = {o} AND superseded_us = NONE AND {o} INSIDE $retired;
+         UPDATE array::map($sealed, |$c| type::record('claim_row', $c)) SET superseded_us = $stamp, via = 'surreal';
+         DELETE array::map($sealed, |$c| type::record('claim', $c));
+         {unseal}
          LET $force = NONE;
-         {OPEN_ROWS_TO_CLAIM}
+         {open}
          {bump}
          RETURN array::len($sealed);",
+        retired = retired_lets(&slot_filter(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
+        unseal = unseal_groups(&groups),
+        open = open_rows_to_claim(&slot_filter(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         bump = claim_dirty_bump("array::len($sealed)"),
         stale = text(SPLIT_STALE),
     )
+}
+
+/// What `note_sql` does for each slot group, one block per group so each block's slots are
+/// literals and read off the `claim_row_slot` index (a loop over `$groups` had to test them with
+/// `INSIDE`, a table scan).
+fn unseal_groups(groups: &[SlotGroup]) -> String {
+    let side = |pairs: &[(String, String)]| {
+        slot_filter(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())))
+    };
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let (c, o) = (side(&g.canon), side(&g.other));
+            format!(
+                "LET $lc{i} = SELECT VALUE valid_from_us FROM claim_row WHERE ({c}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
+                 LET $lo{i} = SELECT VALUE valid_from_us FROM claim_row WHERE ({o}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
+                 IF array::len($lc{i}) > 0 {{
+                     LET $uc{i} = SELECT VALUE id FROM claim_row WHERE ({c}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lc{i}[0];
+                     UPDATE $uc{i} SET superseded_us = NONE, via = 'surreal';
+                 }} ELSE IF array::len($lo{i}) > 0 {{
+                     LET $uo{i} = SELECT VALUE id FROM claim_row WHERE ({o}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lo{i}[0];
+                     UPDATE $uo{i} SET superseded_us = NONE, via = 'surreal';
+                 }};"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `Store::seal_restated_slots` on Surreal: close the rows of `older` in the slots `newer`
@@ -389,13 +489,15 @@ fn restated_sql(newer: &str, older: &str, planned: &[(String, String)]) -> Strin
          LET $slots = array::distinct(SELECT VALUE [subject, predicate] FROM claim_row WHERE source_path = {n});
          {SLOTS_UNCHANGED}
          {BUMP_GUARDS}
-         {RETIRED_LETS}
+         {retired}
          LET $newest = (SELECT VALUE valid_from_us FROM claim_row WHERE source_path = {n} ORDER BY valid_from_us DESC LIMIT 1)[0];
          LET $stamp = $newest ?? time::micros(time::now());
-         LET $sealed = UPDATE claim_row SET superseded_us = $stamp, via = 'surreal' WHERE source_path = {o} AND superseded_us = NONE AND {o} INSIDE $retired AND [subject, predicate] INSIDE $slots RETURN VALUE cid;
-         DELETE claim WHERE source_path = {o} AND cid INSIDE $sealed;
+         LET $sealed = SELECT VALUE cid FROM claim_row WHERE source_path = {o} AND superseded_us = NONE AND {o} INSIDE $retired AND [subject, predicate] INSIDE $slots;
+         UPDATE array::map($sealed, |$c| type::record('claim_row', $c)) SET superseded_us = $stamp, via = 'surreal';
+         DELETE array::map($sealed, |$c| type::record('claim', $c));
          {bump}
          RETURN array::len($sealed);",
+        retired = retired_lets(&slot_filter(planned.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         planned = pairs_literal(planned),
         bump = claim_dirty_bump("array::len($sealed)"),
     )
@@ -514,6 +616,52 @@ impl SurrealClient {
             })
             .await?;
         Ok(())
+    }
+
+    /// The server's plan for every read a claim write makes over these slots (the reads of
+    /// `slot_sql`, `note_sql` and `restated_sql` that once scanned `claim_row`), each as the
+    /// statement text and the plan as JSON. A test reads them for a table scan.
+    ///
+    /// # Errors
+    /// A statement failed.
+    pub async fn explain_slot_reads(
+        &self,
+        slots: &[(String, String)],
+    ) -> Result<Vec<(String, String)>> {
+        let filter = slot_filter(slots.iter().map(|(s, p)| (s.as_str(), p.as_str())));
+        let mut done = String::from("LET $force = NONE;\n");
+        let mut plans = Vec::new();
+        let explain = |lets: &str, select: String| {
+            let sql = format!("{lets}{select} EXPLAIN;");
+            (sql, select)
+        };
+        for part in retired_parts(&filter) {
+            let (sql, select) = explain(&done, part.select.clone());
+            let answers = self.run(&sql).await?;
+            plans.push((
+                select,
+                answers.last().map_or_else(String::new, Value::to_string),
+            ));
+            done.push_str(&part.statement());
+            done.push('\n');
+        }
+        let mut tail = vec![open_rows_select(&filter)];
+        for (s, p) in slots {
+            tail.push(format!(
+                "SELECT VALUE type::record('claim', cid) FROM claim_row WHERE subject = {} AND predicate = {} AND superseded_us != NONE",
+                text(s),
+                text(p)
+            ));
+        }
+        for select in tail {
+            let (sql, select) = explain(&done, select);
+            let answers = self.run(&sql).await?;
+            plans.push((
+                select,
+                answers.last().map_or_else(String::new, Value::to_string),
+            ));
+        }
+        Ok(plans)
     }
 
     /// A client whose transactions are resent at most `n` times on a conflict (`TX_RETRIES` by
@@ -1030,4 +1178,105 @@ struct LatestClaim {
     kind: String,
     confidence: String,
     anchor: Option<String>,
+}
+
+/// C-SUR-SAVE1: the statement forms that made one claim write 44 seconds on 166,802 `claim_row`
+/// rows. v3.3.5 reads none of them off an index: a tuple `INSIDE`, and a `DELETE`/`UPDATE` whose
+/// `WHERE` has an `OR` or an `INSIDE` (the older executor scans the table for those). The live
+/// check is `tests/surreal_save_plans.rs`; this one needs no server and catches the text coming
+/// back.
+#[cfg(test)]
+mod slow_forms {
+    use super::*;
+
+    fn slots() -> Vec<(String, String)> {
+        vec![
+            ("subject one".to_owned(), "pred".to_owned()),
+            ("Subject-One".to_owned(), "pred".to_owned()),
+        ]
+    }
+
+    fn write<'a>() -> ClaimWrite<'a> {
+        ClaimWrite {
+            subject: "s",
+            predicate: "p",
+            value: "v",
+            source_path: "/w/a.md",
+            valid_from_us: 1,
+            embedding: &[0.5],
+            kind: "fact",
+            confidence: "high",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        }
+    }
+
+    /// Every statement of `sql` that writes with a `WHERE` the older executor cannot answer from
+    /// an index.
+    fn slow_writes(sql: &str) -> Vec<String> {
+        sql.split(';')
+            .map(str::trim)
+            .filter(|s| {
+                s.starts_with("DELETE ") || s.starts_with("UPDATE ") || s.contains(" UPDATE ")
+            })
+            .filter(|s| s.contains(" WHERE "))
+            .filter(|s| {
+                let cond = s.split(" WHERE ").nth(1).unwrap_or_default();
+                cond.contains(" OR ") || cond.contains("INSIDE")
+            })
+            // `source_path = <note>` is the claim_row_path index, with one `INSIDE` on a constant.
+            .filter(|s| !s.contains("source_path = ") || !s.contains("INSIDE $retired"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn no_claim_write_reads_a_tuple_inside() {
+        let planned = slots();
+        let plan = NotePlan {
+            planned: planned.clone(),
+            facts: planned.clone(),
+            every: planned.clone(),
+        };
+        for (what, sql) in [
+            ("slot", slot_sql(&write())),
+            ("note", note_sql("/w/new.md", "/w/old.md", &plan)),
+            ("restated", restated_sql("/w/new.md", "/w/old.md", &planned)),
+        ] {
+            assert!(
+                !sql.contains("claim_row WHERE [subject, predicate] INSIDE"),
+                "{what}: {sql}"
+            );
+            assert!(!sql.contains("] INSIDE $g."), "{what}: {sql}");
+            assert!(!sql.contains("] INSIDE [["), "{what}: {sql}");
+            assert!(
+                slow_writes(&sql).is_empty(),
+                "{what}: {:?}",
+                slow_writes(&sql)
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_sees_the_old_forms() {
+        let old = [
+            "UPDATE claim_row SET superseded_us = 1 WHERE subject = 's' AND (!(source_path INSIDE $owners) OR $latest_owner)",
+            "DELETE claim WHERE subject = 's' AND predicate = 'p' AND cid INSIDE (SELECT VALUE cid FROM claim_row)",
+            "DELETE chunk WHERE source_path = 'x' AND !(cid INSIDE $keep)",
+        ];
+        for sql in old {
+            assert_eq!(slow_writes(sql).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_slot_filter_names_each_slot_once_and_none_is_false() {
+        assert_eq!(slot_filter(std::iter::empty()), "false");
+        let pairs = slots();
+        let f = slot_filter(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())));
+        assert_eq!(f.matches(" OR ").count(), 1, "{f}");
+        let twice = slot_filter([("a", "b"), ("a", "b")]);
+        assert_eq!(twice, "(subject = \"a\" AND predicate = \"b\")");
+    }
 }
