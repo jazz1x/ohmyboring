@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Added
 
+- **`neighbors` 가 번호로 부른 노트에서 출발하고, 이어진 노트를 함께 답한다 (C-ONTO1-O2b)** — 질문에 `wiki-NNNN`(자릿수 표기는 `recall` 과 같은 규칙)이 있고 그 노트가 저장소에 있으면 벡터 첫 결과 대신 그 노트를 기준으로 답하며 임베딩을 부르지 않는다(번호가 없거나 노트가 없으면 전과 같이 벡터 첫 결과). 응답에 `linked`(그 노트가 부른 노트·그 노트를 부른 노트·`supersedes` 양쪽, 각 `{path, title, relation, direction, kind, decision, handoff}`)·`linked_total`·`linked_truncated` 칸이 늘었고 최대 40개에서 자르되 전체 수를 함께 답한다. 기존 칸(`hit`·`graph_neighbors`·`semantic_neighbors`)의 값과 뜻은 그대로. MCP·HTTP `/graph`·CLI `graph` 가 같은 `graph::query` 를 쓴다. `recall`·`ask`·훅이 건네는 기록은 바꾸지 않았다. Postgres·Surreal 같은 답.
 - **노트 본문이 번호(`wiki-` + 11자리)로 부른 다른 노트를 `mentions` 간선으로 잇는다 (C-ONTO1-O2)** — 저장할 때(`ingest` 변경 경로)와 내용이 같은 노트를 다시 읽을 때(`sync`·스케줄러의 같은 경로) 쓴다. 자기 자신·없는 번호·11자리가 아닌 번호·머리말 안의 번호는 빼고, 코드 블록 안의 번호는 센다(11-22 정의 그대로). 본문에서 번호가 빠지면 간선도 빠지고, 뒤늦게 생긴 노트는 다음 다시 읽기에서 이어진다. 모델·임베딩 호출 없음, Postgres·Surreal 같은 답. 새 `supersedes` 와 같은 짝이어도 간선 종류가 달라 그대로다. 되돌리기는 `drudge mentions-clear [--apply]`(그 종류만 지움, 기본은 세기만). 읽는 쪽 중 종류를 안 가리는 둘(`ask` 의 그래프 이웃 기록, `relates_to` 투영)은 같은 노트 둘 이상을 함께 부른 노트 짝을 이웃으로 본다.
 
 ### Removed

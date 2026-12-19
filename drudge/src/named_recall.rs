@@ -112,7 +112,7 @@ pub(crate) fn named_ids(text: &str) -> Vec<String> {
 
 /// The names one note may sit under: the name asked for, then the same number at four and at
 /// eleven digits.
-fn spellings(note_id: &str) -> Vec<String> {
+pub(crate) fn spellings(note_id: &str) -> Vec<String> {
     let mut out = vec![note_id.to_owned()];
     let Some(digits) = note_id.strip_prefix("wiki-") else {
         return out;

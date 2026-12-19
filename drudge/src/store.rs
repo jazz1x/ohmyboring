@@ -31,6 +31,7 @@ use crate::frontmatter::{Claim, FrontMatter};
 mod code_copy_surreal;
 mod concept_variants_reads;
 mod entity_reads;
+mod linked_reads;
 mod log_copy_surreal;
 mod measure_reads;
 mod relates_projection;
@@ -41,6 +42,7 @@ mod vector_surreal;
 
 pub use code_copy_surreal::{CODE_TX_BYTES, CodeFileRow, code_upsert_stmt};
 pub use entity_reads::{ConceptNode, EntityDoc, NoteVector};
+pub use linked_reads::{LINK_KINDS, LinkEdge, NoteBrief};
 pub use log_copy_surreal::{LogCheck, LogCopy};
 pub use measure_reads::{ClosedClaims, HandedEdge, UptakeEdges};
 pub use relates_projection::{FullReason, ProjectionBound, ProjectionScope, ProjectionVia};
