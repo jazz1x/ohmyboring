@@ -813,10 +813,19 @@ impl Rig {
             )
             .await
             .unwrap();
-        assert_eq!(
-            self.build("chunk", "chunk_content_ft").await,
-            json!("indexing")
-        );
+        // On rocksdb the build is at `cleaning` first.
+        self.until_build("chunk", "chunk_content_ft", "indexing")
+            .await;
+    }
+
+    async fn until_build(&self, table: &str, index: &str, status: &str) {
+        for _ in 0..50 {
+            if self.build(table, index).await == json!(status) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(self.build(table, index).await, json!(status), "{index}");
     }
 
     /// A build that ends in `error`: the rows have another dimension.
@@ -826,13 +835,7 @@ impl Rig {
                HNSW DIMENSION 8 DIST COSINE TYPE F32 EFC 64 M 16 CONCURRENTLY;"
         );
         self.surreal.run(&define).await.unwrap();
-        for _ in 0..50 {
-            if self.build(table, index).await == json!("error") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(self.build(table, index).await, json!("error"), "{index}");
+        self.until_build(table, index, "error").await;
     }
 
     async fn build(&self, table: &str, index: &str) -> serde_json::Value {
