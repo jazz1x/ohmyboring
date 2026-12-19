@@ -1,6 +1,6 @@
 //! C-PORT-S3: `POST /repairs/split-subjects` with `BORING_SPLIT_SETTLE=on` answers and does what
 //! the Python door did around the engine. `tests/fixtures/split_settle_python.json` is the real
-//! door's record (regenerate with `tests/fixtures/split_settle_python_golden.py`): its status and
+//! door's record (frozen — its generator `split_settle_python_golden.py` was deleted with the Python door): its status and
 //! body text, the Slack calls it made (history read, `chat.update` blocks), per case. Each case is
 //! replayed here on a throwaway Postgres and a throwaway Surreal against a fake Slack, and the
 //! status, the body bytes and the Slack calls must equal the record.

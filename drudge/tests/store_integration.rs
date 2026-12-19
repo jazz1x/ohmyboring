@@ -156,6 +156,7 @@ async fn event_log_round_trips_otel_projection() {
             run_id: Some(&run_id),
             workflow: Some("memory_ingest"),
             since_hours: None,
+            before_id: None,
         })
         .await
         .expect("recent events");
@@ -4340,6 +4341,7 @@ async fn prune_skipped_events_naming(store: &Store, path: &str) -> usize {
             run_id: None,
             workflow: None,
             since_hours: None,
+            before_id: None,
         })
         .await
         .expect("read events")

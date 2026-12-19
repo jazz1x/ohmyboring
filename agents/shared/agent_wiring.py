@@ -119,15 +119,18 @@ _CLAUDE_CODE_ROLE_SCRIPTS = (
 
 _CHECKOUT_MARKER = ("agents", "shared", "agent_wiring.py")
 
-#: The recall, rules and distill hooks are `drudge hook recall|rules|distill` (the engine binary
+#: The recall, rules, distill and session-start hooks are `drudge hook <name>` (the engine binary
 #: built into `<checkout>/drudge/target/release/drudge`), not Python scripts. A registration of
 #: either form is the same role, so the old script path and the new command are recognised as one
 #: hook and the old one is rewritten to the new rather than left beside it (both would fire).
-_DRUDGE_HOOK = re.compile(r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill)\b")
+_DRUDGE_HOOK = re.compile(
+    r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill|session-start)\b"
+)
 _DRUDGE_HOOK_ROLES = {
     "recall": "hooks/recall.py",
     "rules": "hooks/rules.py",
     "distill": "hooks/distill-session.py",
+    "session-start": "agents/claude-code/session-start-recall.py",
 }
 
 
@@ -290,6 +293,35 @@ def _migrate_python_hooks(
     return migrated
 
 
+def _revert_drudge_hooks(settings: dict, python_commands: dict[str, str]) -> int:
+    """Rewrite this checkout's `drudge hook <name>` registrations to the Python command, in place.
+
+    For a hook whose binary no longer knows it (a rollback to an older build): the registration
+    would exit 2 at every run, and leaving it while the install says the hook "stays on Python"
+    is a warning that lies. Only a command that is exactly `<this checkout>/drudge/target/release/
+    drudge hook <name>` is touched, so its timeout and async flag, other checkouts' registrations
+    and anyone else's hooks stay as they are.
+    """
+    current = Path(BORING_HOME).resolve()
+    reverted = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                found = _DRUDGE_HOOK.fullmatch((h.get("command") or "").strip())
+                if not found or found.group(2) not in python_commands:
+                    continue
+                if Path(found.group(1)).expanduser().resolve() == current:
+                    h["command"] = python_commands[found.group(2)]
+                    reverted += 1
+    return reverted
+
+
 def _already_wired(settings: dict, command: str) -> bool:
     """True when the current checkout already registers the role this command installs.
 
@@ -446,6 +478,7 @@ def wire_claude_code(path: Path | None = None) -> dict:
             commands[name] = _hook_command(role)
             stale.append(name)
     distill, recall, rules = commands["distill"], commands["recall"], commands["rules"]
+    start_recall = commands["session-start"]
     if replacements:
         distill_role = _DRUDGE_HOOK_ROLES["distill"]
         migrated = _migrate_python_hooks(
@@ -455,6 +488,10 @@ def wire_claude_code(path: Path | None = None) -> dict:
             print(f"[omb-wire] moved {migrated} hook registration(s) to `drudge hook`")
             changed = True
     if stale:
+        reverted = _revert_drudge_hooks(settings, {name: commands[name] for name in stale})
+        if reverted:
+            print(f"[omb-wire] moved {reverted} `drudge hook` registration(s) back to the Python hooks")
+            changed = True
         print(
             f"[omb-wire] WARNING: {_drudge_bin()} is missing or does not know `hook "
             f"{'|'.join(stale)}`, so those stay on the Python hooks. "

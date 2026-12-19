@@ -322,7 +322,7 @@ impl SurrealClient {
         let p = text(path);
         let sql = format!(
             "UPSERT type::record('doc_guard', {p}) SET n = (n ?? 0) + 1;
-             UPDATE document SET ingested_us = time::micros(time::now()) WHERE source_path = {p};"
+             UPDATE document SET ingested_us = time::micros(time::now()), via = 'surreal' WHERE source_path = {p};"
         );
         self.retrying(TxPlace::Doc, || async {
             Ok(match self.tx_once(&sql).await? {

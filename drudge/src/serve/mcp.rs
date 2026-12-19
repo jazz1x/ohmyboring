@@ -1506,6 +1506,7 @@ async fn mcp_events(s: &AppState, args: Option<&Value>) -> Result<Value, (i32, S
             run_id,
             workflow,
             since_hours,
+            before_id: None,
         })
         .await
         .map_err(|e| (-32603_i32, format!("events: {e:#}")))?

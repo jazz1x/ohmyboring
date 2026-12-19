@@ -70,6 +70,17 @@ case "$EMPTY" in
   *) refuse "could not read the table list of $NS/$DB on $TARGET" ;;
 esac
 
+# A dump over the server's import body limit fails only after the whole upload, with `length limit exceeded`.
+# The limit is an env of the container; unset = the server's default, 4 GiB (surrealdb.com/docs/surrealdb/cli/env).
+TARGET_ENV="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$TARGET")" || refuse "cannot inspect $TARGET"
+LIMIT="$(printf '%s\n' "$TARGET_ENV" | sed -n 's/^SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=//p')"
+LIMIT="${LIMIT:-4294967296}"
+BYTES="$(wc -c < "$FILE" | tr -d ' ')"
+case "$LIMIT" in
+  *[!0-9]*) echo "[restore-surreal] import limit of $TARGET is '$LIMIT', not plain bytes — size not checked ($BYTES bytes)." >&2 ;;
+  *) [ "$BYTES" -le "$LIMIT" ] || refuse "dump is $BYTES bytes, $TARGET takes $LIMIT (start it with SURREAL_HTTP_MAX_IMPORT_BODY_SIZE above the dump, as docker-compose.yml does)" ;;
+esac
+
 echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
 docker cp "$FILE" "$TARGET:/tmp/restore.surql"
 $SURREAL import $CONN /tmp/restore.surql || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it." >&2; exit 1; }

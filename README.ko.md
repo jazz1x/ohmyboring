@@ -90,8 +90,11 @@ make doctor     # 스택·훅/MCP·워커/큐·최근 적재를 한 화면에
 ## 저장소: pgvector 또는 SurrealDB
 
 - **원본은 pgvector 입니다.** 기본값도 pgvector 입니다(`vector.backend` = `pgvector`).
-- **SurrealDB 는 옆에서 따라 쓰는 사본으로 돌릴 수 있습니다.** `vector.backend` 를 `surreal` 로 바꾸고 `docker compose --profile surreal up -d` 로 띄운 뒤 `vector-fill` 로 한 번 채웁니다. 그러면 벡터 검색 순위는 SurrealDB 에서 매깁니다.
-- **모든 쓰기는 pgvector 에 먼저 들어가고, 그다음 복사됩니다.** 청크·claim 은 쓰기 직후에, 문서와 그래프 노드·간선은 sync 끝마다 대조해 따라잡고, 로그 표 넷과 코드 색인 표는 pgvector 를 읽는 패스가 옮깁니다. `recurrences` 는 늘 pgvector 에서 돕니다.
+- **SurrealDB 로 바꾸려면** `docker compose --profile surreal up -d boring-surreal` 로 띄우고 `vector.backend` 를 `surreal` 로 바꾼 뒤, 엔진이 그 위에서 돌기 전에 한 번 채웁니다.
+  1. 엔진을 멈춥니다: `docker compose stop boring-drudge`. 채우는 동안 `surreal` 로 도는 엔진이 쓴 것은 덮일 수 있습니다. 그때 채우기는 실패로 끝나지만 덮인 기록을 되살리지는 못합니다.
+  2. 채웁니다: `docker compose run --rm boring-drudge drudge vector-fill`.
+  3. 엔진을 띄웁니다: `docker compose up -d boring-drudge`. 이때부터 노트·청크·claim·그래프 간선은 SurrealDB 에만 쓰이고 pgvector 에는 쓰이지 않습니다.
+- **엔진이 `surreal` 로 한 번이라도 돌고 나면 다음 `vector-fill` 은 거절합니다.** 노트를 쓴 사람이 없어도 그렇습니다. 시작할 때 도는 sync 가 간선을 다시 쓰기 때문입니다. 정상이고, 아무것도 지우지 않습니다. 그래도 다시 채우려면 엔진을 멈추고, `make backup-surreal` 로 떠 두고, 2번에 `--discard-surreal-writes` 를 붙여 돌린 뒤 엔진을 띄웁니다. 볼트에 파일이 있는 노트는 다음 sync 때 돌아오지만, SurrealDB 에만 쓴 것(`used`·`contested` 판정 등)은 그 백업에만 남습니다.
 - **원본은 아직 옮기지 않았습니다.** SurrealDB 는 여전히 사본이고, 원본을 SurrealDB 로 바꾸는 일은 아직 하지 않았습니다.
 - SurrealDB 검색 후보 수 `ef` 의 기본값은 **2000** 입니다.
 
@@ -241,7 +244,7 @@ flowchart LR
 | `checkout_roots` | git 체크아웃이 들어 있는 디렉터리 목록(`~` 확장, 깊이 ≤ 3). 야간 위생 점검이 원격 저장소 이름 대신 체크아웃 폴더 이름으로 잡힌 프로젝트를 보고. 미설정 = 점검을 돌리지 않음(0 이 아니라 "스캔 안 함"으로 보고) |
 | `card.note_links` | 아침 카드에서 노트 id 옆에 표시할 링크(순서대로). 키를 빼면 그 링크는 숨김. `obsidian`(`vault`, 선택 `folder`) · `file`(`folder` = 호스트 절대 경로, `~` 불가; `editor` URL 스킴, 기본 `vscode`) |
 | `embed_model` / `embed_dim` (최상위) | 폐기 예정 v1 키(기본 `bge-m3` / `1024`). `llm.embed_model` / `llm.embed_dim` 이 없을 때만 대체값으로 읽음 — `llm.*` 키를 쓰세요 |
-| `vector.backend` | 엔진의 벡터 인덱스 백엔드. `pgvector`(기본값) 또는 `surreal`. `surreal` 은 `vector.surreal`(`url`, `namespace`, `database`, `user`, `password_env`)의 SurrealDB 에서 벡터를 읽음(`--profile surreal` 로 띄우고 `vector-fill` 명령으로 채움). 채운 뒤에는 chunk·claim 쓰기를 `pgvector` 에 먼저 하고 SurrealDB 에도 하며, SurrealDB 쓰기가 실패하면 `pgvector` 에는 기록됐다는 오류가 나고 `vector-fill` 을 다시 돌려 복구(`vector-check` 와 doctor 가 둘을 대조)합니다. `recurrences` 는 `pgvector` 에 남으며, `config_get` 과 시작 로그가 둘 다 알림. 다른 값을 줘도 엔진은 멈추지 않고 `pgvector` 로 돌며, `config_get` 과 시작 로그가 그 사실을 알림 |
+| `vector.backend` | 엔진의 벡터 인덱스 백엔드. `pgvector`(기본값) 또는 `surreal`. `surreal` 은 `vector.surreal`(`url`, `namespace`, `database`, `user`, `password_env`)의 SurrealDB 에서 벡터를 읽음(`--profile surreal` 로 띄우고 `vector-fill` 명령으로 채움). 엔진을 `surreal` 로 띄우기 전에 채우세요. 그때부터 문서·chunk·claim·간선은 SurrealDB 에만 쓰입니다. `vector-fill` 은 SurrealDB 를 먼저 비우므로, `pgvector` 에 없는 것이 SurrealDB 에 있으면 거절합니다(`--discard-surreal-writes` 로만 넘김). `vector-check` 와 doctor 는 엔진이 SurrealDB 에 쓰기 전까지 둘을 대조하고, 그 뒤에는 SurrealDB 안에서 서로 맞는지 봅니다. `recurrences` 는 `pgvector` 에 남으며, `config_get` 과 시작 로그가 둘 다 알림. 다른 값을 줘도 엔진은 멈추지 않고 `pgvector` 로 돌며, `config_get` 과 시작 로그가 그 사실을 알림 |
 
 코드는 `vault/wiki`에 복사하지 않습니다. `boring.example.json`을 참고해 source를 활성화한 뒤 `cargo run --manifest-path drudge/Cargo.toml -- code-sync --repository <id>`로 적재하고, `code-status` 또는 MCP의 `code_search`, `code_symbol`, `code_index_status`로 조회합니다. Tree-sitter는 구문과 파싱 오류만 기록하며, 호출·import·reference의 대상 문자열은 semantic resolver를 붙이기 전까지 미해결 상태로 둡니다.
 

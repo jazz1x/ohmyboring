@@ -846,6 +846,7 @@ pub(crate) async fn handle_events(
             run_id: params.run_id.as_deref(),
             workflow: params.workflow.as_deref(),
             since_hours: params.since_hours,
+            before_id: params.before_id,
         })
         .await?;
     let entries: Vec<EventLogEntry> = rows
@@ -2126,4 +2127,62 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ClosedClaimsReq {
+    /// RFC 3339 instants; the window is `[lo, hi)`.
+    lo: String,
+    hi: String,
+}
+
+/// Read-only count of `닫힘:` claims whose `valid_from` is in `[lo, hi)` (what `secretary_daily.py`
+/// asked `psql`): `{total, next_decision}`.
+pub(crate) async fn handle_closed_claims(
+    State(s): State<AppState>,
+    Query(req): Query<ClosedClaimsReq>,
+) -> Result<Json<Value>, AppError> {
+    let parse = |name: &str, raw: &str| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|t| SystemTime::from(t.with_timezone(&chrono::Utc)))
+            .map_err(|e| AppError::bad_request(format!("{name} must be RFC 3339: {e}")))
+    };
+    let (lo, hi) = (parse("lo", &req.lo)?, parse("hi", &req.hi)?);
+    let store = s.store.as_ref().ok_or_else(vector_disabled)?;
+    let counts = store.closed_claims(lo, hi).await?;
+    Ok(Json(
+        json!({"total": counts.total, "next_decision": counts.next_decision}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct UptakeEdgesReq {
+    session_ids: Vec<String>,
+}
+
+/// Read-only graph rows `uptake-by-note.py` joined in SQL: the sessions' `handed` edges with the
+/// note's update time, every `supersedes` edge onto a note, and the NULL-time `handed` count.
+pub(crate) async fn handle_uptake_edges(
+    State(s): State<AppState>,
+    Json(req): Json<UptakeEdgesReq>,
+) -> Result<Json<Value>, AppError> {
+    let store = s.store.as_ref().ok_or_else(vector_disabled)?;
+    let edges = store.uptake_edges(&req.session_ids).await?;
+    let handed: Vec<Value> = edges
+        .handed
+        .iter()
+        .map(|e| {
+            json!({"session_id": e.session_id, "path": e.path,
+                   "handed_at": e.handed_at, "updated_at": e.updated_at})
+        })
+        .collect();
+    let superseded: Vec<Value> = edges
+        .superseded
+        .iter()
+        .map(|(path, at)| json!({"path": path, "at": at}))
+        .collect();
+    Ok(Json(json!({
+        "handed": handed, "superseded": superseded,
+        "handed_null": edges.handed_null, "handed_total": edges.handed_total,
+    })))
 }

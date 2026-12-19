@@ -417,7 +417,7 @@ pub struct VectorConfig {
 /// Surreal copy is kept.
 pub const SURREAL_PINNED_NOTES: [&str; 2] = [
     "surreal: 엔진이 Surreal 에 직접 씀 (pg 는 이 쓰기를 받지 않음, 실패는 오류, 전환 때 한 번 vector-fill)",
-    "Store::open 의 시작 마이그레이션은 surreal 에 안 씀 (행이 바뀌면 vector-fill 을 다시 돌릴 것)",
+    "Store::open 의 시작 마이그레이션은 surreal 에 안 씀 (vector-fill 은 엔진이 Surreal 에 쓰기 전에만 다시 돌림, 그 뒤엔 거절함)",
 ];
 
 /// `VectorConfig::effective`: the backend the process runs on, and the notice shown when the

@@ -286,27 +286,7 @@ def test_default_hermes_cron_jobs_hand_the_cards_to_hermes():
     assert jobs["weekly-briefing"]["enabled"] is False
 
 
-def main():
-    tests = [
-        test_repo_root_is_dir_with_example,
-        test_repo_root_is_not_the_agents_dir,
-        test_discover_path_targets_repo_root,
-        test_in_container_is_the_env_var_alone,
-        test_note_links_come_only_from_boring_json,
-        test_source_dirs_filter_by_adapter_and_agent,
-        test_agent_config_lookup,
-        test_canonical_repo_normalizes_variants,
-        test_load_warns_on_parse_error,
-        test_checkout_roots_unset_is_none_and_set_is_expanded,
-        test_classify_prefers_remote_url_over_cwd,
-        test_classify_adversarial_inputs,
-        test_default_hermes_cron_jobs_hand_the_cards_to_hermes,
-    ]
-    for t in tests:
-        t()
-        print(f"ok - {t.__name__}")
-    print(f"\nPASS: {len(tests)} checks; repo_root = {boring_config._repo_root()}")
-
-
 if __name__ == "__main__":
-    main()
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "config")

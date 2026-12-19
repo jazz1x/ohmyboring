@@ -154,6 +154,8 @@ uv run --locked --extra memory python scripts/test_rule_firings.py
 uv run --locked --extra memory python scripts/test_anchor_shadow.py
 uv run --locked --extra memory python scripts/test_rework_shadow.py
 uv run --locked --extra memory python scripts/test_uptake_verdict.py
+uv run --locked --extra memory python scripts/test_engine_read.py
+uv run --locked --extra memory python scripts/test_secretary_daily.py
 uv run --locked --extra memory python scripts/test_retention.py
 uv run --locked --extra memory python scripts/test_entity_pick.py
 uv run --locked --extra memory python scripts/test_self_verify_contract.py
@@ -163,6 +165,7 @@ uv run --locked --extra memory python src/ohmyboring/recall/test_named.py
 uv run --locked --extra memory python src/ohmyboring/search/test_redact.py
 echo "6) shell destructive-path guardrails (restore-db)…"
 sh scripts/test_restore_db.sh
+sh scripts/test_restore_surreal.sh
 echo "7) shell readiness gate guardrails (doctor --strict)…"
 sh scripts/test_doctor.sh
 sh scripts/test_drudge_health_readiness.sh

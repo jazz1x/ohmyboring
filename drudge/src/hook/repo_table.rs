@@ -8,7 +8,7 @@
 //! not through `crate::config`, whose matching order differs (it tries every remote before any
 //! cwd) and whose loader refuses what Python tolerates.
 
-use super::{Env, pyfmt};
+use super::{Crash, Env, pyfmt};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -37,10 +37,30 @@ pub fn has(env: &Env, cwd: &str) -> bool {
 
 /// Atomic overwrite (temp file + rename): a reader sees the old entry or the new, never half.
 pub fn write(env: &Env, cwd: &str, origin: &str, repo: &str) -> std::io::Result<()> {
+    let tmp = stage(env, &entry_body(&pyfmt::J::str(cwd), origin, repo))?;
+    std::fs::rename(&tmp, entry_path(env, cwd)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn entry_body(cwd: &pyfmt::J, origin: &str, repo: &str) -> String {
+    pyfmt::dumps(
+        &pyfmt::J::obj([
+            ("cwd", cwd.clone()),
+            ("origin", pyfmt::J::str(origin)),
+            ("repo", pyfmt::J::str(repo)),
+        ]),
+        true,
+        false,
+    )
+}
+
+/// `tempfile.mkstemp(dir=MARK_DIR, prefix=".repo-", suffix=".tmp")` holding `body`: the table
+/// folder is made first, the file is `.repo-<8 random chars>.tmp` (pid and clock only feed the
+/// randomness) and mode 0600.
+fn stage(env: &Env, body: &str) -> std::io::Result<PathBuf> {
     let dir = mark_dir(env);
     std::fs::create_dir_all(&dir)?;
-    // `tempfile.mkstemp(prefix=".repo-", suffix=".tmp")` names it `.repo-<8 random chars>.tmp`;
-    // same shape here (pid and clock only feed the randomness, they are not in the name).
     let seed = format!(
         "{}-{}",
         std::process::id(),
@@ -48,18 +68,8 @@ pub fn write(env: &Env, cwd: &str, origin: &str, repo: &str) -> std::io::Result<
     );
     let random = &hex::encode(Sha256::digest(seed.as_bytes()))[..8];
     let tmp = Path::new(&dir).join(format!(".repo-{random}.tmp"));
-    let body = pyfmt::dumps(
-        &pyfmt::J::obj([
-            ("cwd", pyfmt::J::str(cwd)),
-            ("origin", pyfmt::J::str(origin)),
-            ("repo", pyfmt::J::str(repo)),
-        ]),
-        true,
-        false,
-    );
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // mkstemp creates 0600; the entry keeps that mode through the rename.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -67,9 +77,7 @@ pub fn write(env: &Env, cwd: &str, origin: &str, repo: &str) -> std::io::Result<
             .open(&tmp)?;
         file.write_all(body.as_bytes())?;
     }
-    std::fs::rename(&tmp, entry_path(env, cwd)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    Ok(tmp)
 }
 
 /// `repo_table.read` — `(origin, repo)` for `cwd`, or `None` when the table has no entry or an
@@ -238,6 +246,28 @@ fn load_rules(env: &Env, stderr: &mut String) -> Vec<Rule> {
     let Some(doc) = load_doc(env, stderr) else {
         return Vec::new();
     };
+    rules_of(&doc)
+}
+
+/// The rules the way `boring_config.classify` iterates them: a config that is JSON but not an
+/// object, or a `repos` that is neither empty nor a list, is the `AttributeError`/`TypeError`
+/// Python dies on.
+fn load_rules_strict(env: &Env, stderr: &mut String) -> Result<Vec<Rule>, Crash> {
+    match load_doc(env, stderr) {
+        None => Ok(Vec::new()),
+        Some(Value::Object(m)) => match m.get("repos") {
+            None => Ok(Vec::new()),
+            Some(v) if !pyfmt::truthy(v) => Ok(Vec::new()),
+            Some(Value::Array(_)) => Ok(rules_of(&Value::Object(m))),
+            Some(_) => Err(Crash("TypeError: repos is not a list".to_owned())),
+        },
+        Some(_) => Err(Crash(
+            "AttributeError: boring.json is not an object".to_owned(),
+        )),
+    }
+}
+
+fn rules_of(doc: &Value) -> Vec<Rule> {
     let text = |rule: &Value, key: &str| {
         rule.get(key)
             .and_then(Value::as_str)
@@ -449,6 +479,76 @@ pub(crate) async fn origin_and_repo(env: &Env, cwd: &str, stderr: &mut String) -
     let mut canonical = |raw: &str| canonical_repo(&load_rules(env, stderr), raw);
     let repo = repo_slug(&mut canonical, cwd).await;
     (origin, repo)
+}
+
+/// `boring_config.canonical_repo` as `distill_core.repo_slug` calls it: the config is read at the
+/// call, and not at all for a blank name.
+fn canonical_loading(env: &Env, stderr: &mut String, raw: &str) -> String {
+    if pyfmt::strip(raw).is_empty() {
+        return String::new();
+    }
+    canonical_repo(&load_rules(env, stderr), raw)
+}
+
+/// `distill_core.repo_slug(cwd)` for a hook: the canonical repo name of a cwd, or "".
+pub(crate) async fn slug(env: &Env, cwd: &str, stderr: &mut String) -> String {
+    let mut canonical = |raw: &str| canonical_loading(env, stderr, raw);
+    repo_slug(&mut canonical, cwd).await
+}
+
+/// Why `record` ended: a write the OS refused (Python's `OSError`, which the hook survives) or a
+/// shape Python dies on.
+#[derive(Debug)]
+pub(crate) enum RecordError {
+    Write(std::io::Error),
+    Crash(Crash),
+}
+
+/// `distill_core.record_repo(cwd)` — always writes (newest wins), then also the main root's
+/// entry for a worktree or subfolder cwd.
+pub(crate) async fn record(env: &Env, cwd: &str, stderr: &mut String) -> Result<(), RecordError> {
+    let remote = git_remote_url(cwd).await;
+    let rules = load_rules_strict(env, stderr).map_err(RecordError::Crash)?;
+    let origin = classify(
+        &rules,
+        cwd,
+        Some(&remote).filter(|r| !r.is_empty()).map(String::as_str),
+    );
+    let repo = slug(env, cwd, stderr).await;
+    write(env, cwd, &origin, &repo).map_err(RecordError::Write)?;
+    let root = git_main_worktree(cwd).await;
+    if !root.is_empty() && root != cwd.trim_end_matches('/') {
+        write(env, &root, &origin, &repo).map_err(RecordError::Write)?;
+    }
+    Ok(())
+}
+
+/// `record_repo(cwd)` where the payload's cwd is truthy but not text. Python reaches
+/// `classify`: a rule with a matcher calls `.lower()` on the cwd and dies there; with none, it
+/// stages the entry's temp file (`mkstemp`, `json.dump`) and dies hashing the cwd, leaving the
+/// temp file behind.
+pub(crate) fn record_non_text(
+    env: &Env,
+    cwd: &serde_json::Value,
+    stderr: &mut String,
+) -> RecordError {
+    let rules = match load_rules_strict(env, stderr) {
+        Ok(r) => r,
+        Err(c) => return RecordError::Crash(c),
+    };
+    let type_name = pyfmt::py_type_name(cwd);
+    if rules.iter().any(|r| !r.matcher.is_empty()) {
+        return RecordError::Crash(Crash(format!(
+            "AttributeError: '{type_name}' object has no attribute 'lower'"
+        )));
+    }
+    let body = entry_body(&pyfmt::J::from_value(cwd), "personal", "");
+    match stage(env, &body) {
+        Ok(_) => RecordError::Crash(Crash(format!(
+            "AttributeError: '{type_name}' object has no attribute 'encode'"
+        ))),
+        Err(e) => RecordError::Write(e),
+    }
 }
 
 /// `_fill_repo_table` — a session already running gets its cwd into the table, once.

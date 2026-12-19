@@ -389,15 +389,6 @@ def test_the_plugin_keeps_no_renderer_of_its_own():
 
 
 if __name__ == "__main__":
-    test_the_import_path_stays_langchain_free()
-    test_register_without_boring_home_registers_nothing()
-    test_a_named_note_lands_with_title_date_and_body()
-    test_a_named_note_that_does_not_exist_is_stated_not_skipped()
-    test_the_recall_block_goes_through_the_store_with_the_knob_handles()
-    test_a_store_item_roundtrips_to_the_engine_hit_dict()
-    test_related_notes_ride_the_store_and_render()
-    test_an_engine_down_returns_no_context_and_one_log_line()
-    test_a_non_slack_platform_gets_no_context()
-    test_a_message_with_nothing_to_recall_gets_no_context()
-    test_the_plugin_keeps_no_renderer_of_its_own()
-    print("ok - boring-memory plugin: named notes, 없음 line, store recall, roundtrip, dead-door silence")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "boring-memory plugin")

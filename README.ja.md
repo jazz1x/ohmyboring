@@ -90,8 +90,11 @@ make doctor     # スタック・フック/MCP・ワーカー/キュー・最新
 ## ストレージ: pgvector または SurrealDB
 
 - **原本は pgvector です。** 既定値も pgvector です（`vector.backend` = `pgvector`）。
-- **SurrealDB は横で追従するコピーとして動かせます。** `vector.backend` を `surreal` にし、`docker compose --profile surreal up -d` で起動して、`vector-fill` で一度埋めます。するとベクトル検索の順位付けは SurrealDB で行われます。
-- **すべての書き込みはまず pgvector に入り、その後コピーされます。** チャンクと claim は書き込み直後に、文書とグラフのノード・エッジは sync の終わりごとに突き合わせて追いつき、4 つのログ表とコード索引の表は pgvector を読むパスが移します。`recurrences` は常に pgvector で動きます。
+- **SurrealDB に切り替えるには**、`docker compose --profile surreal up -d boring-surreal` で起動し、`vector.backend` を `surreal` にしたうえで、エンジンがその上で動く前に一度埋めます。
+  1. エンジンを止めます: `docker compose stop boring-drudge`。埋めている間に `surreal` で動くエンジンが書いたものは上書きされることがあります。その場合、充填は失敗で終わりますが、上書きされた記録は戻りません。
+  2. 埋めます: `docker compose run --rm boring-drudge drudge vector-fill`。
+  3. エンジンを起動します: `docker compose up -d boring-drudge`。以後、ノート・チャンク・claim・グラフのエッジは SurrealDB にだけ書かれ、pgvector には書かれません。
+- **エンジンが一度でも `surreal` で動くと、次の `vector-fill` は拒否します。** 誰もノートを書いていなくても同じです。起動時の sync がエッジを書き直すためです。これは正常で、何も消しません。それでも埋め直すには、エンジンを止め、`make backup-surreal` で控えを取り、手順 2 に `--discard-surreal-writes` を付けて実行し、エンジンを起動します。vault にファイルがあるノートは次の sync で戻りますが、SurrealDB にだけ書いたもの（`used`・`contested` の判定など）はその控えにしか残りません。
 - **原本はまだ移していません。** SurrealDB はまだコピーで、原本を SurrealDB に切り替える作業はまだ行っていません。
 - SurrealDB の検索候補数 `ef` の既定値は **2000** です。
 
@@ -241,7 +244,7 @@ flowchart LR
 | `checkout_roots` | git チェックアウトを置くディレクトリの一覧（`~` 展開、深さ ≤ 3）。夜間の衛生チェックが、リモートのリポジトリ名ではなくチェックアウトのフォルダ名で付いたプロジェクトを報告。未設定 = チェックを実行しない（0 ではなく「スキャンなし」と報告） |
 | `card.note_links` | 朝のカードでノート id の横に出すリンク（順番どおり）。キーを省くとそのリンクは非表示。`obsidian`（`vault`、任意で `folder`）· `file`（`folder` = ホストの絶対パス、`~` 不可；`editor` は URL スキーム、既定 `vscode`） |
 | `embed_model` / `embed_dim`（最上位） | 非推奨の v1 キー（既定 `bge-m3` / `1024`）。`llm.embed_model` / `llm.embed_dim` が未設定のときだけ代替として読む — `llm.*` キーを使ってください |
-| `vector.backend` | エンジンのベクトルインデックスのバックエンド。`pgvector`（既定）または `surreal`。`surreal` は `vector.surreal`（`url`、`namespace`、`database`、`user`、`password_env`）の SurrealDB からベクトルを読む（`--profile surreal` で起動、`vector-fill` コマンドで充填）。充填後は chunk・claim の書き込みを先に `pgvector` へ、続けて SurrealDB へ行い、SurrealDB への書き込みが失敗すると「`pgvector` には記録済み」というエラーになり、`vector-fill` を再実行して復旧する（`vector-check` と doctor が両者を照合）。`recurrences` は `pgvector` のまま。`config_get` と起動ログが両方を知らせる。他の値でもエンジンは止まらず `pgvector` で動き、`config_get` と起動ログがそれを知らせる |
+| `vector.backend` | エンジンのベクトルインデックスのバックエンド。`pgvector`（既定）または `surreal`。`surreal` は `vector.surreal`（`url`、`namespace`、`database`、`user`、`password_env`）の SurrealDB からベクトルを読む（`--profile surreal` で起動、`vector-fill` コマンドで充填）。充填はエンジンを `surreal` で起動する前に行う。それ以降、文書・chunk・claim・エッジは SurrealDB にだけ書かれる。`vector-fill` は先に SurrealDB を空にするため、`pgvector` にないものが SurrealDB にあれば拒否する（`--discard-surreal-writes` でのみ上書き）。`vector-check` と doctor は、エンジンが SurrealDB に書くまでは両者を照合し、その後は SurrealDB 内部の整合を見る。`recurrences` は `pgvector` のまま。`config_get` と起動ログが両方を知らせる。他の値でもエンジンは止まらず `pgvector` で動き、`config_get` と起動ログがそれを知らせる |
 
 コードは `vault/wiki` にコピーしません。`boring.example.json` を参考に source を有効化し、`cargo run --manifest-path drudge/Cargo.toml -- code-sync --repository <id>` で取り込み、`code-status` または MCP の `code_search`、`code_symbol`、`code_index_status` で照会します。Tree-sitter は構文とパースエラーだけを記録し、call・import・reference の対象文字列は semantic resolver を追加するまで未解決のまま保持します。
 

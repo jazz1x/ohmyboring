@@ -51,6 +51,10 @@ services:
     # 512 MiB / 5g = copy measured twice, not yet live.
     environment:
       SURREAL_ROCKSDB_BLOCK_CACHE_SIZE: "536870912"
+      # 16 GiB in bytes. The server's default is 4 GiB and a `make backup-surreal` dump of 28k notes
+      # is 4.9 GB, so a restore was refused with `length limit exceeded`. restore-surreal.sh reads
+      # this value off the container, plain bytes only.
+      SURREAL_HTTP_MAX_IMPORT_BODY_SIZE: "17179869184"
     mem_limit: 5g
     command: start --user root --pass ${BORING_SURREAL_PASSWORD:-boring} --log warn rocksdb:/data/db
     volumes:

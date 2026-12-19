@@ -26,6 +26,7 @@ pub mod queue;
 pub mod recall;
 pub mod repo_table;
 pub mod rules;
+pub mod session_start;
 pub mod transcript;
 pub mod uptake;
 

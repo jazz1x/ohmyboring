@@ -28,7 +28,6 @@ import os
 import re
 import shlex
 import statistics
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -36,10 +35,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import engine_read  # noqa: E402
 import usage  # noqa: E402  (also puts agents/shared on sys.path)
 import verdict_core  # noqa: E402
-
-from agents.door.pg_path_guard import pg_path_refusal  # noqa: E402
 
 OUT_DIR = Path.home() / "Documents" / "ohmyboring" / "secretary"
 FRAME = Path.home() / "Documents" / "ohmyboring" / "global-recipe" / "report-paper-frame.html"
@@ -104,19 +102,11 @@ def tokens_by_family(per_version):
 # ---- (나) closed claims ------------------------------------------------------------------------
 
 
-def closed_claims(lo, hi):
-    sql = (
-        "select count(*), count(*) filter (where kind in ('next','decision')) from claim "
-        f"where value like '닫힘:%' and valid_from >= '{lo}Z' and valid_from < '{hi}Z'"
-    )
-    out = subprocess.run(
-        ["docker", "exec", "boring-postgres", "psql", "-U", "boring", "-d", "boring", "-Atc", sql],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    total, nd = out.stdout.strip().split("|")
-    return int(total), int(nd)
+def closed_claims(lo, hi, url=engine_read.DEFAULT_URL):
+    """Closed claims with `valid_from` in [lo, hi): the engine's `/closed-claims`, either backend.
+
+    `lo`/`hi` are `day_bounds` strings (UTC, no zone), so the zone is added here."""
+    return engine_read.closed_claims(url, f"{lo}Z", f"{hi}Z")
 
 
 # ---- (다)(라) transcript scan (stage 0 scan.py, one day) ----------------------------------------
@@ -538,10 +528,6 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="비서 일간 점검 (모델 0, 장부 쓰기 0)")
     ap.add_argument("--day", required=True, help="WINDOW_TZ (UTC+9) date, e.g. 2026-11-09")
     args = ap.parse_args(argv)
-    refusal = pg_path_refusal(["secretary_daily (closed_claims reads pg claim)"])
-    if refusal is not None:
-        print(f"[secretary] {refusal}", file=sys.stderr)
-        return 2
     day = args.day
     t0 = time.monotonic()
     lo, hi, start_epoch = day_bounds(day)

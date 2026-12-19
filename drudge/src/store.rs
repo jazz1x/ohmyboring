@@ -32,6 +32,7 @@ mod code_copy_surreal;
 mod concept_variants_reads;
 mod entity_reads;
 mod log_copy_surreal;
+mod measure_reads;
 mod relates_projection;
 mod slice_reads;
 mod vector_pg;
@@ -41,12 +42,13 @@ mod vector_surreal;
 pub use code_copy_surreal::{CODE_TX_BYTES, CodeFileRow, code_upsert_stmt};
 pub use entity_reads::{ConceptNode, EntityDoc, NoteVector};
 pub use log_copy_surreal::{LogCheck, LogCopy};
+pub use measure_reads::{ClosedClaims, HandedEdge, UptakeEdges};
 pub use relates_projection::{FullReason, ProjectionBound, ProjectionScope, ProjectionVia};
 pub use vector_route::VectorRoute;
 pub use vector_surreal::{
     ChangedDocs, ClaimRowDiff, ClaimWrite, EdgeChange, FillTable, GraphOp, KeySet, NoteChunk,
     NoteWrite, ProjectTable, ProjectTableError, RegisterAsk, SURREAL_GRAPH_FAILED, SplitStanding,
-    SurrealClient, Swap, TX_RETRIES, TxCount, TxPlace,
+    SurrealClient, Swap, TX_RETRIES, TxCount, TxPlace, WAY_OUT, Wipe,
 };
 
 /// Ingest input (one chunk).
@@ -329,6 +331,9 @@ pub struct EventLogFilter<'a> {
     pub run_id: Option<&'a str>,
     pub workflow: Option<&'a str>,
     pub since_hours: Option<i32>,
+    /// Only rows with `id` below this: the cursor a caller pages back with. With a cursor the rows
+    /// come by `id` descending (not `observed_at`), so every page of a walk is cut in one order.
+    pub before_id: Option<i64>,
 }
 
 const COMPACT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -3895,7 +3900,8 @@ impl Store {
                    AND ($5::text IS NULL OR run_id = $5)
                    AND ($6::text IS NULL OR workflow = $6)
                    AND ($7::int IS NULL OR observed_at >= now() - make_interval(hours => $7))
-                 ORDER BY observed_at DESC, id DESC
+                   AND ($8::bigint IS NULL OR id < $8)
+                 ORDER BY (CASE WHEN $8::bigint IS NULL THEN observed_at END) DESC, id DESC
                  LIMIT $1;",
                 &[
                     &filter.limit,
@@ -3905,6 +3911,7 @@ impl Store {
                     &filter.run_id,
                     &filter.workflow,
                     &filter.since_hours,
+                    &filter.before_id,
                 ],
             )
             .await

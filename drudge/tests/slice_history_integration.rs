@@ -1,7 +1,7 @@
 //! C-PORT-S1 parity: the Rust `slice_history` answers what the Python door answered.
 //!
-//! `fixtures/slice_history_python.json` holds the Python module's own output (regenerate with
-//! `fixtures/slice_history_python_golden.py`) for one fixture of claims and eleven inputs, among
+//! `fixtures/slice_history_python.json` holds the Python module's own output (frozen — its generator
+//! `slice_history_python_golden.py` was deleted with the Python door) for one fixture of claims and eleven inputs, among
 //! them an unknown key, a key whose notes the origin policy hides, a key with no run, and refused
 //! arguments. A throwaway pg is filled with the fixture (including the rows the read must drop:
 //! another predicate, another prefix, a claim whose note is gone, a hidden origin), copied into a

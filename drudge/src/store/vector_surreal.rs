@@ -599,7 +599,7 @@ pub(super) struct SurrealView<'a> {
 
 fn drift(what: &str, table: &str, missing: &[String]) -> anyhow::Error {
     anyhow!(
-        "surreal 순위 표가 가리킨 {what} {n}개가 {table} 표에 없음 (두 표가 갈림, 예: {first}) — vector-fill 을 다시 돌릴 것",
+        "surreal 순위 표가 가리킨 {what} {n}개가 {table} 표에 없음 (두 표가 갈림, 예: {first}) — drudge vector-check 로 볼 것",
         n = missing.len(),
         first = missing.first().map_or("", String::as_str)
     )
@@ -1109,10 +1109,13 @@ mod claim_reads;
 mod claim_tx;
 mod doc_reads;
 mod doc_tx;
+mod fill_guard;
 mod graph_tx;
 mod projection_dirty;
 pub use claim_tx::{ClaimWrite, SplitStanding, TX_RETRIES, TxCount, TxPlace};
 pub use doc_tx::{NoteChunk, NoteWrite};
+use fill_guard::{FILL_DONE, FILL_RUNNING};
+pub use fill_guard::{WAY_OUT, Wipe};
 pub use graph_tx::GraphOp;
 pub use projection_dirty::{ChangedDocs, EdgeChange};
 mod reads;
@@ -1720,6 +1723,23 @@ async fn pg_claim_keys(db: &tokio_postgres::Client) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The key of every pg claim, sealed ones included (what `claim_row` holds).
+async fn pg_claim_row_keys(db: &tokio_postgres::Client) -> Result<Vec<String>> {
+    Ok(db
+        .query(
+            &format!(
+                "SELECT subject, predicate, {valid} FROM claim;",
+                valid = epoch_us("valid_from")
+            ),
+            &[],
+        )
+        .await
+        .context("read claim keys from pgvector")?
+        .iter()
+        .map(|r| claim_key(&r.get::<_, String>(0), &r.get::<_, String>(1), r.get(2)))
+        .collect())
+}
+
 /// The keys one side holds, per table.
 struct TableKeys {
     documents: Vec<String>,
@@ -1874,8 +1894,25 @@ impl SurrealClient {
         first_statement(&sql, self.rows(&sql).await?)
     }
 
-    /// Names of the per-project chunk tables the database has now (`INFO FOR DB`).
+    async fn define_database(&self) -> Result<()> {
+        self.run(&format!(
+            "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
+            ns = self.settings.namespace.as_str(),
+            db = self.settings.database.as_str()
+        ))
+        .await
+        .map(drop)
+    }
+
+    /// Names of the per-project chunk tables the database has now.
     async fn project_tables(&self) -> Result<Vec<String>> {
+        let mut names = self.table_names().await?;
+        names.retain(|n| n.starts_with(PROJECT_TABLE_PREFIX));
+        Ok(names)
+    }
+
+    /// Names of every table the database has now (`INFO FOR DB`).
+    async fn table_names(&self) -> Result<Vec<String>> {
         let info = "INFO FOR DB;";
         let statements = self.run(info).await?;
         let first = statements
@@ -1886,11 +1923,7 @@ impl SurrealClient {
             .get("tables")
             .and_then(Value::as_object)
             .ok_or_else(|| anyhow!("INFO FOR DB has no tables object: {first}"))?;
-        Ok(tables
-            .keys()
-            .filter(|n| n.starts_with(PROJECT_TABLE_PREFIX))
-            .cloned()
-            .collect())
+        Ok(tables.keys().cloned().collect())
     }
 
     /// The project's table when its slug can name one and the table exists; otherwise the global
@@ -2414,19 +2447,7 @@ impl SurrealClient {
         let (pg_documents, pg_nodes, pg_edges) = pg_graph_keys(&db).await?;
         let pg_chunks = pg_chunk_keys(&db).await?;
         let pg_claims = pg_claim_keys(&db).await?;
-        let pg_claim_rows: Vec<String> = db
-            .query(
-                &format!(
-                    "SELECT subject, predicate, {valid} FROM claim;",
-                    valid = epoch_us("valid_from")
-                ),
-                &[],
-            )
-            .await
-            .context("read claim keys from pgvector")?
-            .iter()
-            .map(|r| claim_key(&r.get::<_, String>(0), &r.get::<_, String>(1), r.get(2)))
-            .collect();
+        let pg_claim_rows = pg_claim_row_keys(&db).await?;
         Ok(tables(
             TableKeys {
                 documents: pg_documents,
@@ -2446,16 +2467,20 @@ impl SurrealClient {
     ///
     /// Z4: after bundle B pg does not receive Surreal writes (document, chunk), so the rehearsal
     /// "all-table diff 0/N" is measured after this fill aligns them right before the switch-over.
-    /// It is the switch-over tool only: no normal path calls it (`main.rs` `VectorFill`).
-    #[allow(clippy::too_many_lines)] // schema DDL + two paged copies + the readback: one linear procedure
+    /// It is the switch-over tool only: no normal path calls it (`main.rs` `VectorFill`), and it
+    /// wipes without asking; `fill_with(store, Wipe::Unwritten)` after `wipe_loss` asks.
     pub async fn fill_from(&self, store: &Store) -> Result<Vec<FillTable>> {
+        self.fill_with(store, Wipe::Anyway).await
+    }
+
+    /// `fill_from`, with a say in what the wipe does when the engine has written (`Wipe`).
+    ///
+    /// # Errors
+    /// Either store failed, the wipe was called off, or the engine wrote during the copy.
+    #[allow(clippy::too_many_lines)] // schema DDL + two paged copies + the readback: one linear procedure
+    pub async fn fill_with(&self, store: &Store, wipe: Wipe) -> Result<Vec<FillTable>> {
         let dim = store.dim;
-        self.run(&format!(
-            "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
-            ns = self.settings.namespace.as_str(),
-            db = self.settings.database.as_str()
-        ))
-        .await?;
+        self.define_database().await?;
         let old_projects: String = self
             .project_tables()
             .await?
@@ -2480,12 +2505,20 @@ impl SurrealClient {
             .map(|t| chunk_ddl(t.name(), dim))
             .collect();
         let global_ddl = chunk_ddl("chunk", dim);
-        self.run(&format!(
-            "{old_projects}
-             REMOVE TABLE IF EXISTS vector_meta;
+        let marked_tables = format!(
+            "REMOVE TABLE IF EXISTS vector_meta;
              DEFINE TABLE vector_meta SCHEMALESS;
+             {FILL_RUNNING}
              REMOVE TABLE IF EXISTS document;
              {DOCUMENT_DDL}
+             REMOVE TABLE IF EXISTS claim_row;
+             {CLAIM_ROW_DDL}
+             REMOVE TABLE IF EXISTS claim_gone;
+             DEFINE TABLE claim_gone SCHEMALESS;"
+        );
+        self.begin_wipe(&marked_tables, wipe).await?;
+        self.run(&format!(
+            "{old_projects}
              REMOVE TABLE IF EXISTS node;
              {NODE_DDL}
              REMOVE TABLE IF EXISTS edge;
@@ -2494,10 +2527,6 @@ impl SurrealClient {
              {global_ddl}
              DEFINE INDEX chunk_project ON chunk FIELDS project;
              {project_ddl}
-             REMOVE TABLE IF EXISTS claim_row;
-             {CLAIM_ROW_DDL}
-             REMOVE TABLE IF EXISTS claim_gone;
-             DEFINE TABLE claim_gone SCHEMALESS;
              REMOVE TABLE IF EXISTS claim;
              DEFINE TABLE claim SCHEMAFULL;
              DEFINE FIELD cid ON claim TYPE string;
@@ -2667,6 +2696,15 @@ impl SurrealClient {
             claim_row_keys.extend(keys);
             self.upsert_rows("claim_row", &literals).await?;
         }
+        // The tables were empty of marks when the copy began, so any mark now is a write the copy
+        // may have overwritten. The fill stays `running`: the next fill and check both say so.
+        let marks = self.engine_marks().await?;
+        ensure!(
+            !marks.any(),
+            "vector-fill: 채우는 동안 엔진이 Surreal 에 씀 — 그 기록이 덮였을 수 있어 실패로 둠. {}. {WAY_OUT}",
+            marks.line()
+        );
+        self.run(FILL_DONE).await?;
 
         Ok(tables(
             TableKeys {

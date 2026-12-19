@@ -400,6 +400,55 @@ async fn chunks_the_walk_did_not_reach_are_still_found() {
     );
 }
 
+/// A refill empties the store in two steps (the marked tables in the guard's transaction, the rest
+/// after it) and must come back with every index once; `claim_row` and `claim` rows must be found
+/// by their record key, which is how anchors and stale marks are written.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_refill_keeps_every_index_and_keys_every_claim_by_its_cid() {
+    let p = pair("ff_refill", 2000, &mixed()).await;
+    for round in ["first fill", "refill"] {
+        for (table, want) in [
+            (
+                "chunk",
+                vec![
+                    "chunk_content_ft",
+                    "chunk_embedding",
+                    "chunk_project",
+                    "chunk_source_path",
+                    "chunk_updated",
+                ],
+            ),
+            (
+                "chunk_p_alpha",
+                vec![
+                    "chunk_p_alpha_embedding",
+                    "chunk_p_alpha_source_path",
+                    "chunk_p_alpha_updated",
+                ],
+            ),
+            (
+                "claim",
+                vec!["claim_anchor", "claim_embedding", "claim_project"],
+            ),
+            ("claim_row", vec!["claim_row_path", "claim_row_slot"]),
+        ] {
+            let info = p.client.run(&format!("INFO FOR TABLE {table};")).await;
+            let info = info.expect("info").remove(0);
+            let mut have: Vec<&String> = info["indexes"].as_object().unwrap().keys().collect();
+            have.sort();
+            assert_eq!(have, want, "{round}: {table}");
+        }
+        for table in ["claim", "claim_row"] {
+            let sql = format!("SELECT VALUE record::id(id) = cid FROM {table};");
+            let keyed = p.client.run(&sql).await.expect("keys").remove(0);
+            let keyed = keyed.as_array().unwrap();
+            assert!(!keyed.is_empty() && keyed.iter().all(|k| k == &json!(true)));
+        }
+        p.client.fill_from(&p.pg).await.expect("refill");
+    }
+}
+
 /// The speed itself needs the real corpus; what a small one can hold is the plan: the server must
 /// answer the filter from an index (`prefilter_tier`) and leave nothing to check on the record
 /// (`predicate` on the `KnnScan`), or it reads every candidate's record again.

@@ -142,12 +142,6 @@ def test_a_note_is_found_by_its_number_whatever_the_name_width():
 
 
 if __name__ == "__main__":
-    test_a_note_is_found_by_its_number_whatever_the_name_width()
-    test_named_ids_in_order_without_duplicates()
-    test_four_and_five_digit_names_each_read_their_own_note()
-    test_note_block_renders_title_date_and_body_head()
-    test_note_block_body_chars_none_gives_the_whole_body()
-    test_note_block_says_missing_out_loud()
-    test_note_block_tolerates_no_frontmatter()
-    test_read_note_returns_text_and_none_only_for_missing()
-    print("ok - recall named: 번호 찾기(순서·중복)·노트 블록(있음·없음)·볼트 읽기(FileNotFound 만 None)")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "recall named")

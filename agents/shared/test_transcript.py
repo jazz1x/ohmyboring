@@ -378,23 +378,6 @@ def test_codex_distill_clamp_default_and_env_override():
                 os.environ.pop(k, None)
 
 
-if __name__ == "__main__":
-    test_extract_claude_jsonl_text_and_list_content()
-    test_extract_claude_jsonl_ignores_malformed_lines()
-    test_extract_claude_jsonl_includes_allowlisted_tool_calls()
-    test_extract_claude_jsonl_drops_unknown_tool_calls()
-    test_extract_claude_jsonl_user_lines_are_only_what_the_owner_typed()
-    test_claude_distill_clamp_default_and_env_override()
-    test_extract_codex_jsonl_user_and_assistant()
-    test_extract_codex_jsonl_includes_allowlisted_tool_calls()
-    test_extract_unknown_format_raises()
-    test_clamp_text_preserves_head_and_tail()
-    test_clamp_text_keeps_short_input()
-    test_clamp_text_snaps_to_newline_not_mid_line()
-    test_codex_distill_clamp_default_and_env_override()
-    print("ok - transcript parser")
-
-
 def test_last_timestamp_is_none_when_no_row_carries_one(tmp_path):
     p = tmp_path / "s.jsonl"
     _write(p, [{"message": {"role": "user", "content": "hi"}}, {"timestamp": 5, "type": "user"}])
@@ -419,3 +402,10 @@ def test_last_timestamp_with_since_is_the_last_row_after_since(tmp_path):
     assert (
         transcript.last_timestamp(str(p), since=datetime(2026, 11, 1, 11, 0, tzinfo=UTC).timestamp()) is None
     )
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(HERE.parents[1] / "src"))  # the pre-commit hook runs plain python, not uv
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "transcript parser")
