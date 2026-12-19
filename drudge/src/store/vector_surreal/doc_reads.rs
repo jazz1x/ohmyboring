@@ -798,6 +798,25 @@ impl SurrealClient {
             .collect())
     }
 
+    /// `Store::mention_targets`: the paths a note's `mentions` edges reach, in edge key order.
+    pub async fn mention_targets(&self, path: &str) -> Result<Vec<String>> {
+        Ok(self
+            .edges_by("src", &[doc_node(path)], "kind = 'mentions'")
+            .await?
+            .into_iter()
+            .map(|e| dst_to_path(&e.dst))
+            .collect())
+    }
+
+    /// `Store::edge_kind_count`: how many `edge` rows carry `kind`.
+    pub async fn edge_kind_count(&self, kind: &str) -> Result<usize> {
+        let sql = format!(
+            "SELECT count() AS n FROM edge WHERE kind = {} GROUP ALL;",
+            text(kind)
+        );
+        Ok(self.counts(&[sql]).await?[0])
+    }
+
     /// `Store::count`: chunks.
     pub async fn chunk_count(&self) -> Result<usize> {
         let counts = self

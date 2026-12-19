@@ -190,6 +190,44 @@ impl SurrealClient {
         .await
     }
 
+    /// `DELETE FROM edge WHERE kind = $1`, `BATCH` rows per request so one request stays small.
+    /// Returns how many rows it removed.
+    ///
+    /// # Errors
+    /// A statement failed, or the rows stayed in conflict for more than `tx_retries` resends.
+    pub async fn delete_edges_of_kind(&self, kind: &str) -> Result<usize> {
+        let sql = format!(
+            "LET $ids = (SELECT VALUE id FROM edge WHERE kind = {} LIMIT {BATCH});
+             DELETE $ids;
+             IF array::len($ids) > 0 {{ {GRAPH_MARK} }};
+             RETURN array::len($ids);",
+            text(kind)
+        );
+        let mut removed = 0;
+        loop {
+            let n = self
+                .retrying(TxPlace::Doc, || async {
+                    Ok(match self.tx_once(&sql).await? {
+                        Attempt::Done(answers) => {
+                            let n = answers
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .and_then(Value::as_u64)
+                                .context("edge delete answered no count")?;
+                            Attempt::Done(usize::try_from(n)?)
+                        }
+                        Attempt::Conflict(m) => Attempt::Conflict(m),
+                    })
+                })
+                .await?;
+            removed += n;
+            if n < BATCH {
+                return Ok(removed);
+            }
+        }
+    }
+
     /// `Store::handed_paths`: the notes a session's `handed` edges reach, distinct, in path order.
     ///
     /// # Errors
