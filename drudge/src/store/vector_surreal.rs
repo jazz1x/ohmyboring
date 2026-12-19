@@ -613,9 +613,9 @@ struct NearClaim {
 }
 
 #[derive(Deserialize)]
-struct NearDoc {
-    source_path: String,
-    d: f64,
+pub(super) struct NearDoc {
+    pub(super) source_path: String,
+    pub(super) d: f64,
 }
 
 /// The surreal side of the route: on `backend=surreal` every answer comes out of Surreal. The
@@ -788,6 +788,121 @@ impl SurrealView<'_> {
     }
 }
 
+/// How many neighbours of a source chunk the first look asks for. Only the ones within `max_dist`
+/// matter, and a few dozen at most are: the answer is the same as for 2,000 unless all of these
+/// are within it too (`SurrealClient::neighbour_chunks` then asks for the full list).
+const NEIGHBOUR_FIRST_LOOK: usize = 100;
+
+/// What the graph's own distance may differ from the exact `1 - cosine` by (f32 against f64,
+/// measured 2.8e-8): candidates within this much beyond `max_dist` are re-measured exactly.
+const KNN_DISTANCE_MARGIN: f64 = 1e-3;
+
+#[derive(Deserialize)]
+struct NearCandidate {
+    cid: String,
+    source_path: String,
+    d: f64,
+}
+
+impl SurrealClient {
+    /// For each source chunk (its note's path and its embedding), the chunks of other notes within
+    /// `reach_dist` of it, each with the HNSW graph's own distance (within `KNN_DISTANCE_MARGIN`
+    /// of the exact one; `exact_distances` gives that, for the few that need it).
+    ///
+    /// The candidates are what the HNSW graph returns (`ef` of them, as before). They used to be
+    /// measured by `1 - cosine(embedding, ..)` one by one, which reads every candidate's 1024
+    /// floats (0.5 to 7 seconds for a note of seven chunks), with `source_path != ..` beside the
+    /// search, which makes the search read every record it visits. The source's own note is left
+    /// out here instead.
+    async fn neighbour_candidates(
+        &self,
+        sources: &[(&str, &[f32])],
+        reach_dist: f64,
+    ) -> Result<Vec<Vec<NearCandidate>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ef = self.ef();
+        let look = |emb: &[f32], k: usize| {
+            format!(
+                "SELECT cid, source_path, vector::distance::knn() AS d FROM chunk \
+                 WHERE embedding <|{k},{ef}|> {};",
+                floats(emb)
+            )
+        };
+        let sql: String = sources
+            .iter()
+            .map(|(_, e)| look(e, NEIGHBOUR_FIRST_LOOK))
+            .collect();
+        let mut found: Vec<Vec<NearCandidate>> = self.rows(&sql).await?;
+        let reach = reach_dist + KNN_DISTANCE_MARGIN;
+        let deeper: Vec<usize> = (0..sources.len())
+            .filter(|&i| {
+                found[i].len() >= NEIGHBOUR_FIRST_LOOK && found[i].iter().all(|c| c.d <= reach)
+            })
+            .collect();
+        if !deeper.is_empty() {
+            // The own chunks come back too, so ask for as many more as there are of them.
+            let k = ef + sources.len();
+            let sql: String = deeper.iter().map(|&i| look(sources[i].1, k)).collect();
+            let again: Vec<Vec<NearCandidate>> = self.rows(&sql).await?;
+            for (i, list) in deeper.into_iter().zip(again) {
+                found[i] = list;
+            }
+        }
+        Ok(found
+            .into_iter()
+            .zip(sources)
+            .map(|(list, (own, _))| {
+                list.into_iter()
+                    .filter(|c| c.source_path != *own && c.d <= reach)
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// `neighbour_candidates`, then the exact `1 - cosine` distance for the ones that reach.
+    pub(super) async fn neighbour_chunks(
+        &self,
+        sources: &[(&str, &[f32])],
+        reach_dist: f64,
+    ) -> Result<Vec<Vec<NearDoc>>> {
+        let found = self.neighbour_candidates(sources, reach_dist).await?;
+        let picked: Vec<(&[f32], Vec<&str>)> = sources
+            .iter()
+            .zip(&found)
+            .map(|((_, emb), list)| (*emb, list.iter().map(|c| c.cid.as_str()).collect()))
+            .collect();
+        self.exact_distances(&picked).await
+    }
+
+    /// The exact `1 - cosine` distance from each source embedding to the chunks (by key) picked
+    /// for it; one list per source that has any.
+    pub(super) async fn exact_distances(
+        &self,
+        picked: &[(&[f32], Vec<&str>)],
+    ) -> Result<Vec<Vec<NearDoc>>> {
+        let sql: String = picked
+            .iter()
+            .filter(|(_, cids)| !cids.is_empty())
+            .map(|(emb, cids)| {
+                let cids: Vec<String> = cids.iter().map(|c| (*c).to_owned()).collect();
+                format!(
+                    "SELECT source_path, 1 - vector::similarity::cosine(embedding, {}) AS d \
+                     FROM array::map({}, |$c| type::record('chunk', $c));",
+                    floats(emb),
+                    texts(&cids)
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        if sql.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.rows(&sql).await
+    }
+}
+
 impl SurrealView<'_> {
     /// `semantic_related_docs` with each neighbour's cosine distance, the value pg's `<=>` gives.
     /// The HNSW scan only picks the candidates; the distance is recomputed exactly
@@ -811,24 +926,11 @@ impl SurrealView<'_> {
         // One nearest-neighbour query per chunk of the source document, each excluding that
         // document; a doc's distance is its closest chunk to any source chunk (pgvector: MIN over
         // the cross product).
-        let ef = self.client.ef();
-        let sql: String = sources
+        let asked: Vec<(&str, &[f32])> = sources
             .iter()
-            .map(|emb| {
-                let v = floats(emb);
-                format!(
-                    "SELECT source_path, 1 - vector::similarity::cosine(embedding, {v}) AS d \
-                     FROM chunk WHERE embedding <|{ef},{ef}|> {v} AND source_path != {};",
-                    text(source_path)
-                )
-            })
-            .collect::<Vec<_>>()
-            .concat();
-        let per_chunk: Vec<Vec<NearDoc>> = if sources.is_empty() {
-            Vec::new()
-        } else {
-            self.client.rows(&sql).await?
-        };
+            .map(|e| (source_path, e.as_slice()))
+            .collect();
+        let per_chunk = self.client.neighbour_chunks(&asked, max_dist).await?;
         let mut best: HashMap<String, f64> = HashMap::new();
         for doc in per_chunk.into_iter().flatten() {
             let entry = best.entry(doc.source_path).or_insert(f64::INFINITY);

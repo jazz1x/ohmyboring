@@ -77,13 +77,17 @@ fn dirty_bump(table: &str, i: usize, written: usize) -> String {
 }
 
 /// The statements that bring one chunk table level with the note: keep `$keep`, delete the rest
-/// of this note's rows, bump the dirty count.
+/// of this note's rows, bump the dirty count. The rows go by their keys (a chunk row is keyed by
+/// its `cid`): `DELETE .. WHERE source_path = .. AND !(cid INSIDE ..)` is a scan of the whole table
+/// on v3.3.5 (4.3 seconds on the 71,533-row `chunk` for a note that has nothing to delete), while
+/// the `SELECT` beside it reads the `source_path` index.
 fn table_sql(table: &str, i: usize, path: &str, written: usize) -> String {
     let q = quote_ident(table);
     format!(
         "LET $gone{i} = (SELECT VALUE cid FROM {q} WHERE source_path = {path} AND !(cid INSIDE $keep));
-         DELETE {q} WHERE source_path = {path} AND !(cid INSIDE $keep);
+         DELETE array::map($gone{i}, |$c| type::record({name}, $c));
          {bump}",
+        name = text(table),
         bump = dirty_bump(table, i, written)
     )
 }
@@ -546,5 +550,42 @@ mod tests {
             left.await.expect("left");
             alpha_is_level(&client, &format!("{leave:?}")).await;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod save1_forms {
+    use super::*;
+
+    /// C-SUR-SAVE1: `DELETE <table> WHERE source_path = .. AND !(cid INSIDE ..)` scans the whole
+    /// table on v3.3.5 (4.3 seconds on `chunk`); the stale rows go by their keys.
+    #[test]
+    fn a_note_write_deletes_stale_chunks_by_key_not_by_a_condition() {
+        let tables = vec!["chunk_p_alpha".to_owned(), "chunk_p_beta".to_owned()];
+        let own = ProjectTable::parse("alpha").expect("a table name");
+        let w = NoteWrite {
+            path: "/w/a.md",
+            origin: "personal",
+            project: "alpha",
+            kind: "note",
+            title: None,
+            tags: &[],
+            sha: "s",
+            author: "agent",
+            updated_us: 1,
+            chunks: &[],
+            dim: 1,
+        };
+        let sql = note_sql(&w, Some(&own), &tables);
+        for line in sql.split(';').map(str::trim) {
+            if line.starts_with("DELETE ") {
+                assert!(
+                    !line.contains("INSIDE"),
+                    "a DELETE with INSIDE scans the table: {line}"
+                );
+            }
+        }
+        assert!(sql.contains("DELETE array::map($gone0,"), "{sql}");
     }
 }
