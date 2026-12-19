@@ -417,6 +417,20 @@ def test_register_without_boring_home_registers_nothing():
     assert log.error.called
 
 
+def test_the_plugin_reads_the_card_root_the_cards_were_drawn_from():
+    """Cards are drawn from BORING_CARD_ROOT (trunk); BORING_HOME is the main checkout. A press
+    must be handled by the code that drew the button, so the card root wins."""
+    with tempfile.TemporaryDirectory() as tmp:
+        trunk, main = Path(tmp) / "trunk", Path(tmp) / "main"
+        for root in (trunk, main):
+            for sub in ("agents/slack", "agents/shared", "src"):
+                (root / sub).mkdir(parents=True)
+        env = {"BORING_HOME": str(main), "BORING_CARD_ROOT": str(trunk)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            dirs = PLUGIN._repo_module_dirs()
+    assert dirs == (str(trunk / "agents/slack"), str(trunk / "agents/shared"), str(trunk / "src"))
+
+
 def test_register_hands_one_handler_the_card_action_ids():
     ctx = _FakeCtx()
     with _env():
@@ -478,6 +492,25 @@ def test_an_owner_advice_do_press_records_then_consumes_and_marks_the_card():
     assert _status_at(progress[3], 1) == "⏳ 진행 중…"
     _assert_single_row_marked(BLOCKS, final[3], 1)
     assert f"✓ 채택 — <@{OWNER}>" in json.dumps(final[3], ensure_ascii=False)
+
+
+def test_a_review_agree_press_with_the_engine_down_shows_the_failure_and_keeps_the_buttons():
+    """동의 누름도 엔진이 죽어 있으면 말없이 사라지지 않는다: 첫 효과에서 멈춰 verdict_reviewed 가
+    안 남고, 줄은 「✕ 실패 — reason」 이며 단추가 남는다."""
+
+    def dead_engine(session, kind, paths, judge=None):
+        raise RuntimeError("engine down")
+
+    calls = []
+    ctx = _FakeCtx()
+    with _env():
+        _, handler = _register(ctx)[0]
+        with _patched_effects(calls, consumption=dead_engine), mock.patch.object(PLUGIN, "_LOG"):
+            _run(handler, _body("card:3:do", REVIEW_VALUE), calls)
+    assert _without_updates(calls) == ["ack"]
+    _, failed = _updates(calls)
+    assert _status_at(failed[3], 3) == "✕ 실패 — engine down"
+    _assert_buttons_kept_under_the_reason(BLOCKS, failed[3], 3)
 
 
 def test_an_owner_review_delegate_press_consumes_with_the_agent_judge():
@@ -631,6 +664,45 @@ def test_a_delegate_press_with_an_unreadable_note_never_calls_the_model():
     assert "못 읽었다" in record[2]["error"]
 
 
+def test_a_press_on_a_carousel_card_button_reaches_the_same_effects_and_settles_the_row():
+    """The prior-value card's button is the advice 「drop」: the same two effects as before the
+    carousel, and the row settles into its status line with the card buttons gone."""
+    proposal = _PROPOSALS[0].model_copy(
+        update={
+            "pairs": [
+                card_types.ValuePair(
+                    subject="s",
+                    predicate="state",
+                    value="새 값",
+                    prior=card_types.SealedValue(
+                        value="옛 값", note="/vault/wiki/wiki-0001.md", superseded_at="2026-10-28T01:00:00Z"
+                    ),
+                )
+            ]
+        }
+    )
+    blocks = card_view.build_card([proposal], lang="ko").blocks
+    carousel = next(b for b in blocks if b["type"] == "carousel")
+    assert [a["action_id"] for c in carousel["elements"] for a in c["actions"]] == [
+        "card:0:do",
+        "card:0:drop",
+    ]
+    ctx = _FakeCtx()
+    with _env():
+        _, handler = _register(ctx)[0]
+        calls = []
+        with _patched_effects(calls):
+            _run(handler, _body("card:0:drop", ADVICE_VALUE, blocks=blocks), calls)
+    assert calls[2:4] == [
+        ("record", "card_verdict", {"card_ts": CARD_TS, "idx": 0, "choice": "drop"}),
+        ("consumption", "slack:C1:1.0", "contested", ["/vault/wiki/wiki-0576.md"], None),
+    ]
+    final = _updates(calls)[-1][3]
+    settled = next(b for b in final if b["type"] == "carousel")
+    assert not any("actions" in c for c in settled["elements"])
+    assert _status_at(final, 0).startswith(f"✅ <@{OWNER}> · 새 값 다툼 있어요 · ")
+
+
 def test_an_owner_review_hold_press_leaves_no_edge_and_marks_the_row():
     """보류: no consumption at all — one verdict_reviewed 사건 carrying the held sessions,
     then the row settles as held. The 이레 re-raise is the read side's job (card_live)."""
@@ -660,7 +732,7 @@ def test_an_owner_review_hold_press_leaves_no_edge_and_marks_the_row():
     )
     progress, final = _updates(calls)
     _assert_single_row_marked(BLOCKS, final[3], 3)
-    assert "⏸ 보류 — 이레 뒤에 다시 올려요" in json.dumps(final[3], ensure_ascii=False)
+    assert "⏸ 보류 — 7일 뒤에 다시 올려요" in json.dumps(final[3], ensure_ascii=False)
 
 
 def test_every_lane_shows_progress_first_and_only_that_row_changes():
@@ -1609,7 +1681,7 @@ def test_a_page_that_still_overflows_carries_its_own_more_button_and_keeps_the_r
         _more_press("advice", calls)
     (post,) = _posts(calls)
     (line,) = [b for b in post["blocks"] if "accessory" in b]
-    assert line["accessory"]["action_id"] == "card:more:advice" and "+1건" in line["text"]["text"]
+    assert line["accessory"]["action_id"] == "card:more:advice" and "1건 더 있어요" in line["text"]["text"]
     rows = [e["attributes"] for e in _page_entries(calls)]
     assert [(r["idx"], r["card_ts"], r["shown"]) for r in rows] == [(4, PAGE_TS, False)]
     assert next(c for c in _records(calls) if c[1] == "card_more")[2]["n"] == 1
@@ -1678,63 +1750,6 @@ def test_a_more_press_by_anyone_but_the_owner_or_on_an_old_card_does_nothing():
 
 
 if __name__ == "__main__":
-    test_a_more_press_sends_one_new_message_in_the_same_dm_never_a_thread_and_marks_that_line()
-    test_a_more_press_records_the_page_then_the_proposals_it_showed_and_hands_over_their_notes()
-    test_a_second_more_press_on_the_same_lane_sends_nothing_more()
-    test_a_more_press_for_each_lane_sends_that_lanes_rows_and_only_those()
-    test_a_page_rows_buttons_comment_and_press_work_as_on_the_first_card()
-    test_an_advice_page_row_is_judged_against_the_pages_own_session()
-    test_a_page_that_still_overflows_carries_its_own_more_button_and_keeps_the_rest_in_card_row()
-    test_a_page_the_card_left_unopened_leaves_nothing_that_says_it_was_seen()
-    test_a_sample_page_records_the_sample_as_shown_on_the_new_message()
-    test_a_more_press_whose_rows_cannot_be_read_shows_the_failure_over_the_button_and_can_be_pressed_again()
-    test_a_page_that_slack_refuses_records_nothing_and_leaves_the_button_pressable()
-    test_a_more_press_by_anyone_but_the_owner_or_on_an_old_card_does_nothing()
-    test_the_import_path_stays_langchain_free()
-    test_register_without_secretary_owner_id_registers_nothing()
-    test_register_without_boring_home_registers_nothing()
-    test_register_hands_one_handler_the_card_action_ids()
-    test_the_handler_acks_before_any_effect()
-    test_a_press_on_a_card_older_than_the_answerable_hours_runs_no_effect()
-    test_an_owner_advice_do_press_records_then_consumes_and_marks_the_card()
-    test_an_owner_review_delegate_press_consumes_with_the_agent_judge()
-    test_a_delegate_press_where_the_model_agrees_keeps_the_proposed_kind()
-    test_a_grouped_delegate_press_calls_the_model_once_and_fans_out_the_judgment()
-    test_a_model_failure_leaves_no_edge_and_records_the_fact()
-    test_a_malformed_model_answer_is_a_failure_not_a_verdict()
-    test_a_delegate_press_without_the_model_seat_leaves_the_fact_only()
-    test_a_delegate_press_with_an_unreadable_note_never_calls_the_model()
-    test_an_owner_review_hold_press_leaves_no_edge_and_marks_the_row()
-    test_every_lane_shows_progress_first_and_only_that_row_changes()
-    test_a_rejected_press_runs_no_effect()
-    test_a_raising_effect_stops_the_fold_and_the_handler_survives()
-    test_an_already_judged_row_is_refused_with_one_log_line()
-    test_a_racing_second_press_is_refused_while_the_card_still_shows_buttons()
-    test_a_failed_effect_shows_the_reason_on_the_row_and_releases_the_claim()
-    test_a_failed_chat_update_is_one_log_line_and_keeps_the_claim()
-    test_a_repair_answered_with_a_non_done_value_is_one_log_line_and_marks_the_row()
-    test_an_accepted_merge_stays_in_progress_and_hands_the_door_its_row()
-    test_a_row_the_door_settled_mid_press_is_not_rolled_back()
-    test_the_same_failure_twice_keeps_the_row_and_its_buttons()
-    test_a_retry_that_succeeds_leaves_no_old_failure_line()
-    test_a_bare_button_press_reads_its_card_row_and_does_what_the_old_value_did()
-    test_an_old_card_button_still_holding_its_value_is_pressed_without_reading_any_row()
-    test_a_card_row_that_cannot_be_read_shows_the_failure_keeps_the_buttons_and_does_not_take_the_press()
-    test_the_comment_button_opens_the_modal_with_the_rows_key_and_runs_no_effect()
-    test_a_comment_press_by_anyone_but_the_owner_opens_nothing()
-    test_a_modal_that_will_not_open_shows_the_failure_over_the_buttons()
-    test_a_submitted_comment_becomes_an_owner_event_and_the_row_says_it_got_it()
-    test_a_comment_on_a_name_repair_row_names_its_subject_and_spellings()
-    test_a_submission_whose_card_row_cannot_be_read_records_nothing_and_says_so_on_the_row()
-    test_a_comment_that_could_not_be_stored_is_never_shown_as_received()
-    test_a_submission_nobody_may_make_runs_nothing()
-    test_a_submission_on_a_card_past_its_answerable_hours_runs_nothing()
-    test_an_unclear_press_writes_one_owner_event_names_the_row_and_makes_no_model_call()
-    test_an_unclear_press_on_a_name_repair_row_names_its_subject()
-    test_an_unclear_press_on_a_row_that_cannot_be_read_records_nothing_and_says_so()
-    test_an_unclear_press_by_anyone_but_the_owner_runs_nothing()
-    test_an_unclear_press_that_could_not_be_stored_is_never_shown_as_received()
-    test_a_delegate_press_on_a_note_the_owner_could_not_read_puts_the_one_line_signal_in_its_prompt()
-    test_a_delegate_press_reads_the_owners_comments_into_its_prompt_and_names_their_ids()
-    test_a_delegate_press_that_cannot_read_the_owners_comments_does_not_judge_as_if_they_were_silent()
-    print("ok - boring-card plugin: ack-first, in-place mark, double-press refused, loud refusals")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "boring-card plugin")

@@ -1,0 +1,431 @@
+{
+ "cases": [
+  {
+   "args": {
+    "key": "slice/c-1",
+    "ledger_from": 1,
+    "ledger_to": 5
+   },
+   "expect": {
+    "key": "slice/c-1",
+    "ledger_without_slice_claim": {
+     "in_range": 5,
+     "uncited": 3,
+     "uncited_lines": [
+      1,
+      4,
+      5
+     ]
+    },
+    "runs": [
+     {
+      "a": 1,
+      "b": "unmeasured",
+      "closed": false,
+      "ledger": 2,
+      "n": 1,
+      "source_path": "/vault/wiki/s-a.md",
+      "superseded": true,
+      "total": 4,
+      "valid_from": "2023-11-14T22:13:20+00:00",
+      "value": "end=1/4 ledger=2"
+     },
+     {
+      "a": "unmeasured",
+      "b": 4,
+      "closed": false,
+      "ledger": 3,
+      "n": 2,
+      "source_path": "/vault/wiki/s-b.md",
+      "superseded": false,
+      "total": "unmeasured",
+      "valid_from": "2023-11-14T22:13:21.500+00:00",
+      "value": "end=unmeasured ledger=3"
+     },
+     {
+      "a": 4,
+      "b": "아직",
+      "closed": true,
+      "ledger": null,
+      "n": 3,
+      "source_path": "/vault/wiki/s-c.md",
+      "superseded": false,
+      "total": 4,
+      "valid_from": "2023-11-14T22:13:29.000123+00:00",
+      "value": "end=4/4 closed"
+     }
+    ],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/c-1\",\"runs\":[{\"n\":1,\"a\":1,\"total\":4,\"b\":\"unmeasured\",\"closed\":false,\"ledger\":2,\"valid_from\":\"2023-11-14T22:13:20+00:00\",\"superseded\":true,\"source_path\":\"/vault/wiki/s-a.md\",\"value\":\"end=1/4 ledger=2\"},{\"n\":2,\"a\":\"unmeasured\",\"total\":\"unmeasured\",\"b\":4,\"closed\":false,\"ledger\":3,\"valid_from\":\"2023-11-14T22:13:21.500+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-b.md\",\"value\":\"end=unmeasured ledger=3\"},{\"n\":3,\"a\":4,\"total\":4,\"b\":\"아직\",\"closed\":true,\"ledger\":null,\"valid_from\":\"2023-11-14T22:13:29.000123+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-c.md\",\"value\":\"end=4/4 closed\"}],\"ledger_without_slice_claim\":{\"uncited\":3,\"in_range\":5,\"uncited_lines\":[1,4,5]},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "slice/c-1"
+   },
+   "expect": {
+    "key": "slice/c-1",
+    "ledger_without_slice_claim": {
+     "in_range": "unmeasured",
+     "reason": "ledger_from/ledger_to not given",
+     "uncited": "unmeasured"
+    },
+    "runs": [
+     {
+      "a": 1,
+      "b": "unmeasured",
+      "closed": false,
+      "ledger": 2,
+      "n": 1,
+      "source_path": "/vault/wiki/s-a.md",
+      "superseded": true,
+      "total": 4,
+      "valid_from": "2023-11-14T22:13:20+00:00",
+      "value": "end=1/4 ledger=2"
+     },
+     {
+      "a": "unmeasured",
+      "b": 4,
+      "closed": false,
+      "ledger": 3,
+      "n": 2,
+      "source_path": "/vault/wiki/s-b.md",
+      "superseded": false,
+      "total": "unmeasured",
+      "valid_from": "2023-11-14T22:13:21.500+00:00",
+      "value": "end=unmeasured ledger=3"
+     },
+     {
+      "a": 4,
+      "b": "아직",
+      "closed": true,
+      "ledger": null,
+      "n": 3,
+      "source_path": "/vault/wiki/s-c.md",
+      "superseded": false,
+      "total": 4,
+      "valid_from": "2023-11-14T22:13:29.000123+00:00",
+      "value": "end=4/4 closed"
+     }
+    ],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/c-1\",\"runs\":[{\"n\":1,\"a\":1,\"total\":4,\"b\":\"unmeasured\",\"closed\":false,\"ledger\":2,\"valid_from\":\"2023-11-14T22:13:20+00:00\",\"superseded\":true,\"source_path\":\"/vault/wiki/s-a.md\",\"value\":\"end=1/4 ledger=2\"},{\"n\":2,\"a\":\"unmeasured\",\"total\":\"unmeasured\",\"b\":4,\"closed\":false,\"ledger\":3,\"valid_from\":\"2023-11-14T22:13:21.500+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-b.md\",\"value\":\"end=unmeasured ledger=3\"},{\"n\":3,\"a\":4,\"total\":4,\"b\":\"아직\",\"closed\":true,\"ledger\":null,\"valid_from\":\"2023-11-14T22:13:29.000123+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-c.md\",\"value\":\"end=4/4 closed\"}],\"ledger_without_slice_claim\":{\"uncited\":\"unmeasured\",\"in_range\":\"unmeasured\",\"reason\":\"ledger_from/ledger_to not given\"},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "  slice/tie  ",
+    "ledger_from": 7,
+    "ledger_to": 9
+   },
+   "expect": {
+    "key": "slice/tie",
+    "ledger_without_slice_claim": {
+     "in_range": 3,
+     "uncited": 1,
+     "uncited_lines": [
+      9
+     ]
+    },
+    "runs": [
+     {
+      "a": 0,
+      "b": 1,
+      "closed": false,
+      "ledger": 7,
+      "n": 1,
+      "source_path": "/vault/wiki/s-z.md",
+      "superseded": false,
+      "total": 3,
+      "valid_from": "2023-11-14T22:13:20+00:00",
+      "value": "end=0/3 ledger=7"
+     },
+     {
+      "a": 1,
+      "b": "아직",
+      "closed": false,
+      "ledger": 8,
+      "n": 2,
+      "source_path": "/vault/wiki/s-y.md",
+      "superseded": false,
+      "total": 3,
+      "valid_from": "2023-11-14T22:13:20.000001+00:00",
+      "value": "end=1/3 ledger=8"
+     }
+    ],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/tie\",\"runs\":[{\"n\":1,\"a\":0,\"total\":3,\"b\":1,\"closed\":false,\"ledger\":7,\"valid_from\":\"2023-11-14T22:13:20+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-z.md\",\"value\":\"end=0/3 ledger=7\"},{\"n\":2,\"a\":1,\"total\":3,\"b\":\"아직\",\"closed\":false,\"ledger\":8,\"valid_from\":\"2023-11-14T22:13:20.000001+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-y.md\",\"value\":\"end=1/3 ledger=8\"}],\"ledger_without_slice_claim\":{\"uncited\":1,\"in_range\":3,\"uncited_lines\":[9]},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "slice/zzz",
+    "ledger_from": 2,
+    "ledger_to": 3
+   },
+   "expect": {
+    "key": "slice/zzz",
+    "ledger_without_slice_claim": {
+     "in_range": 2,
+     "uncited": 0,
+     "uncited_lines": []
+    },
+    "runs": [],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/zzz\",\"runs\":[],\"ledger_without_slice_claim\":{\"uncited\":0,\"in_range\":2,\"uncited_lines\":[]},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "slice/hidden"
+   },
+   "expect": {
+    "key": "slice/hidden",
+    "ledger_without_slice_claim": {
+     "in_range": "unmeasured",
+     "reason": "ledger_from/ledger_to not given",
+     "uncited": "unmeasured"
+    },
+    "runs": [],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/hidden\",\"runs\":[],\"ledger_without_slice_claim\":{\"uncited\":\"unmeasured\",\"in_range\":\"unmeasured\",\"reason\":\"ledger_from/ledger_to not given\"},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "slice/lonely",
+    "ledger_from": 4,
+    "ledger_to": 4
+   },
+   "expect": {
+    "key": "slice/lonely",
+    "ledger_without_slice_claim": {
+     "in_range": 1,
+     "uncited": 1,
+     "uncited_lines": [
+      4
+     ]
+    },
+    "runs": [
+     {
+      "a": "unparsed",
+      "b": "아직",
+      "closed": false,
+      "ledger": null,
+      "n": 1,
+      "source_path": "/vault/wiki/s-d.md",
+      "superseded": false,
+      "total": "unparsed",
+      "valid_from": "2023-11-14T22:13:25+00:00",
+      "value": "end=garbage"
+     }
+    ],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/lonely\",\"runs\":[{\"n\":1,\"a\":\"unparsed\",\"total\":\"unparsed\",\"b\":\"아직\",\"closed\":false,\"ledger\":null,\"valid_from\":\"2023-11-14T22:13:25+00:00\",\"superseded\":false,\"source_path\":\"/vault/wiki/s-d.md\",\"value\":\"end=garbage\"}],\"ledger_without_slice_claim\":{\"uncited\":1,\"in_range\":1,\"uncited_lines\":[4]},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {
+    "key": "slice/nodoc"
+   },
+   "expect": {
+    "key": "slice/nodoc",
+    "ledger_without_slice_claim": {
+     "in_range": "unmeasured",
+     "reason": "ledger_from/ledger_to not given",
+     "uncited": "unmeasured"
+    },
+    "runs": [],
+    "single_run_keys": [
+     "slice/lonely"
+    ]
+   },
+   "text": "{\"key\":\"slice/nodoc\",\"runs\":[],\"ledger_without_slice_claim\":{\"uncited\":\"unmeasured\",\"in_range\":\"unmeasured\",\"reason\":\"ledger_from/ledger_to not given\"},\"single_run_keys\":[\"slice/lonely\"]}"
+  },
+  {
+   "args": {},
+   "reject": "missing argument: key"
+  },
+  {
+   "args": {
+    "key": "slice/c-1",
+    "ledger_from": 3
+   },
+   "reject": "ledger_from and ledger_to must be integers with 1 <= ledger_from <= ledger_to"
+  },
+  {
+   "args": {
+    "key": "slice/c-1",
+    "ledger_from": 5,
+    "ledger_to": 2
+   },
+   "reject": "ledger_from and ledger_to must be integers with 1 <= ledger_from <= ledger_to"
+  },
+  {
+   "args": {
+    "key": "slice/c-1",
+    "ledger_from": 1,
+    "ledger_to": 10001
+   },
+   "reject": "ledger range spans more than 10000 lines"
+  }
+ ],
+ "empty_store_cases": [
+  {
+   "args": {
+    "key": "slice/c-1",
+    "ledger_from": 1,
+    "ledger_to": 5
+   },
+   "expect": {
+    "key": "slice/c-1",
+    "ledger_without_slice_claim": {
+     "in_range": 5,
+     "uncited": 5,
+     "uncited_lines": [
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    },
+    "runs": [],
+    "single_run_keys": []
+   },
+   "text": "{\"key\":\"slice/c-1\",\"runs\":[],\"ledger_without_slice_claim\":{\"uncited\":5,\"in_range\":5,\"uncited_lines\":[1,2,3,4,5]},\"single_run_keys\":[]}"
+  },
+  {
+   "args": {
+    "key": "slice/c-1"
+   },
+   "expect": {
+    "key": "slice/c-1",
+    "ledger_without_slice_claim": {
+     "in_range": "unmeasured",
+     "reason": "ledger_from/ledger_to not given",
+     "uncited": "unmeasured"
+    },
+    "runs": [],
+    "single_run_keys": []
+   },
+   "text": "{\"key\":\"slice/c-1\",\"runs\":[],\"ledger_without_slice_claim\":{\"uncited\":\"unmeasured\",\"in_range\":\"unmeasured\",\"reason\":\"ledger_from/ledger_to not given\"},\"single_run_keys\":[]}"
+  }
+ ],
+ "exclude_origins": [
+  "company"
+ ],
+ "rows": [
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-a.md",
+   "subject": "slice/c-1",
+   "superseded": true,
+   "valid_from_us": 1700000000000000,
+   "value": "end=1/4 ledger=2"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-b.md",
+   "subject": "slice/c-1",
+   "superseded": false,
+   "valid_from_us": 1700000001500000,
+   "value": "end=unmeasured ledger=3"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-c.md",
+   "subject": "slice/c-1",
+   "superseded": false,
+   "valid_from_us": 1700000009000123,
+   "value": "end=4/4 closed"
+  },
+  {
+   "origin": "personal",
+   "predicate": "status",
+   "source_path": "/vault/wiki/s-a.md",
+   "subject": "slice/c-1",
+   "superseded": false,
+   "valid_from_us": 1700000000000000,
+   "value": "end=9/9"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-d.md",
+   "subject": "slice/lonely",
+   "superseded": false,
+   "valid_from_us": 1700000005000000,
+   "value": "end=garbage"
+  },
+  {
+   "origin": "company",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-e.md",
+   "subject": "slice/hidden",
+   "superseded": false,
+   "valid_from_us": 1700000000000000,
+   "value": "end=1/2"
+  },
+  {
+   "origin": "company",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-e.md",
+   "subject": "slice/hidden",
+   "superseded": false,
+   "valid_from_us": 1700000001000000,
+   "value": "end=2/2 closed"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-z.md",
+   "subject": "slice/tie",
+   "superseded": false,
+   "valid_from_us": 1700000000000000,
+   "value": "end=0/3 ledger=7"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-y.md",
+   "subject": "slice/tie",
+   "superseded": false,
+   "valid_from_us": 1700000000000001,
+   "value": "end=1/3 ledger=8"
+  },
+  {
+   "origin": null,
+   "predicate": "run",
+   "source_path": "/vault/wiki/gone.md",
+   "subject": "slice/nodoc",
+   "superseded": false,
+   "valid_from_us": 1700000000000000,
+   "value": "end=1/1"
+  },
+  {
+   "origin": "personal",
+   "predicate": "run",
+   "source_path": "/vault/wiki/s-f.md",
+   "subject": "notslice/x",
+   "superseded": false,
+   "valid_from_us": 1700000000000000,
+   "value": "end=1/1"
+  }
+ ]
+}

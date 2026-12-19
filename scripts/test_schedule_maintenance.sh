@@ -33,13 +33,27 @@ echo "✓ stub doctor green line"
 exit "${DOCTOR_STUB_EXIT:-0}"
 EOF
 
-# The housekeeping steps before doctor: no-op Python stubs and a drudge stub, all green.
-for step in data-steward retention label-recall; do
-    printf 'print("%s-ran")\n' "$step" > "$home/scripts/$step.py"
-done
+# The housekeeping steps before doctor: a drudge stub (all green) and a uv stub that only records
+# its argv — the default path must never reach it, the rollback switches must.
+mkdir -p "$tmp/uvbin"
+cat > "$tmp/uvbin/uv" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_UV_LOG"
+exit 0
+EOF
+chmod +x "$tmp/uvbin/uv"
+# `steward --folder-splits` answers with STUB_SPLITS (empty by default = "none", no Slack notice).
 cat > "$home/drudge/target/release/drudge" <<'EOF'
 #!/bin/sh
+if [ "$*" = "steward --folder-splits" ]; then
+    [ "$1" = "${STUB_DRUDGE_FAIL:-}" ] && exit 2
+    printf '%s' "${STUB_SPLITS:-}"
+    printf '%s\n' "$*" >> "$STUB_DRUDGE_LOG"
+    exit 0
+fi
 echo "drudge-stub-ran $*"
+[ "$1" = "${STUB_DRUDGE_FAIL:-}" ] && exit 2
+exit 0
 EOF
 chmod +x "$home/drudge/target/release/drudge"
 
@@ -60,8 +74,9 @@ out=""
 
 run_case() {
     rc=0
-    out=$(env "$@" BORING_HOME="$home" PATH="$tmp/bin:$PATH" \
+    out=$(env "$@" BORING_HOME="$home" PATH="$tmp/bin:$tmp/uvbin:$PATH" STUB_DRUDGE_LOG="$tmp/drudge.log" \
         STUB_CURL_LOG="$tmp/curl.log" DOCTOR_STUB_ARGV_LOG="$tmp/doctor-argv.log" \
+        STUB_UV_LOG="$tmp/uv.log" \
         sh "$SCRIPT_UNDER_TEST" run 2>&1) || rc=$?
 }
 
@@ -151,6 +166,97 @@ else
     fail "a missing token — $bad"
 fi
 
+# (e) the retention step fails (an old drudge binary without the subcommand, a broken boring.json):
+# the run shows one ✗ line for it, goes on to the later steps, and still exits non-zero.
+run_case STUB_DRUDGE_FAIL=retention
+bad=""
+if [ "$rc" = "0" ]; then bad="rc 0 (want non-zero)"; fi
+if ! printf '%s' "$out" | grep -q '^✗ retention'; then
+    bad="${bad:+$bad, }no ✗ retention line in the output"
+fi
+if ! printf '%s' "$out" | grep -qF '=== maintenance finished'; then
+    bad="${bad:+$bad, }the later steps did not run"
+fi
+if [ -z "$bad" ]; then
+    pass "a failing retention step prints a ✗ line, the run finishes, the exit code is non-zero"
+else
+    fail "a failing retention step — $bad"
+fi
+
+# (f) the data-steward step fails (same causes): the same ✗ line, the run finishes, exit non-zero.
+run_case STUB_DRUDGE_FAIL=steward
+bad=""
+if [ "$rc" = "0" ]; then bad="rc 0 (want non-zero)"; fi
+if ! printf '%s' "$out" | grep -q '^✗ data-steward'; then
+    bad="${bad:+$bad, }no ✗ data-steward line in the output"
+fi
+if ! printf '%s' "$out" | grep -qF '=== maintenance finished'; then
+    bad="${bad:+$bad, }the later steps did not run"
+fi
+if [ -z "$bad" ]; then
+    pass "a failing data-steward step prints a ✗ line, the run finishes, the exit code is non-zero"
+else
+    fail "a failing data-steward step — $bad"
+fi
+
+# (g) the default path: the engine answers the folder-name check and the label pass, and no
+# python (uv) is called anywhere in the run.
+: > "$tmp/uv.log"
+: > "$tmp/drudge.log"
+run_case "STUB_SPLITS=re-work(2)→a/b"
+bad=""
+if [ "$rc" != "0" ]; then bad="rc $rc (want 0)"; fi
+if [ -s "$tmp/uv.log" ]; then bad="${bad:+$bad, }uv was called: $(tr '\n' ';' < "$tmp/uv.log")"; fi
+if ! printf '%s' "$out" | grep -qxF 'folder-named projects: re-work(2)→a/b'; then
+    bad="${bad:+$bad, }the folder-name line did not come from drudge steward --folder-splits"
+fi
+if ! grep -qxF 'steward --folder-splits' "$tmp/drudge.log"; then
+    bad="${bad:+$bad, }drudge was not called with steward --folder-splits"
+fi
+if ! printf '%s' "$out" | grep -qxF 'drudge-stub-ran label-judge --queries 8 --hits 3'; then
+    bad="${bad:+$bad, }the label pass was not drudge label-judge --queries 8 --hits 3"
+fi
+if [ -z "$bad" ]; then
+    pass "the default path asks drudge for the folder-name check and the label pass and calls no python"
+else
+    fail "the default path — $bad"
+fi
+
+# (h) the rollback switches send exactly those two steps back to the Python scripts.
+: > "$tmp/uv.log"
+run_case BORING_DATA_STEWARD_IMPL=python BORING_LABEL_RECALL_IMPL=python
+bad=""
+if [ "$rc" != "0" ]; then bad="rc $rc (want 0)"; fi
+if ! grep -qF 'scripts/data-steward.py --json' "$tmp/uv.log"; then bad="${bad:+$bad, }no data-steward.py --json call"; fi
+if ! grep -qF 'scripts/label-recall.py --judge --queries 8 --hits 3' "$tmp/uv.log"; then
+    bad="${bad:+$bad, }no label-recall.py --judge call"
+fi
+if printf '%s' "$out" | grep -qF 'steward --folder-splits'; then bad="${bad:+$bad, }drudge still answered the folder-name check"; fi
+if printf '%s' "$out" | grep -qF 'label-judge'; then bad="${bad:+$bad, }drudge still ran the label pass"; fi
+if [ -z "$bad" ]; then
+    pass "BORING_DATA_STEWARD_IMPL=python and BORING_LABEL_RECALL_IMPL=python roll the two steps back to Python"
+else
+    fail "the rollback switches — $bad"
+fi
+
+# (i) a failing engine step keeps its old wording and never fails the run: "?" for the folder-name
+# check, "(label pass failed — continuing)" for the labels.
+run_case STUB_DRUDGE_FAIL=label-judge
+bad=""
+if [ "$rc" != "0" ]; then bad="rc $rc (want 0)"; fi
+if ! printf '%s' "$out" | grep -qxF '(label pass failed — continuing)'; then bad="${bad:+$bad, }no label failure line"; fi
+if [ -z "$bad" ]; then
+    pass "a failing label-judge prints the label failure line and the run still exits 0"
+else
+    fail "a failing label-judge — $bad"
+fi
+run_case STUB_DRUDGE_FAIL=steward
+if printf '%s' "$out" | grep -qxF '(folder-name check failed — continuing)'; then
+    pass "a failing steward --folder-splits prints the folder-name failure line"
+else
+    fail "a failing steward --folder-splits did not print '(folder-name check failed — continuing)'"
+fi
+
 # Scratch mutants run from a directory with the real scripts/lib beside them: the script
 # resolves lib relative to its own path, and a symlink keeps the mutant on the shared files.
 mutant_dir="$tmp/mutant"
@@ -187,11 +293,11 @@ else
     fail "mutation: the run still finished with the abort in place — case (a) proves nothing"
 fi
 
-# (install) the plist carries a PATH that starts at the installer's python3 — launchd's own
-# PATH resolves python3 to Xcode's 3.9, and every nested python3 in run/doctor follows PATH.
+# (install) the plist carries a PATH that starts at the installer's uv — launchd's own
+# PATH resolves the system python to Xcode's 3.9, and the run's `uv run --locked python` follows PATH.
 mkdir -p "$tmp/py/bin"
-printf '#!/bin/sh\n' > "$tmp/py/bin/python3"
-chmod +x "$tmp/py/bin/python3"
+printf '#!/bin/sh\n' > "$tmp/py/bin/uv"
+chmod +x "$tmp/py/bin/uv"
 printf '#!/bin/sh\n[ "${1:-}" = print ] && echo "program = $BORING_HOME"\nexit 0\n' > "$tmp/bin/launchctl"
 printf '#!/bin/sh\necho Darwin\n' > "$tmp/bin/uname"
 chmod +x "$tmp/bin/launchctl" "$tmp/bin/uname"
@@ -200,7 +306,7 @@ out=$(env BORING_HOME="$home" HOME="$home" PATH="$tmp/bin:$tmp/py/bin:/usr/bin:/
     sh "$SCRIPT_UNDER_TEST" install 2>&1) || rc=$?
 plist="$home/Library/LaunchAgents/com.ohmyboring.maintenance.plist"
 if [ "$rc" = "0" ] && grep -A1 '<key>PATH</key>' "$plist" | grep -qF "<string>$tmp/py/bin:"; then
-    pass "install: the plist's PATH starts at the installer's python3 directory"
+    pass "install: the plist's PATH starts at the installer's uv directory"
 else
     fail "install: no PATH starting at $tmp/py/bin in the plist (rc=$rc): $out"
 fi

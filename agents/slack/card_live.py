@@ -41,7 +41,9 @@ from card_effects import (  # noqa: F401
 )
 from card_press import CARD_ANSWERABLE_HOURS
 from card_types import (
+    COMMENT_WINDOW_HOURS,
     NO_CURRENT_CLAIM,
+    PairsUnread,
     PastApproved,
     PastCardHistory,
     PastUnansweredPair,
@@ -53,12 +55,14 @@ from card_types import (
     Scored,
     ScoreReading,
     ScoreUnreadable,
+    SealedValue,
     Unresolved,
+    ValuePair,
 )
 from pydantic import ValidationError
 
 from ohmyboring import config as omb_env
-from ohmyboring.adapters.engine import DrudgeClient
+from ohmyboring.adapters.engine import OWNER, DrudgeClient
 from ohmyboring.result import Err, Ok
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "memory"))
@@ -66,6 +70,7 @@ from retriever import BoringRetriever  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "shared"))
 import label_core  # noqa: E402
+import note_ref  # noqa: E402
 import uptake_core  # noqa: E402
 import vault_note  # noqa: E402
 
@@ -249,6 +254,27 @@ def _live_resolve(subject: str, register: str) -> ResolvedNote | Unresolved:
     return ResolvedNote(subject=subject, note=payload["note"])
 
 
+def _live_pairs(note: str) -> list[ValuePair] | PairsUnread:
+    """A note's current claims with what each replaced, from the engine's GET /claim-priors
+    through the door. An unreachable door or a body that does not parse is a PairsUnread value
+    (and a stderr line): the row says it could not read the prior, never draws Absent."""
+    url = f"{_door_url()}/claim-priors?source={urllib.parse.quote(note)}"
+    try:
+        payload = _door_json(url)
+        return [
+            ValuePair(
+                subject=c["subject"],
+                predicate=c["predicate"],
+                value=c["value"],
+                prior=SealedValue(**c["prior"]) if c["state"] == "prior" else None,
+            )
+            for c in payload["claims"]
+        ]
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        print(f"[card] claim-priors for {note!r} unreadable: {e}", file=sys.stderr)
+        return PairsUnread(reason=str(e))
+
+
 def _live_approved(since_hours: int) -> list[PastApproved]:
     url = f"{_door_url()}/approved?since_hours={since_hours}"
     payload = _door_json(url)
@@ -370,7 +396,7 @@ def _proposed_rows(since_hours: int) -> list[ProposedVerdict]:
         try:
             row = ProposedVerdict(
                 session_id=attrs["session_id"],
-                note=attrs["note"],
+                note=note_ref.note_fields(attrs["note"])["note"],
                 kind=attrs["kind"],
                 at=entry["observed_at"],
                 reason=attrs.get("reason") or "",
@@ -551,8 +577,17 @@ def _note_title(note: str) -> str:
 
 
 def _work_line(fields: dict[str, str]) -> str:
+    """`project · MM-DD · title`, the parts there are — a project or a day the title already
+    names (「… (ds-pilot, 2026-12-16)」) is not said a second time."""
     date = fields.get("date", "")
-    parts = (fields.get("project", ""), date[5:10] if len(date) >= 10 else date, fields.get("title", ""))
+    title = fields.get("title", "")
+    project = fields.get("project", "")
+    day = date[5:10] if len(date) >= 10 else date
+    parts = (
+        "" if project and project in title else project,
+        "" if day and day in title else day,
+        title,
+    )
     return " · ".join(part for part in parts if part)
 
 
@@ -587,7 +622,7 @@ def _work_at(notes: list[tuple[int, str, str]], proposal_day: str) -> str:
     if not notes:
         return ""
     before = [n for n in notes if n[1] and n[1] <= proposal_day]
-    return max(before, key=lambda n: n[0])[2] if before else notes[0][2]
+    return max(before, key=lambda n: n[0])[2] if before else min(notes, key=lambda n: (n[0] == 0, n[0]))[2]
 
 
 def _proposal_day(at: str) -> str:
@@ -596,12 +631,24 @@ def _proposal_day(at: str) -> str:
 
 
 def _held_repair_subjects() -> set[str]:
-    """Subjects the owner held or dropped on the repair lane within the 이레 window."""
+    """Subjects the owner held or dropped on the repair lane within the 이레 window — and the
+    ones the owner left a comment on: a comment is the owner's word on that group, so the same
+    group does not come back the next morning (C-CARD-POLISH1 W7)."""
     out: set[str] = set()
     for entry in _live_events("repair_reviewed", REVIEW_DEFER_WINDOW_HOURS):
-        subject = (entry.get("attributes") or {}).get("subject")
+        attributes = entry.get("attributes") or {}
+        subject = attributes.get("subject")
         if not isinstance(subject, str) or not subject:
             raise ValueError(f"malformed repair_reviewed row: {entry!r}")
+        # a concept row's hold must not hide a claim subject of the same spelling
+        out.add(f"concept:{subject}" if attributes.get("kind") == "concept" else subject)
+    for entry in _live_events("card_comment", COMMENT_WINDOW_HOURS):
+        attributes = entry.get("attributes") or {}
+        if attributes.get("judge") != OWNER or attributes.get("lane") != "repair":
+            continue
+        subject = attributes.get("subject")
+        if not isinstance(subject, str) or not subject:
+            raise ValueError(f"malformed card_comment row: {entry!r}")
         out.add(subject)
     return out
 
@@ -609,6 +656,12 @@ def _held_repair_subjects() -> set[str]:
 def _live_repairs(limit: int = REPAIRS_LIMIT) -> dict[str, Any]:
     url = f"{_door_url()}/repairs/split-subjects?limit={limit}"
     return _door_json(url)
+
+
+def _live_concept_repairs(limit: int = REPAIRS_LIMIT) -> dict[str, Any]:
+    """The door's GET /repairs/concept-variants — concept names that differ only by a suffix,
+    the same {groups, total_groups} envelope as the claim-subject read."""
+    return _door_json(f"{_door_url()}/repairs/concept-variants?limit={limit}")
 
 
 def _live_merged_yesterday() -> int | None:

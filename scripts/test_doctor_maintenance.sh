@@ -13,17 +13,26 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STUB="$ROOT/scripts/lib/health_stub.py"
+. "$ROOT/scripts/lib/fake_host_cli.sh"
 fails=0
 SRV=""
+tmp="$(mktemp -d)"
+trap '[ -z "${SRV:-}" ] || kill "$SRV" 2>/dev/null; rm -rf "$tmp"' EXIT
+# doctor now asks the host CLI for its event and hook probes, so every run gets a fixture checkout
+# with the real debug drudge behind a wrapper, and a throwaway HOME for the spool it writes to.
+export HOME="$tmp/home"
+mkdir -p "$HOME"
+compact_home="$tmp/compact-home"
+mkdir -p "$compact_home"
+install_host_cli "$compact_home"
 
-serve_once() {
-    python3 "$STUB" "$1" "$2" &
+. "$ROOT/scripts/lib/stub_port.sh"
+serve_once() {  # serve_once <body> — the stub picks its own port; it lands in $port
+    rm -f "$tmp/stub.port"
+    python3 "$STUB" "$1" "$tmp/stub.port" &
     SRV=$!
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        curl -sf -m1 "http://127.0.0.1:$2/health" >/dev/null 2>&1 && return 0
-        sleep 0.3
-    done
-    echo "FAIL: stub server did not come up on $2"
+    port="$(await_stub_port "$tmp/stub.port")" && return 0
+    echo "FAIL: stub server did not come up"
     fails=$((fails + 1))
     return 1
 }
@@ -40,7 +49,7 @@ stop_server() {
 # of reading the developer's real ~/.hermes morning-card record.
 check_compact() {
     label="$1"; want="$2"; url="$3"
-    out="$(BORING_URL="$url" BORING_SKIP_LEDGER_PROBE=1 \
+    out="$(BORING_HOME="$compact_home" BORING_URL="$url" BORING_SKIP_LEDGER_PROBE=1 \
         BORING_HERMES_HOME="/tmp/doctor-maintenance-hermes-never-exists-$$" \
         sh "$ROOT/scripts/doctor.sh" 2>&1 || true)"
     got="$(printf '%s' "$out" | grep -c 'COMPACT FAILING' || true)"
@@ -56,13 +65,13 @@ check_compact() {
 healthy='{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}'
 failing='{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true,"compact_failure":{"at":"2026-09-09T12:00:00Z","consecutive":37,"error":"reindex table claim: could not resize shared memory segment"}}'
 
-if serve_once "$healthy" 7861; then
-    check_compact "a healthy engine says nothing about compact" 0 "http://127.0.0.1:7861"
+if serve_once "$healthy"; then
+    check_compact "a healthy engine says nothing about compact" 0 "http://127.0.0.1:$port"
 fi
 stop_server
 
-if serve_once "$failing" 7862; then
-    check_compact "a failing compact is reported" 1 "http://127.0.0.1:7862"
+if serve_once "$failing"; then
+    check_compact "a failing compact is reported" 1 "http://127.0.0.1:$port"
 fi
 stop_server
 
@@ -83,9 +92,8 @@ hook_probe() {
     fi
 }
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/.git/hooks"
+install_host_cli "$tmp"
 touch "$tmp/.pre-commit-config.yaml"
 hook_probe "a config with no installed hook fails" 1 "$tmp"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/.git/hooks/pre-commit"
@@ -98,8 +106,25 @@ rm "$tmp/.pre-commit-config.yaml"
 rm "$tmp/.git/hooks/pre-commit"
 hook_probe "no config means no demand for a hook" 0 "$tmp"
 
+# Unset BORING_HOME means the checkout doctor.sh lives in, not ~/oh-my-boring: a clone elsewhere
+# was read as the developer's install. HOME points at an empty dir so ~/oh-my-boring cannot exist.
+clone="$tmp/clone"
+mkdir -p "$clone/scripts" "$clone/vault/wiki" "$tmp/home"
+install_host_cli "$clone"
+cp "$ROOT/scripts/doctor.sh" "$clone/scripts/"
+cp -R "$ROOT/scripts/lib" "$clone/scripts/"
+out="$(env -u BORING_HOME HOME="$tmp/home" BORING_URL="http://127.0.0.1:1" BORING_SKIP_LEDGER_PROBE=1 \
+    BORING_HERMES_HOME="/tmp/doctor-maintenance-hermes-never-exists-$$" \
+    sh "$clone/scripts/doctor.sh" 2>&1 || true)"
+if printf '%s' "$out" | grep -qF "no distilled notes in $clone/vault/wiki/"; then
+    echo "ok - unset BORING_HOME resolves to the checkout holding doctor.sh"
+else
+    echo "FAIL: unset BORING_HOME did not resolve to $clone — saw: $(printf '%s' "$out" | grep 'distilled note')"
+    fails=$((fails + 1))
+fi
+
 if [ "$fails" -eq 0 ]; then
-    echo "doctor maintenance guardrails: 5 passed, 0 failed."
+    echo "doctor maintenance guardrails: 6 passed, 0 failed."
     exit 0
 fi
 echo "doctor maintenance guardrails: $fails failed."

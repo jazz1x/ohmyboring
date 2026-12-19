@@ -36,7 +36,11 @@ from pydantic import ValidationError
 #: attached the same way distill_core._build_prompt attaches its lang_instruction — the rest
 #: of the prompt (JSON schema, field-format rules) is not a display string and stays as-is.
 ADVICE_LANG_INSTRUCTION: dict[str, str] = {
-    "ko": "bottleneck 과 advice 는 반드시 한국어 문장으로 써라.",
+    "ko": "bottleneck 과 advice 는 반드시 한국어 문장으로 써라. "
+    "advice 는 소유자에게 권하는 말이므로 끝을 「~하십시오」 한 가지로 맺고, "
+    "봇이 약속하는 「~하겠습니다」나 「~해 주세요」「~할 것」으로 끝내지 마라. "
+    "bottleneck 은 지금의 상태를 적은 문장이므로 「~입니다」「~없습니다」처럼 문장으로 맺고 "
+    "「~됨」「~함」으로 끝내지 마라.",
     "ja": "bottleneck と advice は必ず日本語の文で書け。",
     "en": "Write bottleneck and advice as English sentences.",
 }
@@ -135,18 +139,62 @@ def note_title(text: str) -> str | None:
     return None
 
 
-def build_advice_prompt(subject: str, register: RegisterName, hits: list[dict], lang: str) -> str:
+def parse_decision_rows(answer: str) -> list[tuple[str, str]]:
+    """The door's /decisions `answer` text → (subject, row text) per claim row, in the door's
+    order (newest first). The header line and the empty-register sentence carry no `* ` row."""
+    rows = []
+    for line in answer.splitlines():
+        if not line.startswith("* "):
+            continue
+        text = line[2:].strip()
+        subject = text.split(" — ", 1)[0]
+        rows.append((subject, text))
+    return rows
+
+
+def decisions_section(decision_lines: list[str]) -> str:
+    """The 「과거 결정」 block of the prompt: each line already leads with its note number.
+    No lines, no block — the prompt is then byte-identical to the one without decisions."""
+    if not decision_lines:
+        return ""
+    return "「과거 결정」\n" + "\n".join(f"- {line}" for line in decision_lines) + "\n\n"
+
+
+#: The superseded marker of a record the rewrite reads — the first write's line without the
+#: replacing note's number.
+RECORD_SUPERSEDED = "대체됨: 이 기록은 새 기록으로 대체됐다 — 옛 기록으로만 읽어라"
+
+
+def _snippet_and_claims(hit: dict) -> tuple[str, str]:
+    snippet = str(hit.get("snippet") or "")[:600]
+    claims = "\n".join(
+        f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
+        for c in (hit.get("claims") or [])
+    )
+    return snippet, claims
+
+
+def hit_records(hits: list[dict]) -> list[str]:
+    """What the first write read of each hit — body and claims, without the path line — for
+    the rewrite to read a name's meaning from."""
+    records = []
+    for hit in hits[:3]:
+        snippet, claims = _snippet_and_claims(hit)
+        marker = f"{RECORD_SUPERSEDED}\n" if superseded_names(hit) else ""
+        records.append(f"{marker}{snippet}\n{claims}".strip())
+    return records
+
+
+def build_advice_prompt(
+    subject: str, register: RegisterName, hits: list[dict], lang: str, decision_lines: list[str] | None = None
+) -> str:
     """One candidate's whole task: a subject, its register, and up to three past hits
     (`/search` with `claims`) to ground advice in. The model only quotes and reasons —
     parse_advised is the boundary that checks a quote actually appears in its note."""
     sections = []
     for hit in hits[:3]:
         note = hit.get("source_path", "")
-        snippet = str(hit.get("snippet") or "")[:600]
-        claims = "\n".join(
-            f"  - {c.get('subject', '')} — {c.get('predicate', '')}: {c.get('value', '')}"
-            for c in (hit.get("claims") or [])
-        )
+        snippet, claims = _snippet_and_claims(hit)
         # No brackets or other punctuation around the path — a candidate that displayed
         # `[note]` had gemma4 copy the brackets into evidence.note, so every quote from that
         # hit failed to verify (the real note path never carries them). The label is its own
@@ -156,6 +204,7 @@ def build_advice_prompt(subject: str, register: RegisterName, hits: list[dict], 
     return (
         f"오늘의 후보 주어: {subject!r} (레지스터: {register})\n\n"
         f"과거 기록(검색 결과):\n{hits_text}\n\n"
+        f"{decisions_section(decision_lines or [])}"
         "이 주어가 오늘 조언할 가치가 있으면 아래 JSON 하나만 출력해라:\n"
         '{"result": {"kind": "proposal", '
         f'"bottleneck": "병목 한 문장({MIN_BOTTLENECK_CHARS}자 이상)", '
@@ -171,6 +220,8 @@ def build_advice_prompt(subject: str, register: RegisterName, hits: list[dict], 
         '- note 는 "노트 경로: " 뒤에 오는 문자열 그대로다. 대괄호나 다른 기호를 붙이지 마라. '
         '예: 노트 경로: /vault/wiki/wiki-0900.md 이면 "note": "/vault/wiki/wiki-0900.md" 다.\n'
         "- 근거가 하나도 검증되지 않을 것 같으면 처음부터 not_worth 를 골라라.\n"
+        "- 인용한 기록이 이미 끝난 일을 적은 것이거나, 지금은 풀렸을 수 있는 옛 지시(예: 잠깐 멈추라는 말)이면 "
+        "오늘 할 일로 올리지 말고 not_worth 를 골라라.\n"
         f"- {_advice_lang_instruction(lang)}\n"
     )
 

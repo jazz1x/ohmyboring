@@ -47,7 +47,7 @@ def run(
     effects: list[card_types.Effect],
     record: Callable[[str, dict], None],
     consumption: Callable[[str, str, list[str], str | None], None],
-    execute_repair: Callable[[str], RepairDone | RepairFailed | RepairUnanswered],
+    execute_repair: Callable[..., RepairDone | RepairFailed | RepairUnanswered],
 ) -> list[RepairDone | RepairFailed | RepairUnanswered]:
     """The one interpreter: a card_press.effects list in, applied in order. Each Effect tag
     picks its collaborator; the list's order is the execution order, and the fold stops at
@@ -65,7 +65,11 @@ def run(
             elif effect.effect == "consumption":
                 consumption(effect.session, effect.kind, effect.paths, effect.judge)
             elif effect.effect == "execute_repair":
-                repairs.append(execute_repair(effect.subject))
+                repairs.append(
+                    execute_repair(effect.subject)
+                    if effect.kind == "subject"
+                    else execute_repair(effect.subject, effect.kind)
+                )
             else:
                 raise ValueError(f"unknown effect tag {effect.effect!r}")
         except Exception as e:
@@ -138,9 +142,49 @@ def _door_failure(subject: str, code: int, body: bytes) -> RepairFailed | Repair
     )
 
 
+def _live_execute_concept_repair(subject: str) -> RepairDone | RepairFailed | RepairUnanswered:
+    """POST the door's concept-name merge (proxied to the engine, which rewrites the notes'
+    `concepts:` and blanks their sha). The engine is the only writer and answers with its own
+    counts; the door has no reread to wait for, so the row settles on this answer — the graph
+    follows at the next sync. A concept merge deletes no claim rows, so deleted_rows is a true 0.
+    Never raised, like the claim-subject merge."""
+    claim = {"canonical": subject, "judge": OWNER}
+    req = urllib.request.Request(
+        f"{_door_url()}/repairs/concept-variants",
+        data=json.dumps(claim).encode(),
+        headers={"content-type": "application/json", **owner_headers({"subject": subject, "judge": OWNER})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=CARD_REPAIR_TIMEOUT) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            error = json.loads(e.read().decode("utf-8")).get("error")
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            error = None
+        reason = f"door answered {e.code}" + (f": {error}" if isinstance(error, str) and error else "")
+        return RepairUnanswered(subject=subject, reason=reason)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        return RepairUnanswered(subject=subject, reason=f"door unreachable: {e}")
+    try:
+        return RepairDone(
+            subject=subject,
+            deleted_rows=0,
+            reread_notes=int(payload["reread_notes"]),
+            rewritten_notes=int(payload["rewritten_notes"]),
+            owner_held=payload.get("owner_held") or [],
+            kind="concept",
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        return RepairUnanswered(subject=subject, reason=f"door answered without counts: {e}")
+
+
 def _live_execute_repair(
-    subject: str, row: card_types.RowRef | None = None
+    subject: str, row: card_types.RowRef | None = None, kind: str = "subject"
 ) -> RepairDone | RepairFailed | RepairUnanswered:
+    if kind == "concept":
+        return _live_execute_concept_repair(subject)
     """POST the door's merge. The door commits DELETE+UPDATE before its sync, so a timeout
     or a count-less body may already have deleted the rows — a failure without reported
     counts is RepairUnanswered, never a fabricated 0 (F2). Never raised: a slow or failed

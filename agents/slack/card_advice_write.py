@@ -22,6 +22,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -31,13 +32,17 @@ sys.path.insert(0, os.path.join(_HERE, "..", "..", "src"))
 
 import card_advice  # noqa: E402
 import card_types  # noqa: E402
-from card_types import MIN_ADVICE_CHARS, MIN_BOTTLENECK_CHARS, Proposal  # noqa: E402
+from card_types import MIN_ADVICE_CHARS, MIN_BOTTLENECK_CHARS, AdviseStats, Proposal  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from ohmyboring.distill import polish  # noqa: E402
 
 #: The 사건 the card reads.
 EVENT = "card_advice_written"
+
+#: One row per finished run, however many proposals it wrote — what says why a day's EVENT
+#: rows are zero (advise_stats otherwise dies with the run).
+RUN_EVENT = "card_advice_run"
 
 #: How far back the card looks for it — a day is picked by the row's own `day`, this only
 #: bounds the read.
@@ -56,7 +61,7 @@ REVISE_HEAD = "아래 두 문장을 다시 쓴다."
 _L = r"(?<![A-Za-z0-9_\-])"
 _R = r"(?![A-Za-z0-9_\-])"
 _PATTERNS = (
-    re.compile(rf"{_L}wiki-\d{{3,4}}"),
+    re.compile(rf"{_L}wiki-\d{{3,}}"),
     re.compile(r"(?:^|[\s(\"'])(?:/[\w.\-]+){2,}"),
     re.compile(rf"{_L}[\w\-]+(?:/[\w.\-]+)+\.[A-Za-z]{{1,5}}{_R}"),
     re.compile(rf"{_L}[\w\-]+\.(?:py|rs|md|json|toml|sh|ts|yml|yaml){_R}"),
@@ -95,12 +100,24 @@ def is_revise_prompt(prompt: str) -> bool:
     return prompt.startswith(REVISE_HEAD)
 
 
-def build_revise_prompt(bottleneck: str, advice: str, lang: str, flagged: list[str]) -> str:
-    """One goal, one line. After a flagged pass the same prompt carries what was left."""
+def build_revise_prompt(
+    bottleneck: str,
+    advice: str,
+    lang: str,
+    flagged: list[str],
+    quotes: list[str],
+    records: list[str],
+) -> str:
+    """One goal, one line. After a flagged pass the same prompt carries what was left, and the
+    notes' own words the two sentences came from — the only place a name's meaning may come from."""
     lines = [
         REVISE_HEAD,
         "목표: 처음 읽는 사람이 한 번에 이해한다.",
-        "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 쓰지 않는다.",
+        "선: 내부 이름·영어 식별자·wiki 번호·파일 경로·커밋 해시를 그대로 쓰지 않는다. "
+        "이름의 뜻은 아래 근거와 과거 기록에 적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다 "
+        "(「부품」「구성 요소」 같은 뭉뚱그린 말로도 바꾸지 않는다). "
+        "오늘 할 것도 근거가 말하는 일 밖으로 나가지 않는다.",
+        "대괄호([ ])는 남기지 않는다.",
     ]
     if flagged:
         lines.append(f"앞서 고친 글에 이게 남았다: {', '.join(flagged)}")
@@ -108,6 +125,8 @@ def build_revise_prompt(bottleneck: str, advice: str, lang: str, flagged: list[s
         "",
         f"병목: {bottleneck}",
         f"오늘 할 것: {advice}",
+        *(f"근거: {quote}" for quote in quotes),
+        *(["", "과거 기록:", *records] if records else []),
         "",
         '아래 JSON 하나만 출력하라: {"bottleneck": "...", "advice": "..."}',
         card_advice.ADVICE_LANG_INSTRUCTION.get(lang, card_advice.ADVICE_LANG_INSTRUCTION["en"]),
@@ -142,7 +161,7 @@ def _facts_to_keep(original: str) -> set[str]:
     return polish.facts(plain)
 
 
-def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str) -> Revised:
+def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str, records: list[str]) -> Revised:
     """Rewrite the proposal's two sentences once (twice when the checker still flags the first
     rewrite). The original stays when a rewrite loses a number, cannot be parsed, or is still
     flagged after the second pass — the model proposes, this function decides."""
@@ -150,8 +169,11 @@ def revise(proposal: Proposal, invoke: Callable[[str], str], lang: str) -> Revis
     keep = _facts_to_keep(original)
     bottleneck, advice = proposal.bottleneck, proposal.advice
     flagged: list[str] = []
+    quotes = [" ".join(e.quote.split()) for e in proposal.evidence]
     for _ in range(REWRITE_PASSES):
-        parsed = parse_revision(invoke(build_revise_prompt(bottleneck, advice, lang, flagged)))
+        parsed = parse_revision(
+            invoke(build_revise_prompt(bottleneck, advice, lang, flagged, quotes, records))
+        )
         if parsed is None:
             return Revised(proposal, "unusable")
         bottleneck, advice = parsed
@@ -179,6 +201,33 @@ def event_fields(proposal: Proposal, *, day: str, run: str, rank: int, revise: R
         "bottleneck": proposal.bottleneck,
         "advice": proposal.advice,
         "evidence": [e.model_dump() for e in proposal.evidence],
+    }
+
+
+def run_event_fields(
+    stats: AdviseStats,
+    *,
+    day: str,
+    run: str,
+    candidates: int,
+    unresolved: int,
+    same_note: int,
+    suppressed: int,
+    written: int,
+    decisions: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """`decisions`: per project whose 「과거 결정」 block went into a prompt this run,
+    {"lines": count, "notes": [note stems]} — so a judge reads what the model was shown."""
+    return {
+        "day": day,
+        "run": run,
+        "candidates": candidates,
+        **stats.model_dump(),
+        "unresolved": unresolved,
+        "same_note": same_note,
+        "suppressed": suppressed,
+        "written": written,
+        "decisions": decisions,
     }
 
 
@@ -212,6 +261,16 @@ def main() -> int:
         print("[advice-write] BORING_DOOR_URL must be set — 조언은 문을 통해 읽고 쓴다", file=sys.stderr)
         return 2
     import card
+    import card_live
+
+    vault = card_live._vault_dir()
+    note_count = sum(1 for _ in Path(vault).rglob("*.md")) if os.path.isdir(vault) else 0
+    if note_count == 0:
+        print(
+            f"[advice-write] vault {vault!r} 에 노트(.md)가 {note_count}개 — 마운트·BORING_VAULT_DIR 확인",
+            file=sys.stderr,
+        )
+        return 4
 
     try:
         state = card.build_advice_graph().invoke({})

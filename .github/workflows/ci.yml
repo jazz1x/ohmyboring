@@ -15,8 +15,80 @@ permissions:
   contents: read
 
 jobs:
-  rust-gate:
+  # 바뀐 파일 종류로 무거운 잡(rust-gate·eval-gate·docker-build·release-build)을 건너뛴다 (C-CIWASTE1 나).
+  # 각 패턴은 그 잡이 실제로 읽는 파일이다 (rust-gate = scripts/guard.sh 와 drudge `quality_gate` 시험이 읽는 것).
+  # fail-open: 이 잡이 실패하거나, 비교 기준이 없거나, 바뀐 파일이 0 이면 모두 돈다.
+  # 잡 쪽 if: 는 출력이 정확히 'false' 일 때만 건너뛴다 — 출력이 비어도 돈다.
+  # gitleaks·cargo-deny·trivy·compose-config 는 40초 이하라 항상 돈다 (cargo-deny 는 파일이 안 바뀌어도 새 폐기·라이선스 위반으로 걸린다.
+  # RUSTSEC 권고는 여기서 안 본다 — .github/workflows/deny-advisories.yml 이 하루 한 번 본다).
+  # image: docker-build 가 이미지를 한 번 짓고 eval-gate 가 그것을 받아 쓴다 — 그래서 둘 중 하나만 필요해도 이미지는 짓는다.
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      eval: ${{ steps.diff.outputs.eval }}
+      image: ${{ steps.diff.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          # $1 rust · $2 eval · $3 docker. 이미지는 eval 이나 docker 둘 중 하나가 켜지면 짓는다.
+          emit() {
+            image=false
+            if [ "$2" = true ] || [ "$3" = true ]; then image=true; fi
+            printf 'rust=%s\neval=%s\nimage=%s\n' "$1" "$2" "$image" | tee -a "$GITHUB_OUTPUT"
+          }
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = 0000000000000000000000000000000000000000 ]; then
+            echo "no diff base -> everything runs"; emit true true true; exit 0
+          fi
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          n=$(grep -c . "$RUNNER_TEMP/changed.txt" || true)
+          echo "changed files: $n"; cat "$RUNNER_TEMP/changed.txt"
+          if [ "$n" = 0 ]; then
+            echo "0 changed files -> everything runs"; emit true true true; exit 0
+          fi
+          # rust-gate: guard.sh 가 부르는 모든 것 + 문서 시험이 읽는 문서.
+          #   README*·CHANGELOG.md·docs/RUNBOOK.md (guard.sh test_readme_locale_parity·test_changelog·test_runbook)
+          #   docs/PRD.md·GOALS.md·agents/codex/README.md (drudge/src/serve/mcp.rs quality_gate: 4869·4870·4933·4949)
+          #   vault/.rules/ (drudge/src/vault/audit.rs:852)
+          RUST='^(drudge/|scripts/|agents/|src/|hooks/|data/eval/|vault/\.rules/|\.github/workflows/ci\.yml$|docs/(RUNBOOK|PRD)\.md$|GOALS\.md$|CHANGELOG\.md$|README[^/]*$|Makefile$|install\.sh$|ruff\.toml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)|\.(py|sh)$'
+          # eval-gate: ci.yml eval-gate 잡이 쓰는 코드·데이터·스택 정의.
+          EVAL='^(drudge/|src/|agents/|data/(eval|schema|contract)/|scripts/(eval-gate\.sh|test_schema_parity\.sh|contract-parity\.py)$|vault/\.rules/|docker-compose[^/]*\.yml$|boring\.[^/]*json$|\.github/workflows/ci\.yml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)'
+          # docker-build: make build (Makefile:41) = boring-drudge 이미지 + 호스트 cargo build --release.
+          DOCKER='^(drudge/|src/|agents/|data/contract/|Makefile$|docker-compose[^/]*\.yml$|\.dockerignore$|\.github/workflows/ci\.yml$|pyproject\.toml$|uv\.lock$|requirements[^/]*\.txt$)|(^|/)Dockerfile$'
+          flag() { if grep -Eq "$1" "$RUNNER_TEMP/changed.txt"; then echo true; else echo false; fi; }
+          emit "$(flag "$RUST")" "$(flag "$EVAL")" "$(flag "$DOCKER")"
+
+  # drudge 의 `cargo test` 는 이 잡의 guard.sh 3a(lib·bins·doc)와 db-gate 잡의 3b(tests/ 대상별) 한 번씩뿐이다 (C-TRUNK-CI2). 예전에는 eval-gate 가 tests/*.rs 를
+  # DB 와 함께 한 번 더 돌렸다 — 같은 시험을 두 번 돌린 것이라, 그 DB(아래 services)를 이 잡으로 가져왔다.
+  # BORING_TEST_DATABASE_URL 이 있으면 DB 시험이 건너뛰지 않고 돈다 (Rust 통합 시험 — 파이썬 DB 시험
+  # search/test_pg.py · registers/test_pg.py · remember/test_writer.py 는 문과 함께 지워졌다, C-PORT-DEL1).
+  rust-gate:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16 # docker-compose.yml 의 boring-postgres 와 같은 이미지
+        env:
+          POSTGRES_USER: boring
+          POSTGRES_PASSWORD: boring
+          POSTGRES_DB: boring
+        ports:
+          - 5432:5432
+        # shm-size: compose 의 boring-postgres 와 같은 이유 (HNSW 병렬 빌드가 64MB 를 넘는다).
+        options: >-
+          --shm-size 1gb
+          --health-cmd "pg_isready -U boring -d boring"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,16 +103,44 @@ jobs:
       # guard.sh runs the Python suites too, and two of them need PyYAML. Until 2026-09-19 nothing
       # installed it and the job was green because the runner image ships it — an accident, not a
       # gate. scripts/test_python_deps.py fails if this list and the imports drift apart.
+      - uses: astral-sh/setup-uv@v7
+      # uv.lock pins only pyproject.toml's dependencies; requirements*.txt (what the
+      # secretary and the gates import beyond them) go in on top of the same .venv, and ruff
+      # (guard.sh step 4b calls it by name) comes from there.
       - name: install the declared Python dependency
-        run: python3 -m pip install --quiet -r requirements.txt -r requirements-dev.txt .
+        run: |
+          uv sync --locked --extra memory
+          uv pip install --quiet -r requirements.txt -r requirements-dev.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # scripts/guard.sh = rustfmt --check + clippy -D warnings + test (스택-프리).
       - name: structural gate (guard.sh)
+        env:
+          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+          GUARD_DB_SUITES: separate # guard.sh 3b(tests/ 대상별 DB 시험)는 db-gate 잡이 돈다
         run: ./scripts/guard.sh
 
-  # Release acceptance gate — catches contract/doc drift that compiles but would lie to users.
-  # Stack-free: MCP tool inventory, vector-mode support docs, and removed dangerous CLI surfaces.
-  quality-gate:
+  # rust-gate 와 나란히 도는 DB 시험 (C-TRUNK-CI2). guard.sh 3b(scripts/guard-db.sh)를 rust-gate 에서 떼어 온 것이다 —
+  # 직렬 루프가 rust-gate 의 가장 긴 구간이라 병렬로 돌린다. rust-gate 는 GUARD_DB_SUITES=separate 로 그 구간을 건너뛴다.
+  # 둘이 합쳐 예전 한 잡과 같은 시험을 한 번씩 돈다. 같은 shared-key 라서 rust-gate 가 쓴 캐시를 같이 쓴다.
+  db-gate:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16 # docker-compose.yml 의 boring-postgres 와 같은 이미지
+        env:
+          POSTGRES_USER: boring
+          POSTGRES_PASSWORD: boring
+          POSTGRES_DB: boring
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 1gb
+          --health-cmd "pg_isready -U boring -d boring"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -48,8 +148,20 @@ jobs:
         with:
           workspaces: drudge
           shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
-      - name: release quality gate
-        run: make quality
+      # Parity suites that run a Python side (tests/hermes_memory_parity.rs runs the boring-memory plugin,
+      # which imports langgraph and langchain-core on its first turn; the hermes card suites import
+      # slack_sdk) need the same Python dependency rust-gate installs. The tests pick up this checkout's
+      # .venv/bin/python and name the missing module if it is absent; the stdlib-only ones do not care.
+      - uses: astral-sh/setup-uv@v7
+      - name: install the declared Python dependency (parity suites)
+        run: |
+          uv sync --locked --extra memory --extra distill
+          uv pip install --quiet -r requirements.txt -r requirements-dev.txt
+      - name: DB suites (guard-db.sh)
+        env:
+          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+          BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
+        run: ./scripts/guard-db.sh
 
   gitleaks:
     runs-on: ubuntu-latest
@@ -61,7 +173,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # supply-chain gate — dependency vulns (RUSTSEC), licenses, duplicate versions. drudge/deny.toml is the policy.
+  # supply-chain gate (required check) — bans, licenses, sources. drudge/deny.toml is the policy.
+  # advisories (RUSTSEC 권고 · yanked) 는 여기서 뺐다 (C-TRUNK-CI2): 그것은 우리 코드가 아니라 RUSTSEC DB 가 하루 사이에
+  # 바꿔서 빨개진다 — 필수 검사에 두면 아무것도 안 건드린 PR 이 막힌다. .github/workflows/deny-advisories.yml 이
+  # 하루 한 번 (schedule) 과 손으로 (workflow_dispatch) 본다. PR 에서는 돌지 않는다.
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
@@ -69,6 +184,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: drudge/Cargo.toml
+          command: check bans licenses sources
           arguments: --all-features
 
   # broad security scan — filesystem vulns + IaC/Dockerfile misconfig + secrets.
@@ -98,14 +214,43 @@ jobs:
 
   # Ensure the Rust engine image still builds from a clean checkout.
   # Catches Dockerfile / Cargo drift that guard.sh (stack-free) cannot detect.
+  # 이 잡이 이미지를 한 번만 짓는다 (C-TRUNK-CI2). 예전에는 여기서 `make build` 로 한 번, eval-gate 의
+  # `compose up --build` 로 또 한 번 (323s + 156s) 지었다. 이제 eval-gate 는 이 잡이 올린 이미지를 받아 쓴다.
+  # `make build` 의 나머지 반쪽(호스트 `cargo build --release`)은 release-build 잡이 한다.
   docker-build:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.image != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      # setup-buildx 는 뺐다: 그것이 만드는 docker-container 빌더는 이미지를 로컬 데몬에 안 싣는다 — docker save 가 못 읽는다.
+      # eval-gate 가 같은 `compose build` 를 기본 빌더로 이미 하고 있었다.
       - name: build drudge image
-        run: make build
+        run: BUILD_SHA="$(git rev-parse HEAD)" docker compose build boring-drudge # `make build` 의 첫 줄과 같다
+      - name: save the image for eval-gate
+        run: docker save boring-drudge | gzip -1 > "$RUNNER_TEMP/boring-drudge.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: boring-drudge-image
+          path: ${{ runner.temp }}/boring-drudge.tar.gz
+          retention-days: 1
+          compression-level: 0 # 이미 gzip 이다
+
+  # `make build` 의 두 번째 줄 — 호스트 release 빌드. 이전에는 docker-build 안에서 이미지 뒤에 직렬로 돌았다.
+  # 이미지를 올린 뒤 eval-gate 가 바로 시작하도록 별도 잡으로 뗐다 (검사를 지운 것이 아니다).
+  release-build:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.image != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drudge
+          shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
+      - name: host release build
+        run: cd drudge && cargo build --release
 
   # Behavioral RAG gate — recall@k regression on the golden set (data/eval/golden.json).
   # Embeddings are replayed OFFLINE from recorded real bge-m3 vectors (data/eval/stub_embedder.py),
@@ -113,80 +258,36 @@ jobs:
   # docker compose; the stub serves on the runner host, reached from the container at
   # host.docker.internal (the engine's configured base_url). This is the eval-gate.sh path that was
   # previously manual-only (`make eval`).
+  #
+  # C-TRUNK-CI2: 이미지는 docker-build 가 지은 것을 받아 쓴다(다시 짓지 않는다). DB 시험(drudge tests/*.rs 와 python 세 개)은
+  # rust-gate 의 guard.sh 가 같은 DB 와 함께 한 번 돌리므로 여기서 뺐다 — 그 시험들이 DB 에 남기던 행을 비우던
+  # 「reset DB」 단계도 함께 없앴다(이 잡의 DB 는 스택이 띄운 새것이다). 이 잡에는 cargo test 가 없다.
+  # 남은 DB 검사는 scripts/test_schema_parity.sh(셸)뿐이고, 업그레이드한 DB 와 새로 만든 DB 의 DDL 을 견주는 것이라 중복이 아니다.
   eval-gate:
+    needs: [changes, docker-build]
+    if: ${{ !cancelled() && needs.docker-build.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.eval != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.x"
-      # before the DB gate suites: search/test_pg.py imports psycopg
-      - name: install python deps (door + search/pg.py)
+      - uses: astral-sh/setup-uv@v7
+      - name: install python deps (door + stub embedder)
         run: |
-          pip install -r requirements.txt
-          pip install .
+          uv sync --locked --extra memory
+          uv pip install --quiet -r requirements.txt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: drudge
           shared-key: drudge # same key across every job that builds drudge, so the cache isn't split per job name
-      - name: start postgres (for the DB gate suites, ahead of the drudge container)
-        run: |
-          export BORING_UID="$(id -u)" BORING_GID="$(id -g)"
-          docker compose --profile vector up -d --wait boring-postgres
-      # These 6 suites need a live Postgres (BORING_TEST_DATABASE_URL) and, until now, ran nowhere —
-      # not in CI, not in pre-commit, not in the Makefile. That left the pool-vs-single-Client
-      # regression (2026-07-25 outage) with no safety net. Reuses the eval-gate postgres — no new
-      # service container. Each suite is invoked separately and failures are accumulated (not
-      # short-circuited) because `cargo test` refuses to start a later test binary once an earlier
-      # one has failed — running them as one invocation would silently hide every suite after the
-      # first failure.
-      - name: DB gate suites (every drudge/tests/*.rs + search/pg.py integration)
-        env:
-          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
-          BORING_EVENT_ISOLATED_LOG: /tmp/boring-ci-events.ndjson
-        run: |
-          cd drudge
-          fail=0
-          for suite in $(ls tests/*.rs | xargs -n1 basename | sed 's/\.rs$//'); do
-            echo "::group::cargo test --test $suite"
-            if ! cargo test -p drudge --test "$suite" -- --test-threads=1; then
-              echo "FAILED: $suite"
-              fail=1
-            fi
-            echo "::endgroup::"
-          done
-          cd "$GITHUB_WORKSPACE"
-          # The door's python /search store queries (search/pg.py) — same disposable-DB
-          # convention: a separate schema, dropped afterwards. Skips without the URL.
-          echo "::group::python search/pg.py integration"
-          if ! python3 src/ohmyboring/search/test_pg.py; then
-            echo "FAILED: search/test_pg.py"
-            fail=1
-          fi
-          echo "::endgroup::"
-          echo "::group::python remember/writer.py integration"
-          if ! python3 src/ohmyboring/remember/test_writer.py; then
-            echo "FAILED: remember/test_writer.py"
-            fail=1
-          fi
-          echo "::endgroup::"
-          echo "::group::python registers read-path integration"
-          if ! python3 src/ohmyboring/registers/test_pg.py; then
-            echo "FAILED: registers/test_pg.py"
-            fail=1
-          fi
-          echo "::endgroup::"
-          exit "$fail"
-      - name: reset DB (DB gate suites leave rows behind; drudge/eval-gate need a clean corpus)
-        run: |
-          docker compose --profile vector exec -T boring-postgres \
-            psql -v ON_ERROR_STOP=1 -U boring -d postgres \
-            -c "DROP DATABASE IF EXISTS boring;" \
-            -c "CREATE DATABASE boring OWNER boring;"
+      - uses: actions/download-artifact@v8
+        with:
+          name: boring-drudge-image
+          path: ${{ runner.temp }}/image
+      - name: load the image docker-build built
+        run: gunzip -c "$RUNNER_TEMP/image/boring-drudge.tar.gz" | docker load
       - name: start offline stub embedder (recorded bge-m3 replay)
         run: |
-          python3 data/eval/stub_embedder.py &
+          uv run --locked --extra memory python data/eval/stub_embedder.py &
           for _ in $(seq 1 20); do curl -sf http://localhost:11434/v1/models >/dev/null && break; sleep 0.5; done
           curl -sf http://localhost:11434/v1/models
       - name: prepare config + mounts
@@ -201,35 +302,23 @@ jobs:
         run: |
           # Run the container as the runner user so it can write the bind-mounted vault (Linux EACCES guard).
           export BORING_UID="$(id -u)" BORING_GID="$(id -g)"
-          docker compose --profile vector up -d --build boring-drudge boring-postgres
+          docker compose --profile vector up -d --no-build boring-drudge boring-postgres # 이미지는 위에서 load 했다
           for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:7700/health >/dev/null 2>&1 && break; sleep 3; done
           curl -sf -m3 http://127.0.0.1:7700/health
-      # The door's own POST /search (python engine E2a) answers from the same DB the engine
-      # synced — started here so eval-gate.sh can run the golden set through it afterwards.
-      - name: start door (python /search path)
-        run: |
-          DOOR_PG_DSN=postgresql://boring:boring@127.0.0.1:5432/boring \
-          DOOR_UPSTREAM=http://127.0.0.1:7700 \
-          BORING_LLM_BASE_URL=http://127.0.0.1:11434/v1 \
-          python3 -m uvicorn agents.door.door:app --host 127.0.0.1 --port 7710 &
-          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:7710/health >/dev/null 2>&1 && break; sleep 1; done
-          curl -sf -m3 http://127.0.0.1:7710/health
       # A DB upgraded from the shipped schema must equal one built fresh. Every other DB suite
       # starts from an empty container, so "the migration was never written" is invisible to
       # them — and it already shipped once.
       - name: schema parity (upgraded DB == fresh DB)
         run: ./scripts/test_schema_parity.sh
 
-      - name: behavioral gate (eval-gate.sh — drudge + door python /search)
+      - name: behavioral gate (eval-gate.sh — drudge)
         env:
           BORING_URL: http://127.0.0.1:7700
-          # The same golden run through the door's python /search (E2a); both must be 22/22.
-          BORING_EVAL_EXTRA_URL: http://127.0.0.1:7710
         run: ./scripts/eval-gate.sh
       - name: engine contract parity (MCP tools · HTTP routes · GET shapes == data/contract snapshot)
         env:
           DRUDGE_URL: http://127.0.0.1:7700
-        run: python3 scripts/contract-parity.py --check
+        run: uv run --locked --extra memory python scripts/contract-parity.py --check
       - name: engine logs on failure
         if: failure()
         run: docker compose --profile vector logs boring-drudge boring-postgres

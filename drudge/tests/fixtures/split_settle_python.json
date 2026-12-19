@@ -1,0 +1,6897 @@
+{
+ "cards": {
+  "pending": [
+   {
+    "type": "header",
+    "text": {
+     "type": "plain_text",
+     "text": "card"
+    }
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 0"
+    }
+   },
+   {
+    "type": "context",
+    "block_id": "card:0:status",
+    "elements": [
+     {
+      "type": "mrkdwn",
+      "text": "⏳ 진행 중…"
+     }
+    ]
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 1"
+    }
+   },
+   {
+    "type": "actions",
+    "block_id": "row1",
+    "elements": [
+     {
+      "type": "button",
+      "action_id": "card:1:do",
+      "text": {
+       "type": "plain_text",
+       "text": "합치기"
+      }
+     },
+     {
+      "type": "button",
+      "action_id": "card:1:skip",
+      "text": {
+       "type": "plain_text",
+       "text": "건너뛰기"
+      }
+     }
+    ]
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 2"
+    }
+   },
+   {
+    "type": "context",
+    "block_id": "card:2:status",
+    "elements": [
+     {
+      "type": "mrkdwn",
+      "text": "⏳ 진행 중…"
+     }
+    ]
+   }
+  ],
+  "buttons": [
+   {
+    "type": "header",
+    "text": {
+     "type": "plain_text",
+     "text": "card"
+    }
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 0"
+    }
+   },
+   {
+    "type": "actions",
+    "block_id": "row0",
+    "elements": [
+     {
+      "type": "button",
+      "action_id": "card:0:do",
+      "text": {
+       "type": "plain_text",
+       "text": "합치기"
+      }
+     },
+     {
+      "type": "button",
+      "action_id": "card:0:skip",
+      "text": {
+       "type": "plain_text",
+       "text": "건너뛰기"
+      }
+     }
+    ]
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 1"
+    }
+   },
+   {
+    "type": "actions",
+    "block_id": "row1",
+    "elements": [
+     {
+      "type": "button",
+      "action_id": "card:1:do",
+      "text": {
+       "type": "plain_text",
+       "text": "합치기"
+      }
+     },
+     {
+      "type": "button",
+      "action_id": "card:1:skip",
+      "text": {
+       "type": "plain_text",
+       "text": "건너뛰기"
+      }
+     }
+    ]
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 2"
+    }
+   },
+   {
+    "type": "context",
+    "block_id": "card:2:status",
+    "elements": [
+     {
+      "type": "mrkdwn",
+      "text": "⏳ 진행 중…"
+     }
+    ]
+   }
+  ],
+  "gone": [
+   {
+    "type": "header",
+    "text": {
+     "type": "plain_text",
+     "text": "card"
+    }
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 1"
+    }
+   },
+   {
+    "type": "actions",
+    "block_id": "row1",
+    "elements": [
+     {
+      "type": "button",
+      "action_id": "card:1:do",
+      "text": {
+       "type": "plain_text",
+       "text": "합치기"
+      }
+     },
+     {
+      "type": "button",
+      "action_id": "card:1:skip",
+      "text": {
+       "type": "plain_text",
+       "text": "건너뛰기"
+      }
+     }
+    ]
+   },
+   {
+    "type": "section",
+    "text": {
+     "type": "mrkdwn",
+     "text": "row 2"
+    }
+   },
+   {
+    "type": "context",
+    "block_id": "card:2:status",
+    "elements": [
+     {
+      "type": "mrkdwn",
+      "text": "⏳ 진행 중…"
+     }
+    ]
+   }
+  ]
+ },
+ "route": [
+  {
+   "name": "ok_pending",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2 · 그대로 둔 소유자 노트 1: `n/a.md`"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_buttons",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "buttons",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2 · 그대로 둔 소유자 노트 1: `n/a.md`"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_en",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "en",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✓ Done — merged, 3 rows deleted · 2 notes reread · owner notes left as they are 1: `n/a.md`"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_owner",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {
+    "x-boring-owner-token": "tok"
+   },
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":5,\"reread_notes\":3,\"remaining_variants\":null,\"owner_held\":[],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":5,\"reread_notes\":3,\"remaining_variants\":null,\"owner_held\":[],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✓ 완료 — 합침, 지운 행 5 · 다시 읽은 노트 3"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 5,
+    "reread_notes": 3,
+    "owner_held": []
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_idx_string",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": \"2\"}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2 · 그대로 둔 소유자 노트 1: `n/a.md`"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_no_row",
+   "body_in": "{\"subject\": \"foo-bar\"}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": null,
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_null_row",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": null}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": null,
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_row_gone",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "gone",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_message_missing",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "missing_message",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "ok_no_token",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "no_token",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": null,
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "reread_failed",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "card": "pending",
+   "status": 202,
+   "body": "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': 'ingest failed'}"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md"
+    ]
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "not_found",
+   "body_in": "{\"subject\": \"nope\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    404,
+    "{\"error\":\"no split-subject group for that subject\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 404,
+   "body": "{\"error\":\"no split-subject group for that subject\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "not_text_subject",
+   "body_in": "{\"subject\": 5, \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    404,
+    "{\"error\":\"no split-subject group for that subject\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 404,
+   "body": "{\"error\":\"no split-subject group for that subject\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "unanswered_502",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    502,
+    "{\"error\":\"store unreachable\",\"detail\":\"connection refused\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 502,
+   "body": "{\"error\":\"store unreachable\",\"detail\":\"connection refused\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine answered 502"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": null,
+    "reread_notes": null,
+    "owner_held": []
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "unanswered_502_no_row",
+   "body_in": "{\"subject\": \"foo-bar\"}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    502,
+    "{\"error\":\"store unreachable\",\"detail\":\"connection refused\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 502,
+   "body": "{\"error\":\"store unreachable\",\"detail\":\"connection refused\"}",
+   "history": null,
+   "update": null,
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": null,
+    "reread_notes": null,
+    "owner_held": []
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "unanswered_timeout",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": "timeout",
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 502,
+   "body": "{\"error\":\"engine unreachable\",\"upstream\":\"http://127.0.0.1:7700\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine unreachable: timed out"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": null,
+    "reread_notes": null,
+    "owner_held": []
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "unanswered_timeout_en",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "en",
+   "engine": "timeout",
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 502,
+   "body": "{\"error\":\"engine unreachable\",\"upstream\":\"http://127.0.0.1:7700\"}",
+   "history": {
+    "channel": "C0SPLIT",
+    "latest": "1700000000.000100",
+    "inclusive": true,
+    "limit": 1
+   },
+   "update": {
+    "channel": "C0SPLIT",
+    "ts": "1700000000.000100",
+    "blocks": [
+     {
+      "type": "header",
+      "text": {
+       "type": "plain_text",
+       "text": "card"
+      }
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 0"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:0:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "✕ Merge unanswered — rows may already be deleted, count unknown · engine unreachable: timed out"
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 1"
+      }
+     },
+     {
+      "type": "actions",
+      "block_id": "row1",
+      "elements": [
+       {
+        "type": "button",
+        "action_id": "card:1:do",
+        "text": {
+         "type": "plain_text",
+         "text": "합치기"
+        }
+       },
+       {
+        "type": "button",
+        "action_id": "card:1:skip",
+        "text": {
+         "type": "plain_text",
+         "text": "건너뛰기"
+        }
+       }
+      ]
+     },
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "row 2"
+      }
+     },
+     {
+      "type": "context",
+      "block_id": "card:2:status",
+      "elements": [
+       {
+        "type": "mrkdwn",
+        "text": "⏳ 진행 중…"
+       }
+      ]
+     }
+    ]
+   },
+   "reread": {
+    "subject": "foo-bar",
+    "deleted_rows": null,
+    "reread_notes": null,
+    "owner_held": []
+   },
+   "engine_split_posts": 1,
+   "detail_free": false
+  },
+  {
+   "name": "bad_json",
+   "body_in": "x",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"body must be JSON\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": false
+  },
+  {
+   "name": "bad_array",
+   "body_in": "[]",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"subject is required\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": false
+  },
+  {
+   "name": "bad_empty",
+   "body_in": "{}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"subject is required\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": false
+  },
+  {
+   "name": "bad_subject_empty",
+   "body_in": "{\"subject\":\"\"}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"subject is required\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": false
+  },
+  {
+   "name": "bad_subject_null",
+   "body_in": "{\"subject\":null}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"subject is required\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": false
+  },
+  {
+   "name": "bad_row_missing_fields",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C1\"}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"row must be {channel, card_ts, idx}\",\"detail\":\"2 validation errors for RowRef\\ncard_ts\\n  Field required [type=missing, input_value={'channel': 'C1'}, input_type=dict]\\n    For further information visit https://errors.pydantic.dev/2.14/v/missing\\nidx\\n  Field required [type=missing, input_value={'channel': 'C1'}, input_type=dict]\\n    For further information visit https://errors.pydantic.dev/2.14/v/missing\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": true
+  },
+  {
+   "name": "bad_row_string",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": \"x\"}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"row must be {channel, card_ts, idx}\",\"detail\":\"1 validation error for RowRef\\n  Input should be a valid dictionary or instance of RowRef [type=model_type, input_value='x', input_type=str]\\n    For further information visit https://errors.pydantic.dev/2.14/v/model_type\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": true
+  },
+  {
+   "name": "bad_row_idx_float",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": \"C0SPLIT\", \"card_ts\": \"1700000000.000100\", \"idx\": 2.5}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"row must be {channel, card_ts, idx}\",\"detail\":\"1 validation error for RowRef\\nidx\\n  Input should be a valid integer, got a number with a fractional part [type=int_from_float, input_value=2.5, input_type=float]\\n    For further information visit https://errors.pydantic.dev/2.14/v/int_from_float\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": true
+  },
+  {
+   "name": "bad_row_channel_int",
+   "body_in": "{\"subject\": \"foo-bar\", \"row\": {\"channel\": 1, \"card_ts\": \"1700000000.000100\", \"idx\": 0}}",
+   "headers": {},
+   "lang": "ko",
+   "engine": [
+    202,
+    "{\"subject\":\"foo-bar\",\"deleted_rows\":3,\"reread_notes\":2,\"remaining_variants\":null,\"owner_held\":[\"n/a.md\"],\"sync\":\"started\"}"
+   ],
+   "reread_outcome": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "card": "pending",
+   "status": 400,
+   "body": "{\"error\":\"row must be {channel, card_ts, idx}\",\"detail\":\"1 validation error for RowRef\\nchannel\\n  Input should be a valid string [type=string_type, input_value=1, input_type=int]\\n    For further information visit https://errors.pydantic.dev/2.14/v/string_type\"}",
+   "history": null,
+   "update": null,
+   "reread": null,
+   "engine_split_posts": 0,
+   "detail_free": true
+  }
+ ],
+ "outcomes": [
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2 · 그대로 둔 소유자 노트 2: `n/a.md`, `n/b.md`"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · ingest failed"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': 'ingest failed'}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': 'it\\'s \"quoted\" \\\\ back\\nline'}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': \"it's fine\"}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · recount: connection closed"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · ['a', 1, None, True, 2.5]"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 ·…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2 · 그대로 둔 소유자 노트 2: `n/a.md`, `n/b.md`"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · ingest failed"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': 'ingest failed'}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': 'it\\'s \"quoted\" \\\\ back\\nline'}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · {'error': \"it's fine\"}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · recount: connection closed"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · ['a', 1, None, True, 2.5]"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past…"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 실패 — 합침은 반영됐지만 다시 읽기가 실패함 ·…"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "ko",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "unanswered": "engine answered 502",
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine answered 502"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine unreachable: timed out",
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine unreachable: timed out"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine answered 502",
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine answered 502"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine unreachable: timed out",
+   "lang": "ko",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ 합침 응답 없음 — 행이 이미 지워졌을 수 있음, 개수 모름 · engine unreachable: timed out"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✓ Done — merged, 3 rows deleted · 2 notes reread · owner notes left as they are 2: `n/a.md`, `n/b.md`"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ In progress…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · ingest failed"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': 'ingest failed'}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': 'it\\'s \"quoted\" \\\\ back\\nline'}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': \"it's fine\"}"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · recount: connection closed"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · ['a', 1, None, True, 2.5]"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed ·…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✓ Done — merged, 3 rows deleted · 2 notes reread · owner notes left as they are 2: `n/a.md`, `n/b.md`"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ In progress…"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · ingest failed"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': 'ingest failed'}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': 'it\\'s \"quoted\" \\\\ back\\nline'}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · {'error': \"it's fine\"}"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · recount: connection closed"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · ['a', 1, None, True, 2.5]"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail…"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Failed — the merge landed but the reread failed ·…"
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "block_id": "row0",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:0:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:0:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 1
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "pending"
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "ingest failed"
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "ingest failed"
+    }
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's \"quoted\" \\ back\nline"
+    }
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": {
+     "error": "it's fine"
+    }
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "recount: connection closed"
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": [
+     "a",
+     1,
+     null,
+     true,
+     2.5
+    ]
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail words that run past the two hundred char cut so the word boundary rule shows & <b>escapes</b> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": [
+     "n/a.md",
+     "n/b.md"
+    ]
+   },
+   "answer": {
+    "outcome": "failed",
+    "error": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   },
+   "lang": "en",
+   "card": "gone",
+   "blocks": {
+    "rejected": "row 0 has no buttons or status to replace"
+   }
+  },
+  {
+   "unanswered": "engine answered 502",
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Merge unanswered — rows may already be deleted, count unknown · engine answered 502"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine unreachable: timed out",
+   "lang": "en",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Merge unanswered — rows may already be deleted, count unknown · engine unreachable: timed out"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine answered 502",
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Merge unanswered — rows may already be deleted, count unknown · engine answered 502"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "unanswered": "engine unreachable: timed out",
+   "lang": "en",
+   "card": "buttons",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✕ Merge unanswered — rows may already be deleted, count unknown · engine unreachable: timed out"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "merge": {
+    "subject": "foo-bar",
+    "deleted_rows": 3,
+    "reread_notes": 2,
+    "owner_held": []
+   },
+   "answer": {
+    "outcome": "done",
+    "remaining_variants": 0
+   },
+   "lang": "ko",
+   "card": "pending",
+   "blocks": [
+    {
+     "type": "header",
+     "text": {
+      "type": "plain_text",
+      "text": "card"
+     }
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 0"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:0:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "✓ 완료 — 합침, 지운 행 3 · 다시 읽은 노트 2"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 1"
+     }
+    },
+    {
+     "type": "actions",
+     "block_id": "row1",
+     "elements": [
+      {
+       "type": "button",
+       "action_id": "card:1:do",
+       "text": {
+        "type": "plain_text",
+        "text": "합치기"
+       }
+      },
+      {
+       "type": "button",
+       "action_id": "card:1:skip",
+       "text": {
+        "type": "plain_text",
+        "text": "건너뛰기"
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "text": {
+      "type": "mrkdwn",
+      "text": "row 2"
+     }
+    },
+    {
+     "type": "context",
+     "block_id": "card:2:status",
+     "elements": [
+      {
+       "type": "mrkdwn",
+       "text": "⏳ 진행 중…"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 0
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 0
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "2"
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 2
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 2.0
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 2
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 2.5
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": true
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 1
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": null
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": " 3 "
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 3
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "+3"
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 3
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "3.0"
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 3
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "1_0"
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 10
+   }
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "1__0"
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "٣"
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": "1e2"
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": -1
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": -1
+   }
+  },
+  {
+   "row": {
+    "channel": 1,
+    "card_ts": "1.2",
+    "idx": 0
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": 1.2,
+    "idx": 0
+   },
+   "ok": null
+  },
+  {
+   "row": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 0,
+    "extra": 1
+   },
+   "ok": {
+    "channel": "C",
+    "card_ts": "1.2",
+    "idx": 0
+   }
+  },
+  {
+   "row": {
+    "channel": "C"
+   },
+   "ok": null
+  },
+  {
+   "row": "x",
+   "ok": null
+  },
+  {
+   "row": [
+    1
+   ],
+   "ok": null
+  },
+  {
+   "row": 5,
+   "ok": null
+  },
+  {
+   "row": {},
+   "ok": null
+  }
+ ]
+}

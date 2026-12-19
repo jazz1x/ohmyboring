@@ -99,10 +99,9 @@ def _row(cycle, step):
 
 
 if __name__ == "__main__":
-    test_bootstrap_passes_with_one_green_cycle_and_guard()
-    test_failed_row_blocks_stage_transition()
-    test_soak_requires_six_cycles_and_two_guard_runs()
-    test_soak_rejects_non_contiguous_cycles_and_wrong_guard_positions()
-    test_day_requires_seventy_two_cycles_and_thirteen_guard_runs()
-    test_newest_summary_picks_latest_summary_file()
-    print("ok - self verify contract")
+    import sys
+
+    sys.path.insert(0, str(ROOT / "src"))  # the pre-commit hook runs plain python, not uv
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "self verify contract")

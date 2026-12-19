@@ -436,6 +436,15 @@ class UnclearSignalTests(unittest.TestCase):
         self.assertIn(self.SIGNAL, crj.build_prompt(GROUP, [], ONE_FACT([]), unclear=True))
         self.assertNotIn(self.SIGNAL, crj.build_prompt(GROUP, [], ONE_FACT([])))
 
+    def test_the_question_does_not_hand_the_model_jargon_to_echo_back(self):
+        # C-CARD-POLISH1 W6: 「특정한 하나」「흔한 말」 leaked into the reasons the owner reads.
+        prompt = crj.build_prompt(GROUP, [], ONE_FACT([]))
+        self.assertNotIn("특정한 하나", prompt)
+        self.assertNotIn("흔한 말", prompt)
+        self.assertIn("한 가지를 가리키는 이름", prompt)
+        self.assertIn("여러 일에 붙는 흔한 이름", prompt)
+        self.assertIn("노트 번호(wiki-…)는 쓰지 마라", prompt)
+
     def test_unclear_by_subject_reads_the_owners_repair_presses_of_todays_groups(self):
         def press(subject, judge="owner", lane="repair"):
             return {"id": 1, "attributes": {"judge": judge, "lane": lane, "subject": subject}}
