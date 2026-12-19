@@ -10,12 +10,16 @@
 //!   cargo test --test vector_fill_guard -- --ignored --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::SurrealConfig;
 use drudge::store::{
-    EdgeChange, GraphOp, NoteChunk, NoteWrite, Store, SurrealClient, TxPlace, VectorRoute, Wipe,
+    EdgeChange, GraphOp, NoteChunk, NoteWrite, Store, SurrealClient, TX_RETRIES, TxPlace,
+    VectorRoute, Wipe,
 };
 use serde_json::json;
 use tokio_postgres::NoTls;
@@ -164,6 +168,20 @@ impl Rig {
         self.drudge_at(&env("BORING_TEST_SURREAL_URL"), args)
     }
 
+    #[track_caller]
+    fn passes(&self, args: &[&str]) -> Said {
+        let said = self.drudge(args);
+        assert!(said.ok, "{args:?} failed:\n{}", said.text);
+        said
+    }
+
+    #[track_caller]
+    fn fails(&self, args: &[&str]) -> Said {
+        let said = self.drudge(args);
+        assert!(!said.ok, "{args:?} passed:\n{}", said.text);
+        said
+    }
+
     async fn paths(&self) -> Vec<String> {
         let out = self
             .surreal
@@ -221,8 +239,8 @@ impl Rig {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn vector_fill_keeps_a_note_the_engine_wrote_after_the_cutover() {
     let rig = Rig::new("live").await;
-    assert!(rig.drudge(&["vector-fill"]).ok, "first fill, empty store");
-    assert!(rig.drudge(&["vector-check"]).ok, "level right after it");
+    rig.passes(&["vector-fill"]);
+    rig.passes(&["vector-check"]);
     rig.engine_writes_note("/w/new.md").await;
 
     let check = rig.drudge(&["vector-check"]);
@@ -232,14 +250,14 @@ async fn vector_fill_keeps_a_note_the_engine_wrote_after_the_cutover() {
         ["/w/a.md", "/w/b.md", "/w/new.md"],
         "vector-fill wiped the note that exists only in Surreal"
     );
-    assert!(!fill.ok, "a refusal is a failure, not a quiet no-op");
+    assert!(!fill.ok, "a refusal is a failure: {}", fill.text);
     assert!(
         fill.text.contains("pg 에 없는 행: document 1 · chunk 1")
             && fill.text.contains("엔진이 직접 쓴 흔적: document 1"),
         "the refusal names the counts: {}",
         fill.text
     );
-    assert!(check.ok, "a sound store is not red for pg standing still");
+    assert!(check.ok, "red for pg standing still: {}", check.text);
     assert!(
         check.text.contains("전환 뒤") && !check.text.contains("DIFFERENT"),
         "{}",
@@ -258,15 +276,15 @@ async fn vector_fill_keeps_a_note_the_engine_wrote_after_the_cutover() {
 async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
     // A note the engine deleted: every key left is in pg too, and a refill would bring it back.
     let rig = Rig::new("deleted").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     rig.surreal.delete_note("/w/b.md").await.expect("delete");
-    assert!(!rig.drudge(&["vector-fill"]).ok);
+    rig.fails(&["vector-fill"]);
     assert_eq!(rig.paths().await, ["/w/a.md"], "the deletion stands");
     rig.done().await;
 
     // An edge only: marked as an engine write, so nobody is told pg may have dropped it.
     let rig = Rig::new("edge").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     let edge = GraphOp::edge("doc:/w/b.md", "doc:/w/a.md", "supersedes", Some("owner"));
     rig.surreal.graph_write(&[edge]).await.expect("edge");
     let said = rig.drudge(&["vector-fill"]);
@@ -281,7 +299,7 @@ async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
 
     // pg lost a note after a finished fill (restored from an older dump, say).
     let rig = Rig::new("pglost").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     rig.pg
         .batch_execute(
             "DELETE FROM claim WHERE source_path = '/w/b.md';
@@ -290,7 +308,11 @@ async fn vector_fill_refuses_each_kind_of_thing_pg_does_not_hold() {
         .await
         .unwrap();
     let check = rig.drudge(&["vector-check"]);
-    assert!(!check.ok && check.text.contains("DIFFERENT"));
+    assert!(
+        !check.ok && check.text.contains("DIFFERENT"),
+        "{}",
+        check.text
+    );
     let said = rig.drudge(&["vector-fill"]);
     assert!(
         !said.ok
@@ -320,22 +342,19 @@ async fn a_fill_that_died_halfway_runs_again_without_the_override() {
         .await
         .unwrap();
     assert_eq!(rig.paths().await, ["/w/a.md", "/w/b.md"], "half a copy");
-    assert!(
-        !rig.drudge(&["vector-check"]).ok,
-        "half a copy is not level"
-    );
+    rig.fails(&["vector-check"]); // half a copy is not level
 
     let again = rig.drudge(&["vector-fill"]);
     assert!(again.ok, "{}", again.text);
     assert_eq!(rig.paths().await, ["/w/a.md"]);
-    assert!(rig.drudge(&["vector-fill"]).ok, "a repeat loses nothing");
+    rig.passes(&["vector-fill"]); // a repeat loses nothing
     rig.done().await;
 
     // The same half copy, but the engine started writing on it: no longer a mere copy.
     let rig = Rig::new("partial_live").await;
     rig.die_halfway().await;
     rig.engine_writes_note("/w/new.md").await;
-    assert!(!rig.drudge(&["vector-fill"]).ok);
+    rig.fails(&["vector-fill"]);
     let check = rig.drudge(&["vector-check"]);
     assert!(
         !check.ok && check.text.contains("채우기가 끝나지 않은"),
@@ -362,7 +381,7 @@ async fn live(case: &str) -> (Rig, Store) {
         )
         .await
         .expect("seed graph");
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     let store = rig.routed().await;
     (rig, store)
 }
@@ -481,7 +500,7 @@ async fn vector_fill_keeps_an_owner_verdict_on_an_edge_pg_also_has() {
     owner_verdict(&store, "old", &[A], &[]).await;
     let fill = rig.drudge(&["vector-fill"]);
     assert_eq!(rig.owner_edges().await, 1, "the owner's verdict was wiped");
-    assert!(!fill.ok);
+    assert!(!fill.ok, "{}", fill.text);
     rig.done().await;
 }
 
@@ -502,7 +521,7 @@ async fn vector_fill_keeps_an_owner_verdict_written_on_a_half_copy() {
         2,
         "the owner's verdicts were wiped"
     );
-    assert!(!fill.ok && !check.ok);
+    assert!(!fill.ok && !check.ok, "{}\n{}", fill.text, check.text);
     for said in [&check.text, &fill.text] {
         assert!(
             said.contains("채우기가 끝나지 않은")
@@ -568,10 +587,9 @@ async fn a_write_during_the_copy_fails_the_fill() {
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "a raced fill reported success");
     assert!(text.contains("채우는 동안 엔진이"), "{text}");
-    assert!(
-        !rig.drudge(&["vector-check"]).ok && !rig.drudge(&["vector-fill"]).ok,
-        "the store stays red and is not refilled silently"
-    );
+    // The store stays red and is not refilled silently.
+    rig.fails(&["vector-check"]);
+    rig.fails(&["vector-fill"]);
     rig.done().await;
 }
 
@@ -597,7 +615,7 @@ async fn a_wipe_called_off_leaves_the_store_as_it_was() {
             if died {
                 rig.die_halfway().await;
             } else {
-                assert!(rig.drudge(&["vector-fill"]).ok);
+                rig.passes(&["vector-fill"]);
             }
             let store = Store::open(&rig.dsn, DIM).await.expect("open");
             assert!(!rig.surreal.wipe_loss(&store).await.unwrap().blocks());
@@ -611,10 +629,7 @@ async fn a_wipe_called_off_leaves_the_store_as_it_was() {
                 "{said}"
             );
             assert_eq!(rig.surreal.run(ALL).await.unwrap(), before, "{write}");
-            assert!(
-                !rig.drudge(&["vector-fill"]).ok,
-                "the next fill refuses too"
-            );
+            rig.fails(&["vector-fill"]); // the next fill refuses too
             rig.done().await;
         }
     }
@@ -632,7 +647,7 @@ async fn a_write_overlapping_the_wipe_is_seen() {
                      updated_us = 1, author = 'owner', via = 'surreal';";
     for (write, meets_the_wipe) in [(verdict, true), (new_row, false)] {
         let rig = Rig::new("overlap").await;
-        assert!(rig.drudge(&["vector-fill"]).ok);
+        rig.passes(&["vector-fill"]);
         let store = Store::open(&rig.dsn, DIM).await.expect("open");
         let writer = rig.surreal.clone();
         let slow = format!("BEGIN; {write} SLEEP 1500ms; COMMIT;");
@@ -673,7 +688,7 @@ async fn a_verdict_between_the_guard_and_the_wipe_is_kept() {
         )
         .await
         .unwrap();
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     // Inside a transaction pg_stat_activity answers from its first reading until it is cleared.
     let count = async |sql: &str| {
         let clear = "SELECT pg_stat_clear_snapshot();";
@@ -875,13 +890,13 @@ impl Rig {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_refill_builds_the_plain_indexes_an_older_store_lacks() {
     let rig = Rig::new("older").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     let older = "REMOVE INDEX chunk_project ON chunk; REMOVE INDEX chunk_updated ON chunk;
                  REMOVE INDEX chunk_p_guard_updated ON chunk_p_guard;
                  DEFINE INDEX chunk_p_guard_updated ON chunk_p_guard FIELDS cid;
                  REMOVE INDEX claim_project ON claim; REMOVE INDEX claim_anchor ON claim;";
     rig.surreal.run(older).await.unwrap();
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
 
     let chunk = ["chunk_content_ft", "chunk_embedding"];
     assert_eq!(rig.ready_indexes("chunk").await, chunk);
@@ -910,7 +925,7 @@ async fn a_refill_builds_the_plain_indexes_an_older_store_lacks() {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
     let rig = Rig::new("stuck").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     rig.slow_text_index("10m").await;
     rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
     let project = "REMOVE INDEX chunk_p_guard_embedding ON chunk_p_guard;";
@@ -918,8 +933,7 @@ async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
     rig.dead_vector_index("chunk_p_guard", "chunk_p_guard_embedding_g1")
         .await;
 
-    let check = rig.drudge(&["vector-check"]);
-    assert!(!check.ok);
+    let check = rig.fails(&["vector-check"]);
     for stuck in [
         "chunk.chunk_content_ft: 짓다 멈춤",
         "chunk.chunk_embedding_g1: 짓다 멈춤",
@@ -928,8 +942,7 @@ async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
         assert!(check.text.contains(stuck), "{stuck}\n{}", check.text);
     }
 
-    let fill = rig.drudge(&["vector-fill"]);
-    assert!(fill.ok);
+    let fill = rig.passes(&["vector-fill"]);
     assert!(
         !fill.text.contains("짓다 죽은"),
         "they went before the copy, not after a wait behind it: {}",
@@ -941,12 +954,12 @@ async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
     let found = "SELECT VALUE cid FROM chunk WHERE content @@ 'text' ORDER BY cid;";
     let found = rig.surreal.run(found).await.unwrap().remove(0);
     assert_eq!(found, json!(["/w/a.md#0", "/w/b.md#0"]));
-    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.passes(&["vector-check"]);
 
     let gone = "REMOVE INDEX chunk_content_ft ON chunk;";
     rig.surreal.run(gone).await.unwrap();
-    let check = rig.drudge(&["vector-check"]);
-    assert!(!check.ok && check.text.contains("chunk: FULLTEXT 인덱스 없음"));
+    let check = rig.fails(&["vector-check"]).text;
+    assert!(check.contains("chunk: FULLTEXT 인덱스 없음"), "{check}");
     rig.done().await;
 }
 
@@ -979,7 +992,7 @@ async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
         filled.expect_err("an index of a filled table is dead")
     );
     assert!(said.contains("node.late: 짓다 멈춤"), "{said}");
-    assert!(rig.drudge(&["vector-fill"]).ok, "and the next one is whole");
+    rig.passes(&["vector-fill"]); // and the next one is whole
 
     rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
     rig.slow_text_index("5ms").await;
@@ -1017,7 +1030,7 @@ async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
     rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
     rig.surreal.catch_up(&store).await.unwrap();
     assert_eq!(rig.ready_indexes("chunk").await.len(), 2);
-    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.passes(&["vector-check"]);
     rig.done().await;
 }
 
@@ -1030,8 +1043,8 @@ async fn a_project_table_that_lacks_rows_is_told_and_refilled() {
     let other = "INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
                    SELECT id || 'x', source_path, 1, origin, 'other', content, embedding FROM chunk;";
     rig.pg.batch_execute(other).await.unwrap();
-    assert!(rig.drudge(&["vector-fill"]).ok);
-    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.passes(&["vector-fill"]);
+    rig.passes(&["vector-check"]);
 
     let hurt = "DELETE chunk_p_guard WHERE cid = '/w/b.md#0'; DELETE chunk_p_other;";
     rig.surreal.run(hurt).await.unwrap();
@@ -1046,20 +1059,209 @@ async fn a_project_table_that_lacks_rows_is_told_and_refilled() {
             check.text
         );
     }
-    assert!(rig.drudge(&["vector-fill"]).ok);
-    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.passes(&["vector-fill"]);
+    rig.passes(&["vector-check"]);
 
     // A project without a table is searched in `chunk`: nothing is lacking.
     rig.surreal
         .run("REMOVE TABLE chunk_p_other;")
         .await
         .unwrap();
-    assert!(rig.drudge(&["vector-check"]).ok);
+    rig.passes(&["vector-check"]);
 
     let unreadable = "DEFINE TABLE chunk_p_odd SCHEMALESS; CREATE chunk_p_odd SET cid = 5;";
     rig.surreal.run(unreadable).await.unwrap();
     let check = rig.drudge(&["vector-check"]);
     assert!(!check.ok && check.text.contains("못 잼"), "{}", check.text);
+    rig.done().await;
+}
+
+/// What the server in front of `SurrealDB` answers to one request.
+enum Answer {
+    /// As the server behind it does.
+    Passed,
+    /// With this error, and the server behind it never sees the request.
+    Refused(&'static str),
+    /// With this error, after the server behind it ran every statement.
+    RanAndRefused(&'static str),
+    /// To `INFO FOR INDEX`: a build that moves on from one look to the next.
+    Indexing,
+}
+
+const BUSY: &str = "Transaction conflict: Resource busy. This transaction can be retried";
+
+fn writes(sql: &str) -> bool {
+    let reads = ["SELECT", "INFO", "RETURN"];
+    !sql.is_empty() && !reads.iter().any(|r| sql.starts_with(r))
+}
+
+/// A client whose every request goes by `answer(sql, times this sql came before)`.
+async fn behind(
+    rig: &Rig,
+    answer: impl Fn(&str, usize) -> Answer + Clone + Send + Sync + 'static,
+) -> SurrealClient {
+    let upstream = env("BORING_TEST_SURREAL_URL");
+    let seen = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let http = reqwest::Client::new();
+    let relay = move |request: axum::extract::Request| {
+        let (upstream, seen) = (upstream.clone(), seen.clone());
+        let (http, answer) = (http.clone(), answer.clone());
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let sql = asked["params"][0].as_str().unwrap_or_default().to_owned();
+            let before = {
+                let mut seen = seen.lock().unwrap();
+                let times = seen.entry(sql.clone()).or_default();
+                *times += 1;
+                *times - 1
+            };
+            let answer = answer(&sql, before);
+            let reply = |status: &str, result: serde_json::Value| {
+                let first = json!({"status": status, "result": result, "time": "0ns"});
+                json!({"id": 1, "result": [first]}).to_string()
+            };
+            match answer {
+                Answer::Refused(said) => return reply("ERR", json!(said)),
+                Answer::Indexing => {
+                    let building = json!({"status": "indexing", "initial": before, "pending": 0});
+                    return reply("OK", json!({"building": building}));
+                }
+                Answer::Passed | Answer::RanAndRefused(_) => {}
+            }
+            let to = format!("{upstream}{}", parts.uri);
+            let sent = http.request(parts.method, to).headers(parts.headers);
+            let got = sent.body(body).send().await.unwrap().text().await.unwrap();
+            match answer {
+                Answer::RanAndRefused(said) => reply("ERR", json!(said)),
+                _ => got,
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().fallback(relay))
+            .await
+            .unwrap();
+    });
+    let settings = json!({"url": url, "namespace": rig.name, "database": rig.name});
+    let settings = serde_json::from_value::<SurrealConfig>(settings).unwrap();
+    SurrealClient::new(settings.settings(&|k| std::env::var(k).ok()).unwrap()).unwrap()
+}
+
+/// `RocksDB` refuses a fill's writes now and then, though nobody else writes. Every write is
+/// refused as often as the cap allows, then every one runs twice: the rows come out the same.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_fill_sends_a_refused_write_again_and_the_rows_come_out_the_same() {
+    let rig = Rig::new("busy").await;
+    let store = Store::open(&rig.dsn, DIM).await.unwrap();
+    let cap = usize::try_from(TX_RETRIES).unwrap();
+    let refused = behind(&rig, move |sql, before| {
+        if writes(sql) && before % (cap + 1) < cap {
+            Answer::Refused(BUSY)
+        } else {
+            Answer::Passed
+        }
+    })
+    .await;
+    // Not the index that builds in the background: the server has it or has it not.
+    let twice = behind(&rig, |sql, before| {
+        if writes(sql) && before % 2 == 0 && !sql.ends_with(" CONCURRENTLY;") {
+            Answer::RanAndRefused(BUSY)
+        } else {
+            Answer::Passed
+        }
+    })
+    .await;
+    let come = "INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
+                  SELECT '/w/a.md#' || g, source_path, g, origin, 'gone', content, embedding
+                    FROM chunk, generate_series(1, 3) g WHERE id = '/w/a.md#0';";
+    let go = "DELETE FROM chunk WHERE project = 'gone';";
+    for client in [refused, twice] {
+        for pg in [come, go] {
+            rig.pg.batch_execute(pg).await.unwrap();
+            client.fill_from(&store).await.unwrap();
+            rig.passes(&["vector-check"]);
+            // The next fill builds them anew.
+            let names = rig.ready_indexes("chunk").await;
+            assert!(names.len() == 2, "{names:?}");
+            for name in names {
+                let gone = format!("REMOVE INDEX {name} ON chunk;");
+                rig.surreal.run(&gone).await.unwrap();
+            }
+        }
+        let sent_again = client.tx_count(TxPlace::Doc);
+        assert!(
+            sent_again.retries > 0 && sent_again.exhausted == 0,
+            "{sent_again:?}"
+        );
+    }
+    rig.done().await;
+}
+
+/// The cap holds, and what is no conflict is not sent again.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_fill_gives_up_on_a_lasting_conflict_and_at_once_on_any_other_error() {
+    let rig = Rig::new("givesup").await;
+    let store = Store::open(&rig.dsn, DIM).await.unwrap();
+    for write in [
+        "REMOVE TABLE IF EXISTS node;",
+        "FOR $r IN",
+        "UPSERT vector_meta:fill SET state = 'done'",
+    ] {
+        for (said, sent) in [(BUSY, 1 + TX_RETRIES), ("disk full", 1)] {
+            let came = Arc::new(AtomicU32::new(0));
+            let count = came.clone();
+            let client = behind(&rig, move |sql, _| {
+                if sql.starts_with(write) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Answer::Refused(said)
+                } else {
+                    Answer::Passed
+                }
+            })
+            .await;
+            let error = client.fill_from(&store).await.expect_err(write);
+            let error = format!("{error:#}");
+            assert!(error.contains(said), "{write}: {error}");
+            let came = came.load(Ordering::Relaxed);
+            assert_eq!(came, sent, "{write}: {error}");
+        }
+    }
+    rig.passes(&["vector-fill"]);
+    rig.done().await;
+}
+
+/// A swap meets the next index of another swap, still being built: the one that answers stays.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_swap_leaves_both_indexes_while_the_next_is_being_built() {
+    let rig = Rig::new("building").await;
+    rig.passes(&["vector-fill"]);
+    let next = "DEFINE INDEX chunk_embedding_g1 ON chunk FIELDS embedding
+                  HNSW DIMENSION 16 DIST COSINE TYPE F32 EFC 64 M 16 CONCURRENTLY;";
+    rig.surreal.run(next).await.unwrap();
+    rig.until_build("chunk", "chunk_embedding_g1", "ready")
+        .await;
+    // The server builds these few rows too fast to be met at it.
+    let building = behind(&rig, |sql, _| {
+        if sql.starts_with("INFO FOR INDEX `chunk_embedding_g1`") {
+            Answer::Indexing
+        } else {
+            Answer::Passed
+        }
+    })
+    .await;
+    let both = ["chunk_content_ft", "chunk_embedding", "chunk_embedding_g1"];
+    for (client, left) in [(&building, &both[..]), (&rig.surreal, &[both[0], both[2]])] {
+        let swaps = client.swap_if_changed().await.unwrap();
+        assert!(!swaps.iter().any(drudge::store::Swap::failed), "{swaps:?}");
+        assert_eq!(rig.ready_indexes("chunk").await, left);
+    }
     rig.done().await;
 }
 
@@ -1074,7 +1276,7 @@ async fn two_empty_sides_are_not_measured() {
         )
         .await
         .unwrap();
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     let check = rig.drudge(&["vector-check"]);
     assert!(!check.ok && check.text.contains("못 잼"), "{}", check.text);
     rig.done().await;
@@ -1120,7 +1322,7 @@ async fn the_first_graph_writers_pay_at_most_one_resend_each() {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn vector_check_after_the_cutover_judges_surreal_by_itself() {
     let rig = Rig::new("after").await;
-    assert!(rig.drudge(&["vector-fill"]).ok);
+    rig.passes(&["vector-fill"]);
     rig.engine_writes_note("/w/new.md").await;
     for (what, hurt, heal) in [
         (
@@ -1149,10 +1351,19 @@ async fn vector_check_after_the_cutover_judges_surreal_by_itself() {
         rig.surreal.run(hurt).await.expect(what);
         let check = rig.drudge(&["vector-check"]);
         assert!(!check.ok && check.text.contains(what), "{}", check.text);
-        assert!(!check.text.contains("못 잼"), "measured, and wrong");
+        assert!(!check.text.contains("못 잼"), "wrong: {}", check.text);
         rig.surreal.run(heal).await.expect(what);
-        assert!(rig.drudge(&["vector-check"]).ok, "healed: {what}");
+        rig.passes(&["vector-check"]);
     }
+
+    let gone = "REMOVE INDEX chunk_content_ft ON chunk;";
+    rig.surreal.run(gone).await.unwrap();
+    let check = rig.fails(&["vector-check"]).text;
+    for said in ["전환 뒤", "| 맞음", "chunk: FULLTEXT 인덱스 없음"] {
+        assert!(check.contains(said), "{said}\n{check}");
+    }
+    rig.surreal.swap_if_changed().await.unwrap();
+    rig.passes(&["vector-check"]);
 
     let down = rig.drudge_at("http://127.0.0.1:9", &["vector-check"]);
     assert!(!down.ok && down.text.contains("못 잼"), "{}", down.text);

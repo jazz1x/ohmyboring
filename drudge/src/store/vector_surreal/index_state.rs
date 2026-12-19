@@ -108,7 +108,7 @@ impl SurrealClient {
                 }
                 Build::Dead(at) => {
                     eprintln!("[vector] {table}: 짓다 죽은 인덱스 {index} 를 지움 ({at})");
-                    self.run(&format!("REMOVE INDEX IF EXISTS {q_index} ON {q_table};"))
+                    self.run_retrying(&format!("REMOVE INDEX IF EXISTS {q_index} ON {q_table};"))
                         .await?;
                 }
             }

@@ -1925,13 +1925,12 @@ impl SurrealClient {
     }
 
     async fn define_database(&self) -> Result<()> {
-        self.run(&format!(
+        self.run_retrying(&format!(
             "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
             ns = self.settings.namespace.as_str(),
             db = self.settings.database.as_str()
         ))
         .await
-        .map(drop)
     }
 
     /// Names of the per-project chunk tables the database has now.
@@ -2077,7 +2076,7 @@ impl SurrealClient {
         if self.settle("chunk", FULLTEXT).await? {
             return Ok(false);
         }
-        self.run(TEXT_ANALYZER_DDL).await?;
+        self.run_retrying(TEXT_ANALYZER_DDL).await?;
         self.define_when_reclaimed("chunk", &format!("{TEXT_INDEX_DDL} CONCURRENTLY;"))
             .await
             .context("전문검색 인덱스 정의 실패")?;
@@ -2241,8 +2240,8 @@ impl SurrealClient {
     async fn define_when_reclaimed(&self, table: &str, define: &str) -> Result<()> {
         let polls = INDEX_BUILD_WAIT.as_millis() / INDEX_BUILD_POLL.as_millis();
         for _ in 0..polls {
-            match self.run(define).await {
-                Ok(_) => return Ok(()),
+            match self.run_retrying(define).await {
+                Ok(()) => return Ok(()),
                 Err(e) if matches!(e.downcast_ref::<Refusal>(), Some(Refusal::Reclaiming(_))) => {
                     tokio::time::sleep(INDEX_BUILD_POLL).await;
                 }
@@ -2257,7 +2256,7 @@ impl SurrealClient {
 
     async fn upsert_rows(&self, table: &str, literals: &[String]) -> Result<()> {
         for batch in literals.chunks(FILL_BATCH) {
-            self.run(&format!(
+            self.run_retrying(&format!(
                 "FOR $r IN [{}] {{ UPSERT type::record('{table}', $r.cid) CONTENT $r; }};",
                 batch.join(",")
             ))
@@ -2268,7 +2267,7 @@ impl SurrealClient {
 
     pub(super) async fn delete_rows(&self, table: &str, keys: &[String]) -> Result<()> {
         for batch in keys.chunks(FILL_BATCH) {
-            self.run(&format!(
+            self.run_retrying(&format!(
                 "FOR $k IN {} {{ DELETE type::record('{table}', $k); }};",
                 texts(batch)
             ))
@@ -2566,6 +2565,8 @@ impl SurrealClient {
         for table in wanted {
             let define = chunk_ddl(table, dim);
             if !have.iter().any(|t| t == table) {
+                // Removed first, for the second time these run (`run_retrying`).
+                ddl.push(format!("REMOVE TABLE IF EXISTS {};", quote_ident(table)));
                 ddl.push(define);
                 continue;
             }
@@ -2629,7 +2630,7 @@ impl SurrealClient {
             .chunk_tables_to_write_over(&project_tables, dim)
             .await?;
         self.begin_wipe(&marked_tables(), wipe).await?;
-        self.run(&format!(
+        self.run_retrying(&format!(
             "REMOVE TABLE IF EXISTS node;
              {NODE_DDL}
              REMOVE TABLE IF EXISTS edge;
@@ -2653,7 +2654,8 @@ impl SurrealClient {
              DEFINE INDEX claim_embedding ON claim FIELDS embedding
                  HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
         ))
-        .await?;
+        .await
+        .context("vector-fill: 표·인덱스 다시 만들기 실패")?;
 
         let mut document_keys = Vec::new();
         let mut after = String::new();
@@ -2832,7 +2834,7 @@ impl SurrealClient {
             "vector-fill: 검색 인덱스가 ready 가 아님 — 실패로 둠, 다시 돌리면 새로 지음. {}",
             faults.join(" | ")
         );
-        self.run(FILL_DONE).await?;
+        self.run_retrying(FILL_DONE).await?;
 
         Ok(tables(
             TableKeys {

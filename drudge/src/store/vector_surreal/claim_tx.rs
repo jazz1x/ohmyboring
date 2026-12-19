@@ -994,6 +994,20 @@ impl SurrealClient {
         Ok(rows.into_iter().map(|r| (r.subject, r.predicate)).collect())
     }
 
+    /// `run`, sent again whole on a conflict: `RocksDB` refuses a lone writer too (`Resource
+    /// busy`, a fill's table definitions). The statements before the refused one have committed,
+    /// so `sql` must come out the same when it runs twice.
+    pub(super) async fn run_retrying(&self, sql: &str) -> Result<()> {
+        self.retrying(TxPlace::Doc, || async {
+            match self.run(sql).await {
+                Ok(_) => Ok(Attempt::Done(())),
+                Err(e) if is_retryable(&e.to_string()) => Ok(Attempt::Conflict(e.to_string())),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
     /// One write transaction made of `sql` alone, sent again on a conflict. Public for tests that
     /// write rows of their own: `RocksDB` can refuse even a lone writer, and `run` sends once.
     ///
