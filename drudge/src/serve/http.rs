@@ -772,7 +772,7 @@ pub(crate) async fn handle_graph(
 ) -> Result<Json<GraphResp>, AppError> {
     let started = Instant::now();
     let store = s.store.as_ref().ok_or_else(vector_disabled)?; // graph is pgvector-only
-    let out = graph::query(store, &s.llm, &req.query).await?;
+    let out = graph::query(store, &*s.llm, s.wiki_dir().as_deref(), &req.query).await?;
     let hit = if out.hit.is_empty() {
         vec![]
     } else {
@@ -787,10 +787,14 @@ pub(crate) async fn handle_graph(
         out.hit.chars().take(200).collect(),
         started.elapsed(),
     );
+    let linked_truncated = out.linked_truncated();
     Ok(Json(GraphResp {
         hit: out.hit,
         graph_neighbors: out.graph_neighbors,
         semantic_neighbors: out.semantic_neighbors,
+        linked: out.linked,
+        linked_total: out.linked_total,
+        linked_truncated,
     }))
 }
 

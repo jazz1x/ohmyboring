@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Added
 
+- **`neighbors` 가 번호로 부른 노트에서 출발하고, 이어진 노트를 함께 답한다 (C-ONTO1-O2b)** — 질문에 `wiki-NNNN`(자릿수 표기는 `recall` 과 같은 규칙)이 있고 그 노트가 저장소에 있으면 벡터 첫 결과 대신 그 노트를 기준으로 답하며 임베딩을 부르지 않는다(번호가 없거나 노트가 없으면 전과 같이 벡터 첫 결과). 응답에 `linked`(그 노트가 부른 노트·그 노트를 부른 노트·`supersedes` 양쪽, 각 `{path, title, relation, direction, kind, decision, handoff}`)·`linked_total`·`linked_truncated` 칸이 늘었고 최대 40개에서 자르되 전체 수를 함께 답한다. 기존 칸(`hit`·`graph_neighbors`·`semantic_neighbors`)의 값과 뜻은 그대로. MCP·HTTP `/graph`·CLI `graph` 가 같은 `graph::query` 를 쓴다. `recall`·`ask`·훅이 건네는 기록은 바꾸지 않았다. Postgres·Surreal 같은 답. 문서가 이미 없는데 간선만 남은 노트(삭제 도중 죽은 경우)는 보이지도 `linked_total` 에 세지도 않는다. 같은 짝이 `mentions` 와 `supersedes` 둘 다면 종류마다 한 줄씩 나온다.
 - **노트 본문이 번호(`wiki-` + 11자리)로 부른 다른 노트를 `mentions` 간선으로 잇는다 (C-ONTO1-O2)** — 저장할 때(`ingest` 변경 경로)와 내용이 같은 노트를 다시 읽을 때(`sync`·스케줄러의 같은 경로) 쓴다. 자기 자신·없는 번호·11자리가 아닌 번호는 빼고, 코드 블록 안의 번호는 센다(11-22 정의 그대로). 머리말 안의 번호도 뺀다 — 다만 머리말을 닫는 `---` 줄이 없는 파일은 머리말로 읽히지 않아 전체가 본문이라 그 안의 번호도 센다. 본문에서 번호가 빠지면 간선도 빠지고, 뒤늦게 생긴 노트는 다음 다시 읽기에서 이어진다. 모델·임베딩 호출 없음, Postgres·Surreal 같은 답. `supersedes` 와 같은 짝이어도 간선은 종류별로 따로라 서로를 건드리지 않는다. 되돌리기는 `drudge mentions-clear [--apply]`(그 종류만 지움, 기본은 세기만). 공유 노드를 세는 읽는 쪽(`related_docs`·`related_doc_content`, 곧 `ask` 의 그래프 이웃 기록과 `relates_to` 투영, 그리고 그 투영의 다시 쓸 노트를 고르는 두 질의)은 종류를 안 가리고 세던 것을 `mentions` 만 양쪽에서 빼서 이 변경 전과 답이 같다(본문에 부르고 `supersedes` 로도 건 노트가 한 노드를 두 번으로 세어 이웃을 만드는 일이 없다). 번호로 부른 관계는 `mentions` 로만 남는다.
 
 ### Removed

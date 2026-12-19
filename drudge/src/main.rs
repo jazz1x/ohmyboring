@@ -1209,7 +1209,16 @@ async fn main() -> Result<()> {
         Cmd::Graph { query } => {
             let store = store.as_ref().context(VEC_OFF)?;
             let ol = llm::Llm::from_config(&cfg);
-            graph::run(store, &ol, &query).await?;
+            graph::run(
+                store,
+                &ol,
+                Some(std::path::Path::new(&vault_wiki_dir(
+                    config::env_set("BORING_VAULT_DIR").as_deref(),
+                    config::env_set("HOME").as_deref(),
+                )?)),
+                &query,
+            )
+            .await?;
         }
         Cmd::Sync => {
             let store = store.as_ref().context(VEC_OFF)?;
