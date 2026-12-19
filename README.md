@@ -89,13 +89,13 @@ make doctor     # stack, hooks/MCP, worker/queue and latest ingest in one view
 
 ## Storage: pgvector or SurrealDB
 
-- **pgvector is the source of truth** and the default (`vector.backend` = `pgvector`).
-- **To switch to SurrealDB**, start it with `docker compose --profile surreal up -d boring-surreal`, set `vector.backend` to `surreal`, and fill it once before the engine runs on it:
-  1. Stop the engine: `docker compose stop boring-drudge`. What an engine on `surreal` writes during a fill may be overwritten; the fill then ends as a failure, but the write is not brought back.
+- **pgvector is the default and the source of truth** (`vector.backend` = `pgvector`) until you switch. Both need `BORING_VECTOR=on`; the steps below fail without it.
+- **To switch to SurrealDB**, rebuild the engine image (`docker compose build boring-drudge`; an older one has no `--discard-surreal-writes`), start SurrealDB with `docker compose --profile surreal up -d boring-surreal`, set `vector.backend` to `surreal`, and fill it once before the engine runs on it:
+  1. Stop the engine: `docker compose stop boring-drudge`. What an engine on `surreal` writes during a fill may be lost, and the fill does not always notice: changing a claim or a note that has not been copied yet is answered as a success, writes nothing, and the fill ends well.
   2. Fill: `docker compose run --rm boring-drudge drudge vector-fill`.
   3. Start the engine: `docker compose up -d boring-drudge`. From here on notes, chunks, claims and graph edges are written only to SurrealDB, not to pgvector.
 - **After the engine has run on `surreal` even once, the next `vector-fill` refuses**, also when nobody wrote a note: the sync at startup rewrites edges. That is expected, and nothing is emptied. To fill again anyway: stop the engine, run `make backup-surreal`, run step 2 with `--discard-surreal-writes` added, start the engine. Notes that have a file in the vault come back with the next sync; what was written only to SurrealDB (your `used`/`contested` verdicts, for one) stays only in that backup.
-- **The source of truth has not moved.** SurrealDB is still the copy; switching the original to SurrealDB has not happened yet.
+- **The fill is a copy; step 3 is the switch.** Up to step 2 pgvector is the original. From step 3 on SurrealDB is, and pgvector stays as it was at the fill.
 - The SurrealDB query candidate list `ef` defaults to **2000**.
 
 ---

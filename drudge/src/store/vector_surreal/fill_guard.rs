@@ -12,22 +12,22 @@
 //! A new kind of engine write must leave one of these: `every_graph_write_of_the_engine_is_marked`
 //! (tests/vector_fill_guard.rs) lists the graph ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::{
-    CidStale, ClaimStales, Count, KEY_PAGE, SurrealClient, first_statement, pg_chunk_keys,
-    pg_claim_row_keys, pg_graph_keys, stale_entries,
+    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, KEY_PAGE, ProjectTable,
+    SurrealClient, first_statement, pg_chunk_keys, pg_claim_row_keys, pg_graph_keys, stale_entries,
 };
 use crate::store::Store;
 
 /// `vector_meta:fill` while `fill_from` runs; the transaction that starts emptying the store sets
 /// it, so a fill that died leaves it behind, and one refused or killed before that leaves nothing.
 /// `FILL_DONE` is the fill's last statement.
-pub(super) const FILL_RUNNING: &str = "UPSERT vector_meta:fill SET state = 'running';";
+const FILL_RUNNING: &str = "UPSERT vector_meta:fill SET state = 'running';";
 pub(super) const FILL_DONE: &str = "UPSERT vector_meta:fill SET state = 'done';";
 
 /// What a wipe does about engine marks that `wipe_loss` did not see yet.
@@ -57,6 +57,21 @@ fn refuse_if_written() -> String {
         count("claim_row", "via = 'surreal'"),
         count("claim_gone", "true"),
         count("vector_meta", "dirty != NONE"),
+    )
+}
+
+/// Empties the four tables that carry the marks and sets `running`: the body of `begin_wipe`.
+pub(super) fn marked_tables() -> String {
+    format!(
+        "REMOVE TABLE IF EXISTS vector_meta;
+         DEFINE TABLE vector_meta SCHEMALESS;
+         {FILL_RUNNING}
+         REMOVE TABLE IF EXISTS document;
+         {DOCUMENT_DDL}
+         REMOVE TABLE IF EXISTS claim_row;
+         {CLAIM_ROW_DDL}
+         REMOVE TABLE IF EXISTS claim_gone;
+         DEFINE TABLE claim_gone SCHEMALESS;"
     )
 }
 
@@ -161,6 +176,31 @@ pub struct SelfCheck {
     pub chunks_without_document: Vec<String>,
     /// Rows of a `chunk_p_*` table that the global `chunk` table lacks.
     pub project_chunks_off: Vec<String>,
+    /// The other way round: a search in that project does not find these.
+    pub short: Vec<ShortTable>,
+}
+
+/// A project table that lacks rows `chunk` has for its project. A project without a table is not
+/// one: its searches read `chunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortTable {
+    pub table: String,
+    /// Chunks of the project.
+    pub chunks: usize,
+    pub missing: Vec<String>,
+}
+
+impl ShortTable {
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!("{} {}/{}", self.table, self.missing.len(), self.chunks)
+    }
+
+    fn seen_twice(mut self, again: &[Self]) -> Option<Self> {
+        let now = again.iter().find(|s| s.table == self.table)?;
+        self.missing.retain(|k| now.missing.contains(k));
+        (!self.missing.is_empty()).then_some(self)
+    }
 }
 
 impl SelfCheck {
@@ -178,7 +218,8 @@ impl SelfCheck {
     fn has_broken(&self) -> bool {
         !(self.claims_off.is_empty()
             && self.chunks_without_document.is_empty()
-            && self.project_chunks_off.is_empty())
+            && self.project_chunks_off.is_empty()
+            && self.short.is_empty())
     }
 
     /// Keep only what `again` also reports: the tables are read one after the other while the
@@ -189,6 +230,10 @@ impl SelfCheck {
             .retain(|k| again.chunks_without_document.contains(k));
         self.project_chunks_off
             .retain(|k| again.project_chunks_off.contains(k));
+        let short = std::mem::take(&mut self.short);
+        self.short = (short.into_iter())
+            .filter_map(|s| s.seen_twice(&again.short))
+            .collect();
         self
     }
 
@@ -204,9 +249,16 @@ impl SelfCheck {
         } else {
             "맞음"
         };
+        let short = if self.short.is_empty() {
+            "0".to_owned()
+        } else {
+            let lines: Vec<String> = self.short.iter().map(ShortTable::line).collect();
+            lines.join(", ")
+        };
         format!(
             "전환 뒤 — pg 는 더 안 쓰이므로 대조하지 않고 Surreal 안에서 봄: document {} · chunk {} · \
-             claim_row {} | claim(open) 어긋남 {} · chunk 의 문서 없음 {} · 프로젝트 표의 chunk 없음 {} | {verdict}",
+             claim_row {} | claim(open) 어긋남 {} · chunk 의 문서 없음 {} · 프로젝트 표의 chunk 없음 {} · \
+             프로젝트 표에 빠진 chunk {short} | {verdict}",
             self.documents,
             self.chunks,
             self.claim_rows,
@@ -221,6 +273,7 @@ impl SelfCheck {
 struct ChunkNote {
     cid: String,
     source_path: String,
+    project: String,
 }
 
 /// Keys of `have` that `known` lacks.
@@ -228,6 +281,27 @@ fn lacking(have: &[String], known: &HashSet<&String>) -> Vec<String> {
     have.iter()
         .filter(|k| !known.contains(k))
         .cloned()
+        .collect()
+}
+
+fn short_tables(notes: &[ChunkNote], held: &BTreeMap<String, Vec<String>>) -> Vec<ShortTable> {
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for note in notes {
+        if let Ok(table) = ProjectTable::parse(&note.project) {
+            let keys = wanted.entry(table.name().to_owned()).or_default();
+            keys.push(note.cid.clone());
+        }
+    }
+    held.iter()
+        .filter_map(|(table, keys)| {
+            let chunks = wanted.get(table)?;
+            let missing = lacking(chunks, &keys.iter().collect());
+            (!missing.is_empty()).then(|| ShortTable {
+                table: table.clone(),
+                chunks: chunks.len(),
+                missing,
+            })
+        })
         .collect()
 }
 
@@ -358,24 +432,19 @@ impl SurrealClient {
     async fn self_check_once(&self) -> Result<SelfCheck> {
         let documents = self.table_keys("document").await?;
         let claim_rows = self.table_keys("claim_row").await?;
-        let notes: HashMap<String, String> = self
-            .paged::<ChunkNote>("SELECT cid, source_path FROM chunk")
-            .await?
-            .into_iter()
-            .map(|c| (c.cid, c.source_path))
-            .collect();
+        let notes = self.chunk_notes().await?;
         let known: HashSet<&String> = documents.iter().collect();
         let chunks_without_document = notes
             .iter()
-            .filter(|(_, path)| !known.contains(path))
-            .map(|(cid, _)| cid.clone())
+            .filter(|c| !known.contains(&c.source_path))
+            .map(|c| c.cid.clone())
             .collect();
-        let in_chunk: HashSet<&String> = notes.keys().collect();
-        let mut project_chunks_off = Vec::new();
-        for table in self.project_tables().await? {
-            let keys = self.table_keys(&super::quote_ident(&table)).await?;
-            project_chunks_off.extend(lacking(&keys, &in_chunk));
-        }
+        let in_chunk: HashSet<&String> = notes.iter().map(|c| &c.cid).collect();
+        let held = self.project_rows().await?;
+        let project_chunks_off = held
+            .values()
+            .flat_map(|keys| lacking(keys, &in_chunk))
+            .collect();
         let searched = stale_entries(&self.surreal_claim_stales().await?);
         let open: ClaimStales = self
             .paged::<CidStale>(
@@ -397,7 +466,35 @@ impl SurrealClient {
             claims_off,
             chunks_without_document,
             project_chunks_off,
+            short: short_tables(&notes, &held),
         })
+    }
+
+    async fn chunk_notes(&self) -> Result<Vec<ChunkNote>> {
+        self.paged("SELECT cid, source_path, project FROM chunk")
+            .await
+    }
+
+    /// Keys of each project table, by table name.
+    async fn project_rows(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut held = BTreeMap::new();
+        for table in self.project_tables().await? {
+            let keys = self.table_keys(&super::quote_ident(&table)).await?;
+            held.insert(table, keys);
+        }
+        Ok(held)
+    }
+
+    /// `SelfCheck::short` for a store the engine has not written: pg has no project tables, so
+    /// comparing with it does not see them.
+    ///
+    /// # Errors
+    /// A read failed.
+    pub async fn short_project_tables(&self) -> Result<Vec<ShortTable>> {
+        Ok(short_tables(
+            &self.chunk_notes().await?,
+            &self.project_rows().await?,
+        ))
     }
 
     /// Every row of a `SELECT` without its own `LIMIT`, a page at a time like `table_keys`.
@@ -418,14 +515,15 @@ impl SurrealClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineMarks, SelfCheck, SurrealClient, Wipe, WipeLoss};
+    use super::{EngineMarks, SelfCheck, SurrealClient, Wipe, WipeLoss, marked_tables};
     use crate::store::GraphOp;
 
-    /// The wipe is held open after its look at the marks; a verdict commits in that moment.
+    /// The wipe is held open after its look at the marks and its deletes; an owner's verdict, a
+    /// claim's speaker, a note's sha commits in that moment.
     #[tokio::test]
     #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
     #[allow(clippy::expect_used)]
-    async fn a_verdict_committed_inside_the_wipe_calls_it_off() {
+    async fn a_write_committed_inside_the_wipe_calls_it_off() {
         let name = format!("wipe_open_{}", std::process::id());
         let url = std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL");
         let config: crate::config::SurrealConfig = serde_json::from_value(
@@ -436,21 +534,40 @@ mod tests {
         let client = SurrealClient::new(settings).expect("client");
         client.define_database().await.expect("database");
         let verdict = |judge| GraphOp::edge("session:s", "doc:/w/a.md", "used", Some(judge));
-        client.graph_write(&[verdict("inferred")]).await.expect("a");
-        let unmark = "DELETE vector_meta;";
-        client.run(unmark).await.expect("as a fill leaves it");
+        for (what, kept) in [
+            ("verdict", "SELECT VALUE judge FROM edge;"),
+            ("owner", "SELECT VALUE said_by FROM claim_row;"),
+            ("sha2", "SELECT VALUE sha FROM document;"),
+        ] {
+            client.run(&marked_tables()).await.expect("tables");
+            client.graph_write(&[verdict("inferred")]).await.expect("a");
+            let as_a_fill_leaves_it = "DELETE vector_meta;
+                 UPSERT claim_row:c SET cid = 'c', subject = 's', predicate = 'p', value = 'v',
+                   source_path = '/w/a.md', valid_from_us = 1, kind = 'fact',
+                   confidence = 'certain', era = 'unanchored';
+                 UPSERT document:d SET cid = 'd', source_path = '/w/a.md', origin = 'personal',
+                   project = 'p', kind = 'note', tags = [], sha = 'sha1', extracted_sha = '',
+                   updated_us = 1, author = 'agent';";
+            client.run(as_a_fill_leaves_it).await.expect("rows");
 
-        let wiper = client.clone();
-        let wiping =
-            tokio::spawn(async move { wiper.begin_wipe("SLEEP 1500ms;", Wipe::Unwritten).await });
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        client.graph_write(&[verdict("owner")]).await.expect("took");
-        assert!(!wiping.is_finished(), "the verdict landed inside the wipe");
-        let said = wiping.await.expect("join").expect_err("called off");
-        assert!(said.to_string().contains("비우기 전에 엔진이"), "{said:#}");
-        let judges = "SELECT VALUE judge FROM edge;";
-        let left = client.run(judges).await.expect("read");
-        assert_eq!(left[0], serde_json::json!(["owner"]));
+            let wiper = client.clone();
+            let held = format!("{} SLEEP 1500ms;", marked_tables());
+            let wiping =
+                tokio::spawn(async move { wiper.begin_wipe(&held, Wipe::Unwritten).await });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let wrote = match what {
+                "owner" => client.claim_said_by("s", "p", "/w/a.md", Some(what)).await,
+                "sha2" => client.set_doc_sha("/w/a.md", what).await,
+                _ => client.graph_write(&[verdict("owner")]).await,
+            };
+            wrote.expect(what);
+            assert!(!wiping.is_finished(), "{what} landed inside the wipe");
+            let said = wiping.await.expect("join").expect_err(what);
+            assert!(said.to_string().contains("비우기 전에 엔진이"), "{said:#}");
+            let left = client.run(kept).await.expect("read");
+            let value = if what == "verdict" { "owner" } else { what };
+            assert_eq!(left[0], serde_json::json!([value]), "{what}");
+        }
         let drop = format!("REMOVE NAMESPACE {name};");
         client.run(&drop).await.expect("drop");
     }

@@ -89,13 +89,13 @@ make doctor     # 스택·훅/MCP·워커/큐·최근 적재를 한 화면에
 
 ## 저장소: pgvector 또는 SurrealDB
 
-- **원본은 pgvector 입니다.** 기본값도 pgvector 입니다(`vector.backend` = `pgvector`).
-- **SurrealDB 로 바꾸려면** `docker compose --profile surreal up -d boring-surreal` 로 띄우고 `vector.backend` 를 `surreal` 로 바꾼 뒤, 엔진이 그 위에서 돌기 전에 한 번 채웁니다.
-  1. 엔진을 멈춥니다: `docker compose stop boring-drudge`. 채우는 동안 `surreal` 로 도는 엔진이 쓴 것은 덮일 수 있습니다. 그때 채우기는 실패로 끝나지만 덮인 기록을 되살리지는 못합니다.
+- **바꾸기 전까지 기본값이자 원본은 pgvector 입니다**(`vector.backend` = `pgvector`). 둘 다 `BORING_VECTOR=on` 이 필요하고, 없으면 아래 단계는 실패합니다.
+- **SurrealDB 로 바꾸려면** 엔진 이미지를 새로 짓고(`docker compose build boring-drudge`. 옛 이미지에는 `--discard-surreal-writes` 가 없습니다), `docker compose --profile surreal up -d boring-surreal` 로 SurrealDB 를 띄우고, `vector.backend` 를 `surreal` 로 바꾼 뒤, 엔진이 그 위에서 돌기 전에 한 번 채웁니다.
+  1. 엔진을 멈춥니다: `docker compose stop boring-drudge`. 채우는 동안 `surreal` 로 도는 엔진이 쓴 것은 사라질 수 있고, 채우기가 늘 알아채지는 못합니다. 아직 복사되지 않은 claim 이나 노트를 고치면 성공이라고 답하면서 아무것도 쓰이지 않고, 채우기도 성공으로 끝납니다.
   2. 채웁니다: `docker compose run --rm boring-drudge drudge vector-fill`.
   3. 엔진을 띄웁니다: `docker compose up -d boring-drudge`. 이때부터 노트·청크·claim·그래프 간선은 SurrealDB 에만 쓰이고 pgvector 에는 쓰이지 않습니다.
 - **엔진이 `surreal` 로 한 번이라도 돌고 나면 다음 `vector-fill` 은 거절합니다.** 노트를 쓴 사람이 없어도 그렇습니다. 시작할 때 도는 sync 가 간선을 다시 쓰기 때문입니다. 정상이고, 아무것도 지우지 않습니다. 그래도 다시 채우려면 엔진을 멈추고, `make backup-surreal` 로 떠 두고, 2번에 `--discard-surreal-writes` 를 붙여 돌린 뒤 엔진을 띄웁니다. 볼트에 파일이 있는 노트는 다음 sync 때 돌아오지만, SurrealDB 에만 쓴 것(`used`·`contested` 판정 등)은 그 백업에만 남습니다.
-- **원본은 아직 옮기지 않았습니다.** SurrealDB 는 여전히 사본이고, 원본을 SurrealDB 로 바꾸는 일은 아직 하지 않았습니다.
+- **채우기는 복사이고, 바뀌는 때는 3번입니다.** 2번까지는 pgvector 가 원본입니다. 3번부터는 SurrealDB 가 원본이고, pgvector 는 채울 때의 모습 그대로 남습니다.
 - SurrealDB 검색 후보 수 `ef` 의 기본값은 **2000** 입니다.
 
 ---

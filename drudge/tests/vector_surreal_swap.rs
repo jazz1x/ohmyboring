@@ -50,6 +50,11 @@ async fn fixture(namespace: &str) -> Fixture {
     db.batch_execute("DELETE FROM claim; DELETE FROM document;")
         .await
         .unwrap();
+    // A fill keeps the indexes it finds, the generation an earlier run left included.
+    client
+        .run(&format!("REMOVE NAMESPACE IF EXISTS {namespace};"))
+        .await
+        .expect("a fresh namespace");
     client.fill_from(&pg).await.expect("fill of an empty pg");
     Fixture {
         store: pg.with_vector_route(VectorRoute::Surreal(client.clone())),
@@ -188,6 +193,44 @@ async fn changed_rows_swap_in_a_new_index_and_answers_stay() {
         panic!("second swap");
     };
     assert_eq!(new, "chunk_embedding_g2");
+}
+
+/// The old index outlived its swap (its removal failed, or the server died before it): both answer,
+/// so the next run drops the older and swaps on from the newer.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn two_indexes_left_by_a_swap_are_settled_by_the_next() {
+    let f = fixture("sw_two").await;
+    f.note("/v/a.md", "oh-my-boring", 1).await;
+    f.client
+        .run(&format!(
+            "DEFINE INDEX chunk_embedding_g1 ON chunk FIELDS embedding
+               HNSW DIMENSION {DIM} DIST COSINE TYPE F32 EFC 64 M 16;"
+        ))
+        .await
+        .expect("the newer index");
+    let searching = async {
+        let mut asked = 0;
+        for _ in 0..40 {
+            let hits = f.store.vector_search(&vec_at(1), 1).await.expect("search");
+            assert_eq!(hits.first().map(|h| h.id.as_str()), Some("/v/a.md#0"));
+            asked += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        asked
+    };
+    let (swaps, asked) = tokio::join!(f.swap(), searching);
+    let Swap::Swapped { old, new, .. } = of(&swaps, "chunk") else {
+        panic!("chunk must swap: {swaps:?}");
+    };
+    assert_eq!(
+        (old.as_str(), new.as_str()),
+        ("chunk_embedding_g1", "chunk_embedding_g2")
+    );
+    assert!(!swaps.iter().any(Swap::failed) && asked == 40);
+    let left = f.indexes("chunk").await;
+    let left: Vec<&String> = left.iter().filter(|n| n.contains("embedding")).collect();
+    assert_eq!(left, ["chunk_embedding_g2"]);
 }
 
 #[tokio::test]

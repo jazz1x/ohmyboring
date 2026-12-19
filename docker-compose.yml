@@ -51,6 +51,12 @@ services:
     # 512 MiB / 5g = copy measured twice, not yet live.
     environment:
       SURREAL_ROCKSDB_BLOCK_CACHE_SIZE: "536870912"
+      # RocksDB allocates with glibc, which keeps freed memory in up to 8 arenas per core. Without
+      # these three a second fill of 20,000 chunks at 2 GiB was OOM-killed 2 of 2 times with one set
+      # of data and 0 of 2 with another.
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_MMAP_THRESHOLD_: "131072"
+      MALLOC_TRIM_THRESHOLD_: "131072"
       # 16 GiB in bytes. The server's default is 4 GiB and a `make backup-surreal` dump of 28k notes
       # is 4.9 GB, so a restore was refused with `length limit exceeded`. restore-surreal.sh reads
       # this value off the container, plain bytes only.
