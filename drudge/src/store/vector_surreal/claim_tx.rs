@@ -191,21 +191,47 @@ const SLOTS_UNCHANGED: &str = "IF array::len(array::complement($slots, $planned)
 const BUMP_GUARDS: &str =
     "FOR $g IN $guards { UPSERT type::record('claim_slot', $g) SET n = (n ?? 0) + 1; };";
 
-/// A condition true of the `claim_row` rows in these `(subject, predicate)` slots, each slot once.
+/// How many slots one condition names. The server's parser stops an expression nested deeper than
+/// its limit (`Exceeded expression recursion depth limit`), and a chain of `OR` is as deep as it is
+/// long: 116 slots parsed and 118 did not.
+const SLOTS_PER_READ: usize = 24;
+
+/// Conditions true of the `claim_row` rows in these `(subject, predicate)` slots, each slot once,
+/// `SLOTS_PER_READ` slots to a condition: a read over all the slots is the union of one read per
+/// condition (`union_of`), however many slots there are. No slot is one condition, `false`.
 ///
-/// It stands where `[subject, predicate] INSIDE $slots` stood: that form is a table scan on
+/// They stand where `[subject, predicate] INSIDE $slots` stood: that form is a table scan on
 /// v3.3.5 (`pre_decode_filter: no (unsupported predicate)`, 166,802 rows with their embeddings,
-/// 9.3 seconds); this one is read off the `claim_row_slot` index. No slot is `false`.
-fn slot_filter<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+/// 9.3 seconds); these are read off the `claim_row_slot` index.
+fn slot_filters<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     let set: std::collections::BTreeSet<(&str, &str)> = pairs.into_iter().collect();
     if set.is_empty() {
-        return "false".to_owned();
+        return vec!["false".to_owned()];
     }
     let each: Vec<String> = set
         .into_iter()
         .map(|(s, p)| format!("(subject = {} AND predicate = {})", text(s), text(p)))
         .collect();
-    each.join(" OR ")
+    each.chunks(SLOTS_PER_READ)
+        .map(|group| group.join(" OR "))
+        .collect()
+}
+
+/// The reads `read` makes, one per condition, as one expression for the rows of all of them: the
+/// read itself when there is one condition, else a flat list of them (not nested, so as deep as
+/// one read however many conditions). Each read sees the transaction's own writes, so the union is
+/// the read the long condition would have made.
+fn union_of(filters: &[String], read: impl Fn(&str) -> String) -> String {
+    match filters {
+        [one] => read(one),
+        many => format!(
+            "array::flatten([{}])",
+            many.iter()
+                .map(|f| format!("({})", read(f)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// The notes that hold a row in the slots `filter` names, which of them (or of the notes that
@@ -213,70 +239,76 @@ fn slot_filter<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Strin
 /// rows. A `supersedes` edge retires its older note when its newer note exists and either the
 /// newer note is owner-written or the older one is not. Documents are read by record key (the
 /// key is the note's path), not by a scan of the table.
-fn retired_lets(filter: &str) -> String {
-    retired_parts(filter)
+fn retired_lets(filters: &[String]) -> String {
+    retired_parts(filters)
         .iter()
         .map(LetPart::statement)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// One `LET $var = <select>;` of a transaction: kept as parts so that the plan test can take each
-/// select to the server's EXPLAIN with the same text the transaction sends.
+/// One `LET $var = <selects>;` of a transaction: kept as parts so that the plan test can take each
+/// select to the server's EXPLAIN with the same text the transaction sends. A part that reads
+/// slots has a select per condition (`slot_filters`), and the variable holds all their rows.
 pub(super) struct LetPart {
     var: &'static str,
-    select: String,
+    selects: Vec<String>,
     distinct: bool,
 }
 
 impl LetPart {
-    fn new(var: &'static str, select: String, distinct: bool) -> Self {
+    fn new(var: &'static str, selects: Vec<String>, distinct: bool) -> Self {
         Self {
             var,
-            select,
+            selects,
             distinct,
         }
+    }
+
+    pub(super) fn selects(&self) -> &[String] {
+        &self.selects
     }
 
     fn statement(&self) -> String {
         let Self {
             var,
-            select,
+            selects,
             distinct,
         } = self;
+        let value = union_of(selects, ToOwned::to_owned);
         if *distinct {
-            format!("LET ${var} = array::distinct({select});")
+            format!("LET ${var} = array::distinct({value});")
         } else {
-            format!("LET ${var} = {select};")
+            format!("LET ${var} = {value};")
         }
     }
 }
 
-pub(super) fn retired_parts(filter: &str) -> Vec<LetPart> {
-    let sel = |s: &str| s.replace("{filter}", filter);
+pub(super) fn retired_parts(filters: &[String]) -> Vec<LetPart> {
+    let per = |read: fn(&str) -> String| filters.iter().map(|f| read(f)).collect::<Vec<_>>();
     vec![
-        LetPart::new("paths", sel("SELECT VALUE source_path FROM claim_row WHERE ({filter})"), true),
-        LetPart::new("dsts", sel("SELECT VALUE string::concat('doc:', source_path) FROM claim_row WHERE ({filter})"), true),
-        LetPart::new("srcs", "SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts".to_owned(), true),
-        LetPart::new("src_docs", "SELECT VALUE source_path FROM array::map($srcs, |$p| type::record('document', $p)) WHERE source_path != NONE".to_owned(), false),
-        LetPart::new("owners", "SELECT VALUE source_path FROM array::map(array::union($paths, $srcs), |$p| type::record('document', $p)) WHERE author = 'owner'".to_owned(), false),
-        LetPart::new("retired", "SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners))".to_owned(), false),
+        LetPart::new("paths", per(|f| format!("SELECT VALUE source_path FROM claim_row WHERE ({f})")), true),
+        LetPart::new("dsts", per(|f| format!("SELECT VALUE string::concat('doc:', source_path) FROM claim_row WHERE ({f})")), true),
+        LetPart::new("srcs", vec!["SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts".to_owned()], true),
+        LetPart::new("src_docs", vec!["SELECT VALUE source_path FROM array::map($srcs, |$p| type::record('document', $p)) WHERE source_path != NONE".to_owned()], false),
+        LetPart::new("owners", vec!["SELECT VALUE source_path FROM array::map(array::union($paths, $srcs), |$p| type::record('document', $p)) WHERE author = 'owner'".to_owned()], false),
+        LetPart::new("retired", vec!["SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners))".to_owned()], false),
     ]
 }
 
-/// The select of `open_rows_to_claim`.
+/// The select of `open_rows_to_claim` over one condition.
 pub(super) fn open_rows_select(filter: &str) -> String {
     format!(
         "SELECT * FROM claim_row WHERE ({filter}) AND superseded_us = NONE AND embedding != NONE AND origin != NONE AND project != NONE AND (cid = $force OR !record::exists(type::record('claim', cid)))"
     )
 }
 
-/// Open rows of the slots `filter` names that are missing from `claim` are put back from
+/// Open rows of the slots `filters` name that are missing from `claim` are put back from
 /// `claim_row` with their stored embedding: pg keeps it on a sealed row, so a promoted row returns
 /// with its own floats. `$force` is the row written now, put in even if present (its embedding may
 /// be new). A `claim` row is keyed by its `cid`, so "missing" is a look at that key.
-fn open_rows_to_claim(filter: &str) -> String {
-    let select = open_rows_select(filter);
+fn open_rows_to_claim(filters: &[String]) -> String {
+    let select = union_of(filters, open_rows_select);
     format!(
         "FOR $r IN ({select}) {{
     UPSERT type::record('claim', $r.cid) CONTENT {{cid: $r.cid, subject: $r.subject, predicate: $r.predicate,
@@ -303,7 +335,7 @@ fn slot_sql(w: &ClaimWrite<'_>) -> String {
     };
     let guards = guards_let([(w.subject, w.predicate)]);
     let slots = format!("LET $slots = [[{s},{p}]];");
-    let filter = slot_filter([(w.subject, w.predicate)]);
+    let filters = slot_filters([(w.subject, w.predicate)]);
     let seal = if w.kind == "fact" {
         format!(
             "LET $mx = (SELECT VALUE valid_from_us FROM claim_row WHERE subject = {s} AND predicate = {p} AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1)[0];
@@ -339,8 +371,8 @@ fn slot_sql(w: &ClaimWrite<'_>) -> String {
          DELETE (SELECT VALUE type::record('claim', cid) FROM claim_row WHERE subject = {s} AND predicate = {p} AND superseded_us != NONE);
          {open}
          {bump}",
-        retired = retired_lets(&filter),
-        open = open_rows_to_claim(&filter),
+        retired = retired_lets(&filters),
+        open = open_rows_to_claim(&filters),
         bump = claim_dirty_bump("1"),
         value = text(w.value),
         vf = w.valid_from_us,
@@ -451,9 +483,9 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
          {open}
          {bump}
          RETURN array::len($sealed);",
-        retired = retired_lets(&slot_filter(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
+        retired = retired_lets(&slot_filters(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         unseal = unseal_groups(&groups),
-        open = open_rows_to_claim(&slot_filter(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
+        open = open_rows_to_claim(&slot_filters(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         bump = claim_dirty_bump("array::len($sealed)"),
         stale = text(SPLIT_STALE),
     )
@@ -464,21 +496,30 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
 /// `INSIDE`, a table scan).
 fn unseal_groups(groups: &[SlotGroup]) -> String {
     let side = |pairs: &[(String, String)]| {
-        slot_filter(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())))
+        slot_filters(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())))
     };
     groups
         .iter()
         .enumerate()
         .map(|(i, g)| {
             let (c, o) = (side(&g.canon), side(&g.other));
+            // The newest `valid_from_us` of each side: the newest of each condition's newest.
+            let newest = |fs: &[String]| {
+                union_of(fs, |f| format!("SELECT VALUE valid_from_us FROM claim_row WHERE ({f}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1"))
+            };
+            let unseal = |fs: &[String], lv: &str| {
+                union_of(fs, |f| format!("SELECT VALUE id FROM claim_row WHERE ({f}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = array::max({lv})"))
+            };
+            let (lc, lo) = (newest(&c), newest(&o));
+            let (uc, uo) = (unseal(&c, &format!("$lc{i}")), unseal(&o, &format!("$lo{i}")));
             format!(
-                "LET $lc{i} = SELECT VALUE valid_from_us FROM claim_row WHERE ({c}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
-                 LET $lo{i} = SELECT VALUE valid_from_us FROM claim_row WHERE ({o}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1;
+                "LET $lc{i} = {lc};
+                 LET $lo{i} = {lo};
                  IF array::len($lc{i}) > 0 {{
-                     LET $uc{i} = SELECT VALUE id FROM claim_row WHERE ({c}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lc{i}[0];
+                     LET $uc{i} = {uc};
                      UPDATE $uc{i} SET superseded_us = NONE, via = 'surreal';
                  }} ELSE IF array::len($lo{i}) > 0 {{
-                     LET $uo{i} = SELECT VALUE id FROM claim_row WHERE ({o}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = $lo{i}[0];
+                     LET $uo{i} = {uo};
                      UPDATE $uo{i} SET superseded_us = NONE, via = 'surreal';
                  }};"
             )
@@ -508,7 +549,7 @@ fn restated_sql(newer: &str, older: &str, planned: &[(String, String)]) -> Strin
          DELETE array::map($sealed, |$c| type::record('claim', $c));
          {bump}
          RETURN array::len($sealed);",
-        retired = retired_lets(&slot_filter(planned.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
+        retired = retired_lets(&slot_filters(planned.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         planned = pairs_literal(planned),
         bump = claim_dirty_bump("array::len($sealed)"),
     )
@@ -639,24 +680,26 @@ impl SurrealClient {
         &self,
         slots: &[(String, String)],
     ) -> Result<Vec<(String, String)>> {
-        let filter = slot_filter(slots.iter().map(|(s, p)| (s.as_str(), p.as_str())));
+        let filters = slot_filters(slots.iter().map(|(s, p)| (s.as_str(), p.as_str())));
         let mut done = String::from("LET $force = NONE;\n");
         let mut plans = Vec::new();
         let explain = |lets: &str, select: String| {
             let sql = format!("{lets}{select} EXPLAIN;");
             (sql, select)
         };
-        for part in retired_parts(&filter) {
-            let (sql, select) = explain(&done, part.select.clone());
-            let answers = self.run(&sql).await?;
-            plans.push((
-                select,
-                answers.last().map_or_else(String::new, Value::to_string),
-            ));
+        for part in retired_parts(&filters) {
+            for select in part.selects() {
+                let (sql, select) = explain(&done, select.clone());
+                let answers = self.run(&sql).await?;
+                plans.push((
+                    select,
+                    answers.last().map_or_else(String::new, Value::to_string),
+                ));
+            }
             done.push_str(&part.statement());
             done.push('\n');
         }
-        let mut tail = vec![open_rows_select(&filter)];
+        let mut tail: Vec<String> = filters.iter().map(|f| open_rows_select(f)).collect();
         for (s, p) in slots {
             tail.push(format!(
                 "SELECT VALUE type::record('claim', cid) FROM claim_row WHERE subject = {} AND predicate = {} AND superseded_us != NONE",
@@ -1303,11 +1346,36 @@ mod slow_forms {
 
     #[test]
     fn a_slot_filter_names_each_slot_once_and_none_is_false() {
-        assert_eq!(slot_filter(std::iter::empty()), "false");
+        assert_eq!(slot_filters(std::iter::empty()), ["false"]);
         let pairs = slots();
-        let f = slot_filter(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())));
-        assert_eq!(f.matches(" OR ").count(), 1, "{f}");
-        let twice = slot_filter([("a", "b"), ("a", "b")]);
-        assert_eq!(twice, "(subject = \"a\" AND predicate = \"b\")");
+        let f = slot_filters(pairs.iter().map(|(s, p)| (s.as_str(), p.as_str())));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].matches(" OR ").count(), 1, "{f:?}");
+        let twice = slot_filters([("a", "b"), ("a", "b")]);
+        assert_eq!(twice, ["(subject = \"a\" AND predicate = \"b\")"]);
+    }
+
+    /// The server stops an expression nested past its limit and an `OR` chain is as deep as it is
+    /// long (118 slots failed), so no condition names more than `SLOTS_PER_READ` slots, whatever
+    /// the note holds; the reads over all of them are a flat list.
+    #[test]
+    fn no_condition_is_longer_than_a_read_may_be_however_many_slots_there_are() {
+        let many: Vec<(String, String)> = (0..1000)
+            .map(|i| (format!("subject {i}"), "state".to_owned()))
+            .collect();
+        let pairs = many.iter().map(|(s, p)| (s.as_str(), p.as_str()));
+        let filters = slot_filters(pairs);
+        assert_eq!(filters.len(), 1000_usize.div_ceil(SLOTS_PER_READ));
+        for f in &filters {
+            assert!(f.matches(" OR ").count() < SLOTS_PER_READ, "{f}");
+        }
+        let sql = restated_sql("/n.md", "/o.md", &many);
+        assert!(sql.contains("array::flatten(["), "{sql}");
+        let longest = sql
+            .split("SELECT")
+            .map(|read| read.matches(" OR ").count())
+            .max()
+            .unwrap_or(0);
+        assert!(longest < 2 * SLOTS_PER_READ, "a read chains {longest} ORs");
     }
 }

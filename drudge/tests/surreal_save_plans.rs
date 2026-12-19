@@ -195,3 +195,111 @@ async fn every_row_is_keyed_by_its_cid(c: &SurrealClient, filled: bool) {
         assert_eq!(off, 0, "{table}: a row's key is not its cid");
     }
 }
+
+/// A note of any number of slots is saved, re-stated over and sealed: the server stops an
+/// expression nested past its limit and a condition naming every slot was one `OR` chain (118
+/// slots failed, a note with 130 claims answered HTTP 500). 1 and 116 are what worked, 118 what
+/// did not, 211 the largest note of the owner's corpus, 1,000 a break on purpose. Both notes of a
+/// pair hold the same slots, so every row of the older one is sealed and the count says so, as it
+/// does in Postgres (`seal_superseded_claims`, `seal_restated_slots` return the rows they close).
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_note_of_any_number_of_slots_is_saved_restated_and_sealed() {
+    use drudge::store::{ClaimWrite, NoteChunk, NoteWrite, TxPlace};
+    let c = client("save_many").await;
+    let e = embedding(0.5);
+    let chunks = [NoteChunk {
+        id: "x",
+        content: "c",
+        embedding: &e,
+    }];
+    for n in [1_usize, 116, 118, 211, 1000] {
+        for (kind, restated) in [("seal_note", false), ("seal_restated", true)] {
+            let (old, new) = (
+                format!("/many/{kind}-{n}-old.md"),
+                format!("/many/{kind}-{n}-new.md"),
+            );
+            for (path, vf) in [(&old, 1000), (&new, 2000)] {
+                let id = format!("{path}#0");
+                let own = [NoteChunk {
+                    id: &id,
+                    ..chunks[0]
+                }];
+                c.write_note(&NoteWrite {
+                    path,
+                    origin: "personal",
+                    project: "many",
+                    kind: "note",
+                    title: None,
+                    tags: &[],
+                    sha: "s",
+                    author: "agent",
+                    updated_us: 1,
+                    chunks: &own,
+                    dim: DIM,
+                })
+                .await
+                .unwrap();
+                for i in 0..n {
+                    let subject = format!("many/{kind}-{n}/s{i}");
+                    let saved = c
+                        .claim_slot_upsert(&ClaimWrite {
+                            subject: &subject,
+                            predicate: "state",
+                            value: "a long enough value to count as a statement",
+                            source_path: path,
+                            valid_from_us: vf,
+                            embedding: &e,
+                            // A decision stays open beside a newer one, so the seals have rows to close.
+                            kind: "decision",
+                            confidence: "certain",
+                            anchor: None,
+                            anchor_hash: None,
+                            anchor_symbol: None,
+                        })
+                        .await;
+                    if let Err(err) = &saved {
+                        println!("{kind} {n}: save of slot {i}: {err:#}");
+                    }
+                    saved.unwrap();
+                }
+            }
+            let key = format!("doc:{new}\u{1f}doc:{old}\u{1f}supersedes");
+            c.write_retrying(
+                TxPlace::Doc,
+                &format!(
+                    "UPSERT type::record('edge', {k}) CONTENT {{cid: {k}, src: {s}, dst: {d}, kind: 'supersedes'}};",
+                    k = json!(key),
+                    s = json!(format!("doc:{new}")),
+                    d = json!(format!("doc:{old}"))
+                ),
+            )
+            .await
+            .unwrap();
+            let sealed = if restated {
+                c.seal_restated(&new, &old).await
+            } else {
+                c.seal_note(&new, &old).await
+            };
+            if let Err(err) = &sealed {
+                println!("{kind} {n}: {err:#}");
+            }
+            let sealed = sealed.unwrap();
+            assert_eq!(sealed, n, "{kind} {n}: rows sealed");
+            let open = c
+                .run(&format!(
+                    "SELECT VALUE count() FROM claim_row WHERE source_path = '{old}' AND superseded_us = NONE GROUP ALL; \
+                     SELECT VALUE count() FROM claim_row WHERE source_path = '{new}' AND superseded_us = NONE GROUP ALL;"
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                open[0],
+                json!([0]),
+                "{kind} {n}: the older note has open rows"
+            );
+            assert_eq!(open[1], json!([n]), "{kind} {n}: the newer note's rows");
+            println!("{kind} {n}: {sealed} rows sealed");
+        }
+    }
+}
