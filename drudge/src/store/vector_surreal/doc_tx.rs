@@ -492,28 +492,27 @@ mod tests {
         }
     }
 
-    /// The whole call, not its transaction alone: the table is made while `leave` runs, so `leave`
-    /// loses once and must list the tables again. Stray rows make its transaction slow enough for
-    /// the maker to commit inside it; the conflict count proves that it did.
+    /// The whole call, not its transaction alone: the table is made after `leave` has listed the
+    /// tables and before its transaction is sent (held there, so no clock decides), so `leave`
+    /// loses once and must list the tables again.
     async fn leaves_the_table_made_meanwhile(leave: Leave) {
         let client = store(&format!("whole_{leave:?}")).await;
-        let strays = format!(
-            "FOR $i IN 0..4000 {{ CREATE chunk_p_beta SET cid = string::concat('stray', <string> $i), \
-             source_path = '{OLD}', project = 'beta', doc_updated_us = 1, content = 'c', \
-             origin = 'personal', embedding = [1.0, 0.0, 0.0, 0.0]; }};"
-        );
-        let filled = client.write_retrying(TxPlace::Doc, &strays).await;
-        filled.expect("strays");
-        let before = client.tx_count(TxPlace::Doc);
         let alpha = ProjectTable::parse("alpha").expect("slug");
-        let (left, made) = tokio::join!(leave.run(&client), async {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            client.create_project_table_from_chunks(&alpha, DIM).await
-        });
+        let before = client.tx_count(TxPlace::Doc);
+        let gate = client.hold_next_tx();
+        let leaver = client.clone();
+        let leaving = tokio::spawn(async move { leave.run(&leaver).await });
+        gate.reached.notified().await;
+        let made = client.create_project_table_from_chunks(&alpha, DIM).await;
         made.expect("made");
-        left.expect("left");
+        gate.go.notify_one();
+        leaving.await.expect("join").expect("left");
         let after = client.tx_count(TxPlace::Doc);
-        assert!(after.conflicts > before.conflicts, "they never overlapped");
+        // Once for the stale listing; an engine conflict on top of it is possible, so not `== 1`.
+        assert!(
+            after.conflicts > before.conflicts,
+            "the call never lost, so never listed again"
+        );
         alpha_is_level(&client, &format!("{leave:?}")).await;
     }
 

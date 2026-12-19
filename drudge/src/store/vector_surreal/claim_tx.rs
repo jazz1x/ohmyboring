@@ -88,6 +88,17 @@ struct Cell {
 #[derive(Debug, Default)]
 pub struct TxStats {
     cells: [Cell; 4],
+    /// Tests only: the next `tx_once` of any clone stops here until released (`hold_next_tx`).
+    #[cfg(test)]
+    gate: std::sync::Mutex<Option<std::sync::Arc<TxGate>>>,
+}
+
+/// The two ends of one stop: `reached` is told when a request arrives, `go` lets it send.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct TxGate {
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) go: tokio::sync::Notify,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -672,6 +683,18 @@ impl SurrealClient {
         self
     }
 
+    /// Tests only: stop the next transaction request, from whichever clone sends it, before it is
+    /// sent. Its caller has read what it read by then; the test does its own writes and then
+    /// releases it (`go`), so that the two overlap without a clock deciding.
+    #[cfg(test)]
+    pub(super) fn hold_next_tx(&self) -> std::sync::Arc<TxGate> {
+        let gate = std::sync::Arc::new(TxGate::default());
+        if let Ok(mut slot) = self.tx_stats.gate.lock() {
+            *slot = Some(std::sync::Arc::clone(&gate));
+        }
+        gate
+    }
+
     #[must_use]
     pub fn tx_count(&self, place: TxPlace) -> TxCount {
         let c = &self.tx_stats.cells[place.index()];
@@ -686,6 +709,14 @@ impl SurrealClient {
     /// One `BEGIN; body COMMIT;` request. Every statement's answer comes back (BEGIN and COMMIT
     /// included); a conflict is `Attempt::Conflict`, any other failed statement an error.
     pub(super) async fn tx_once(&self, body: &str) -> Result<Attempt<Vec<Value>>> {
+        #[cfg(test)]
+        {
+            let gate = self.tx_stats.gate.lock().ok().and_then(|mut g| g.take());
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.go.notified().await;
+            }
+        }
         let sql = format!("BEGIN; {body} COMMIT;");
         let request = json!({"id": 1, "method": "query", "params": [sql]});
         let (status, answer) = self.send_authed(&request).await?;

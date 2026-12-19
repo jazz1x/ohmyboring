@@ -88,3 +88,110 @@ async fn the_reads_of_a_claim_write_use_an_index_and_the_old_tuple_form_does_not
         control[0]
     );
 }
+
+fn embedding(seed: f32) -> Vec<f32> {
+    (0..DIM)
+        .map(|i| if i % 7 == 0 { seed } else { 0.01 })
+        .collect()
+}
+
+/// The writes of a save now delete and update rows by `type::record(table, cid)`, not by a
+/// condition, so a row is reached only if its record key is its `cid`. Every table those writes
+/// touch, after the paths that make and change rows (write, edit, move, delete, supersede, seal),
+/// holds no row whose key differs from its `cid`, and the rows the key-based deletes are meant to
+/// remove are gone.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn every_row_a_save_writes_is_keyed_by_its_cid() {
+    use drudge::store::{ClaimWrite, NoteChunk, NoteWrite};
+    let c = client("save_keys").await;
+    let (e1, e2) = (embedding(0.5), embedding(0.9));
+    let note = |path, project, chunks| NoteWrite {
+        path,
+        origin: "personal",
+        project,
+        kind: "note",
+        title: None,
+        tags: &[],
+        sha: "sha",
+        author: "unknown",
+        updated_us: 1,
+        chunks,
+        dim: DIM,
+    };
+    let chunk = |id, embedding| NoteChunk {
+        id,
+        content: "c",
+        embedding,
+    };
+    let two = [chunk("/k/a.md#0", &e1), chunk("/k/a.md#1", &e2)];
+    let one = [chunk("/k/a.md#0", &e1)];
+    let other = [chunk("/k/b.md#0", &e2)];
+    c.write_note(&note("/k/a.md", "alpha", &two)).await.unwrap();
+    c.write_note(&note("/k/b.md", "alpha", &other))
+        .await
+        .unwrap();
+    c.write_note(&note("/k/a.md", "alpha", &one)).await.unwrap();
+    let gone = c
+        .run("SELECT VALUE cid FROM chunk WHERE cid = '/k/a.md#1'; SELECT VALUE cid FROM chunk_p_alpha WHERE cid = '/k/a.md#1';")
+        .await
+        .unwrap();
+    assert_eq!(gone[0], json!([]), "an edit left the stale chunk in chunk");
+    assert_eq!(gone[1], json!([]), "an edit left it in chunk_p_alpha");
+    c.write_note(&note("/k/a.md", "beta", &one)).await.unwrap();
+    let moved = c
+        .run("SELECT VALUE cid FROM chunk_p_alpha WHERE source_path = '/k/a.md'; SELECT VALUE cid FROM chunk_p_beta WHERE source_path = '/k/a.md';")
+        .await
+        .unwrap();
+    assert_eq!(
+        moved[0],
+        json!([]),
+        "a move left the chunk in the old table"
+    );
+    assert_eq!(moved[1], json!(["/k/a.md#0"]));
+    let claim = |path, vf| ClaimWrite {
+        subject: "keys/s",
+        predicate: "state",
+        value: "a long enough value to count as a statement",
+        source_path: path,
+        valid_from_us: vf,
+        embedding: &e1,
+        kind: "fact",
+        confidence: "certain",
+        anchor: None,
+        anchor_hash: None,
+        anchor_symbol: None,
+    };
+    for (path, vf) in [("/k/a.md", 10), ("/k/b.md", 20), ("/k/a.md", 30)] {
+        c.claim_slot_upsert(&claim(path, vf)).await.unwrap();
+    }
+    c.seal_note("/k/b.md", "/k/a.md").await.unwrap();
+    every_row_is_keyed_by_its_cid(&c, true).await;
+    c.delete_note("/k/b.md").await.unwrap();
+    every_row_is_keyed_by_its_cid(&c, false).await;
+}
+
+/// No row of the tables a save writes has a record key other than its `cid`; with `filled`, each
+/// of them holds rows, so that the check cannot pass by looking at nothing.
+async fn every_row_is_keyed_by_its_cid(c: &SurrealClient, filled: bool) {
+    for table in [
+        "chunk",
+        "chunk_p_alpha",
+        "chunk_p_beta",
+        "claim",
+        "claim_row",
+    ] {
+        let answer = c
+            .run(&format!(
+                "SELECT count() AS n FROM {table} GROUP ALL; \
+                 SELECT count() AS n FROM {table} WHERE <string> record::id(id) != cid GROUP ALL;"
+            ))
+            .await
+            .unwrap();
+        let rows = answer[0][0]["n"].as_u64().unwrap_or(0);
+        let off = answer[1][0]["n"].as_u64().unwrap_or(0);
+        println!("{table}: {rows} rows, {off} not keyed by cid");
+        assert!(!filled || rows > 0, "{table} holds nothing");
+        assert_eq!(off, 0, "{table}: a row's key is not its cid");
+    }
+}
