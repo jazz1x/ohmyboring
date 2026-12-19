@@ -1193,7 +1193,7 @@ async fn pin_anchor_hash_counts_one_row_then_zero() {
     let valid_from_us: i64 = 1_700_000_000_000_000;
     let cid = format!("z1-pin\u{1f}goal\u{1f}{valid_from_us}");
     c.run(&format!(
-        "CREATE claim_row CONTENT {{cid: {cid}, subject: 'z1-pin', predicate: 'goal', value: 'v', \
+        "CREATE type::record('claim_row', {cid}) CONTENT {{cid: {cid}, subject: 'z1-pin', predicate: 'goal', value: 'v', \
          source_path: '/v/z1-pin.md', valid_from_us: {valid_from_us}, kind: 'fact', \
          confidence: 'certain', era: 'anchored', anchor: 'a.rs#f', origin: 'personal', project: 'z1'}};",
         cid = json!(cid)

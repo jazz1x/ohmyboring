@@ -840,11 +840,12 @@ impl Rig {
         self.surreal.run(&info).await.unwrap()[0]["building"]["status"].clone()
     }
 
-    /// Names of the table's indexes; every one is ready.
+    /// Names of the chunk table's vector and text indexes. They and the plain ones, all there,
+    /// are ready.
     async fn ready_indexes(&self, table: &str) -> Vec<String> {
         let info = format!("INFO FOR TABLE {table};");
         let info = self.surreal.run(&info).await.unwrap().remove(0);
-        let names: Vec<String> = info["indexes"]
+        let mut names: Vec<String> = info["indexes"]
             .as_object()
             .unwrap()
             .keys()
@@ -853,8 +854,51 @@ impl Rig {
         for name in &names {
             assert_eq!(self.build(table, name).await, json!("ready"), "{name}");
         }
+        let mut plain = vec!["source_path", "updated"];
+        if table == "chunk" {
+            plain.push("project");
+        }
+        for name in plain.iter().map(|suffix| format!("{table}_{suffix}")) {
+            assert!(names.contains(&name), "{name}: {names:?}");
+            names.retain(|n| *n != name);
+        }
         names
     }
+}
+
+/// A store filled by an older engine lacks the indexes that came later, and its chunk tables are
+/// written over, not laid down anew: the next fill builds them there and leaves the others alone.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_refill_builds_the_plain_indexes_an_older_store_lacks() {
+    let rig = Rig::new("older").await;
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    let older = "REMOVE INDEX chunk_project ON chunk; REMOVE INDEX chunk_updated ON chunk;
+                 REMOVE INDEX chunk_p_guard_updated ON chunk_p_guard;
+                 DEFINE INDEX chunk_p_guard_updated ON chunk_p_guard FIELDS cid;
+                 REMOVE INDEX claim_project ON claim; REMOVE INDEX claim_anchor ON claim;";
+    rig.surreal.run(older).await.unwrap();
+    assert!(rig.drudge(&["vector-fill"]).ok);
+
+    let chunk = ["chunk_content_ft", "chunk_embedding"];
+    assert_eq!(rig.ready_indexes("chunk").await, chunk);
+    assert_eq!(
+        rig.ready_indexes("chunk_p_guard").await,
+        ["chunk_p_guard_embedding"]
+    );
+    let guard = rig.surreal.run("INFO FOR TABLE chunk_p_guard;").await;
+    let on = &guard.unwrap()[0]["indexes"]["chunk_p_guard_updated"];
+    assert!(on.as_str().unwrap().contains("doc_updated_us"), "{on}");
+    for index in ["claim_project", "claim_anchor", "claim_embedding"] {
+        assert_eq!(rig.build("claim", index).await, json!("ready"), "{index}");
+    }
+    // `initial` is the rows a build found: none when the index came with the empty table.
+    for (index, rows) in [("chunk_source_path", 0), ("chunk_updated", 2)] {
+        let info = format!("INFO FOR INDEX {index} ON chunk;");
+        let info = rig.surreal.run(&info).await.unwrap().remove(0);
+        assert_eq!(info["building"]["initial"], json!(rows), "{index}");
+    }
+    rig.done().await;
 }
 
 /// A server killed while it built an index leaves the definition and a build standing still: the
@@ -888,9 +932,9 @@ async fn a_build_a_killed_server_left_is_built_anew_by_the_next_fill() {
         "they went before the copy, not after a wait behind it: {}",
         fill.text
     );
-    let chunk = ["chunk_content_ft", "chunk_embedding", "chunk_source_path"];
+    let chunk = ["chunk_content_ft", "chunk_embedding"];
     assert_eq!(rig.ready_indexes("chunk").await, chunk);
-    assert_eq!(rig.ready_indexes("chunk_p_guard").await.len(), 2);
+    assert_eq!(rig.ready_indexes("chunk_p_guard").await.len(), 1);
     let found = "SELECT VALUE cid FROM chunk WHERE content @@ 'text' ORDER BY cid;";
     let found = rig.surreal.run(found).await.unwrap().remove(0);
     assert_eq!(found, json!(["/w/a.md#0", "/w/b.md#0"]));
@@ -944,7 +988,7 @@ async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
     );
     let swaps = rig.surreal.swap_if_changed().await.unwrap();
     assert!(!swaps.iter().any(drudge::store::Swap::failed), "{swaps:?}");
-    let names = ["chunk_content_ft", "chunk_embedding", "chunk_source_path"];
+    let names = ["chunk_content_ft", "chunk_embedding"];
     assert_eq!(rig.ready_indexes("chunk").await, names);
     let db = rig.surreal.run("INFO FOR DB;").await.unwrap().remove(0);
     let analyzer = db["analyzers"]["omb_simple"].as_str().unwrap();
@@ -962,18 +1006,14 @@ async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
     }
     let swaps = rig.surreal.swap_if_changed().await.unwrap();
     assert!(!swaps.iter().any(drudge::store::Swap::failed), "{swaps:?}");
-    let names = [
-        "chunk_content_ft",
-        "chunk_embedding_g1",
-        "chunk_source_path",
-    ];
+    let names = ["chunk_content_ft", "chunk_embedding_g1"];
     assert_eq!(rig.ready_indexes("chunk").await, names);
 
     let only = "REMOVE INDEX chunk_embedding_g1 ON chunk;";
     rig.surreal.run(only).await.unwrap();
     rig.dead_vector_index("chunk", "chunk_embedding_g1").await;
     rig.surreal.catch_up(&store).await.unwrap();
-    assert_eq!(rig.ready_indexes("chunk").await.len(), 3);
+    assert_eq!(rig.ready_indexes("chunk").await.len(), 2);
     assert!(rig.drudge(&["vector-check"]).ok);
     rig.done().await;
 }

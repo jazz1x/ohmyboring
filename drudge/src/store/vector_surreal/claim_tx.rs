@@ -862,8 +862,8 @@ impl SurrealClient {
         let cid = text(&claim_key(subject, predicate, epoch_micros(valid_from)?));
         let anchor = text(anchor);
         let sql = format!(
-            "UPDATE claim_row SET anchor = {anchor}, via = 'surreal' WHERE cid = {cid} AND stale_us = NONE;
-             UPDATE claim SET anchor = {anchor} WHERE cid = {cid} AND stale_us = NONE;"
+            "UPDATE type::record('claim_row', {cid}) SET anchor = {anchor}, via = 'surreal' WHERE stale_us = NONE;
+             UPDATE type::record('claim', {cid}) SET anchor = {anchor} WHERE stale_us = NONE;"
         );
         self.write_retrying(TxPlace::Slot, &sql).await
     }
@@ -886,8 +886,8 @@ impl SurrealClient {
         let cid = text(&claim_key(subject, predicate, epoch_micros(valid_from)?));
         let (hash, symbol) = (text(anchor_hash), text(anchor_symbol));
         let sql = format!(
-            "UPDATE claim_row SET anchor_hash = {hash}, anchor_symbol = {symbol}, via = 'surreal' \
-             WHERE cid = {cid} AND stale_us = NONE AND superseded_us = NONE AND anchor_hash = NONE \
+            "UPDATE type::record('claim_row', {cid}) SET anchor_hash = {hash}, anchor_symbol = {symbol}, via = 'surreal' \
+             WHERE stale_us = NONE AND superseded_us = NONE AND anchor_hash = NONE \
              RETURN cid;"
         );
         self.retrying(TxPlace::Slot, || async {
@@ -923,8 +923,8 @@ impl SurrealClient {
         let reason = text(reason);
         let sql = format!(
             "LET $at = time::micros(time::now());
-             UPDATE claim_row SET stale_us = $at, stale_reason = {reason}, via = 'surreal' WHERE cid = {cid} AND stale_us = NONE;
-             UPDATE claim SET stale_us = $at WHERE cid = {cid} AND stale_us = NONE;"
+             UPDATE type::record('claim_row', {cid}) SET stale_us = $at, stale_reason = {reason}, via = 'surreal' WHERE stale_us = NONE;
+             UPDATE type::record('claim', {cid}) SET stale_us = $at WHERE stale_us = NONE;"
         );
         self.write_retrying(TxPlace::Slot, &sql).await
     }
