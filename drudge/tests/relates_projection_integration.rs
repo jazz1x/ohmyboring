@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use drudge::frontmatter::FrontMatter;
-use drudge::store::{Doc, Store};
+use drudge::store::{Doc, Store, TxPlace};
 use drudge::vault::project_links;
 use tempfile::TempDir;
 use tokio_postgres::NoTls;
@@ -1014,7 +1014,7 @@ impl Side {
     async fn age_stamps(&self) {
         if let Some(client) = &self.surreal {
             client
-                .run("UPDATE document SET ingested_us = ingested_us - 3600000000 WHERE ingested_us != NONE;")
+                .write_retrying(TxPlace::Doc, "UPDATE document SET ingested_us = ingested_us - 3600000000 WHERE ingested_us != NONE;")
                 .await
                 .expect("age ingested_us");
         }
@@ -1035,10 +1035,13 @@ impl Side {
         match &self.surreal {
             Some(client) => {
                 client
-                    .run(&format!(
-                        "DELETE edge WHERE src = {} AND kind = 'claims';",
-                        serde_json::to_string(&node).unwrap()
-                    ))
+                    .write_retrying(
+                        TxPlace::Doc,
+                        &format!(
+                            "DELETE edge WHERE src = {} AND kind = 'claims';",
+                            serde_json::to_string(&node).unwrap()
+                        ),
+                    )
                     .await
                     .expect("drop claim edge");
             }
@@ -1390,9 +1393,10 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
         let p = serde_json::to_string(&side.path(id).to_string_lossy()).unwrap();
         async move {
             client
-                .run(&format!(
-                    "UPDATE document SET ingested_us = {us} WHERE source_path = {p};"
-                ))
+                .write_retrying(
+                    TxPlace::Doc,
+                    &format!("UPDATE document SET ingested_us = {us} WHERE source_path = {p};"),
+                )
                 .await
                 .expect("stamp");
         }
@@ -1416,14 +1420,17 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
     // run cheaper than a full one.
     let p101 = serde_json::to_string(&side.path(101).to_string_lossy()).unwrap();
     client
-        .run(&format!(
-            "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
-             FOR $i IN 0..501 {{
-                 CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
-                     project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
-                     embedding: $e }};
-             }};"
-        ))
+        .write_retrying(
+            TxPlace::Doc,
+            &format!(
+                "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
+                 FOR $i IN 0..501 {{
+                     CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
+                         project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
+                         embedding: $e }};
+                 }};"
+            ),
+        )
         .await
         .expect("pad chunks");
     let scope = side.store.projection_scope(false).await.expect("scope");
@@ -1433,7 +1440,10 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
         drudge::store::ProjectionScope::Full(drudge::store::FullReason::TooManyChanged)
     );
     client
-        .run("DELETE chunk WHERE string::starts_with(cid, 'too-many-');")
+        .write_retrying(
+            TxPlace::Doc,
+            "DELETE chunk WHERE string::starts_with(cid, 'too-many-');",
+        )
         .await
         .expect("unpad chunks");
 
