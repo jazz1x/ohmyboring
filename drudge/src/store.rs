@@ -1920,11 +1920,13 @@ impl Store {
             .query(
                 "WITH self_nodes AS (
                      SELECT dst FROM edge WHERE src = $1
+                     AND kind <> 'mentions'
                      AND dst NOT LIKE 'project:%' AND dst NOT LIKE 'topic:%'
                  )
                  SELECT e.src, count(*) AS shared
                  FROM edge e JOIN self_nodes sn ON e.dst = sn.dst
-                 WHERE e.src <> $1 AND e.src LIKE 'doc:%'
+                 WHERE e.src <> $1 AND e.kind <> 'mentions'
+                 AND e.src LIKE 'doc:%'
                  GROUP BY e.src
                  HAVING count(*) >= 2
                  ORDER BY shared DESC, e.src ASC
@@ -2060,12 +2062,14 @@ impl Store {
             .query(
                 "WITH self_nodes AS (
                      SELECT dst FROM edge WHERE src = $1
+                     AND kind <> 'mentions'
                      AND dst NOT LIKE 'project:%' AND dst NOT LIKE 'topic:%'
                  ),
                  ranked AS (
                      SELECT e.src AS doc_node, count(*) AS shared
                      FROM edge e JOIN self_nodes sn ON e.dst = sn.dst
-                     WHERE e.src <> $1 AND e.src LIKE 'doc:%'
+                     WHERE e.src <> $1 AND e.kind <> 'mentions'
+                     AND e.src LIKE 'doc:%'
                      GROUP BY e.src HAVING count(*) >= 2 ORDER BY shared DESC, e.src ASC LIMIT $2
                  )
                  SELECT d.source_path, d.project, d.tags,

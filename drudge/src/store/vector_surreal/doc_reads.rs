@@ -20,8 +20,8 @@ use serde::Deserialize;
 
 use super::reads::en_us_order;
 use super::{
-    NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros, records_by_cid,
-    text, texts,
+    NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros,
+    records_by_cid, text, texts,
 };
 use crate::approved::EdgeRow;
 use crate::store::{
@@ -316,7 +316,7 @@ impl SurrealClient {
     /// first (ties by node id): pg's `related_docs` ranking before its `LIMIT`.
     async fn shared_nodes(&self, doc_id: &str) -> Result<Vec<(String, i64)>> {
         let own = self
-            .edges_by("src", &[doc_id.to_owned()], "true")
+            .edges_by("src", &[doc_id.to_owned()], NOT_MENTIONS)
             .await?
             .into_iter()
             .filter(|e| !e.dst.starts_with("project:") && !e.dst.starts_with("topic:"));
@@ -326,7 +326,7 @@ impl SurrealClient {
         }
         let dsts: Vec<String> = weight.keys().cloned().collect();
         let extra = format!(
-            "src != {} AND string::starts_with(src, {})",
+            "src != {} AND string::starts_with(src, {}) AND {NOT_MENTIONS}",
             text(doc_id),
             text(DOC_PREFIX)
         );
