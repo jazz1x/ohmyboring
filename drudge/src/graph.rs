@@ -81,8 +81,8 @@ impl GraphOut {
 
 /// The path of the first note `question` names by number that the store holds, looked up under
 /// `wiki_dir` in every width spelling `named_recall` knows. `None`: no number, no such note, or no
-/// vault directory to build the path from.
-async fn named_anchor(
+/// vault directory to build the path from. Every spelling of every number is asked in one read.
+pub async fn named_anchor(
     store: &Store,
     wiki_dir: Option<&Path>,
     question: &str,
@@ -93,16 +93,23 @@ async fn named_anchor(
     };
     let mut anchor = None;
     let mut missing = Vec::new();
-    for id in ids {
-        let candidates: Vec<String> = named_recall::spellings(&id)
-            .into_iter()
-            .map(|name| {
-                dir.join(format!("{name}.md"))
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        let present = store.docs_present(&candidates).await?;
+    // Every spelling of every number, asked in one read.
+    let spelled: Vec<Vec<String>> = ids
+        .iter()
+        .map(|id| {
+            named_recall::spellings(id)
+                .into_iter()
+                .map(|name| {
+                    dir.join(format!("{name}.md"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        })
+        .collect();
+    let asked: Vec<String> = spelled.iter().flatten().cloned().collect();
+    let present = store.docs_present(&asked).await?;
+    for (id, candidates) in ids.into_iter().zip(spelled) {
         match candidates.into_iter().find(|p| present.contains(p)) {
             Some(found) => {
                 anchor.get_or_insert(found);

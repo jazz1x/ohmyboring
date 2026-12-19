@@ -631,10 +631,7 @@ impl SurrealClient {
     async fn authors_of(&self, paths: &[String]) -> Result<HashMap<String, AuthorRow>> {
         let mut found = HashMap::new();
         for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, author, updated_us FROM {};",
-                records_by_cid("document", batch)
-            );
+            let sql = crate::store::known_documents_sql(batch);
             for a in first_statement(&sql, self.rows::<AuthorRow>(&sql).await?)? {
                 found.insert(a.source_path.clone(), a);
             }
