@@ -29,6 +29,11 @@
 //! | current_claims `d.source_path !~ NOT_USER_MEMORY_RE` | `claim.source_path`                  |
 //! | current_claims `split_part(c.anchor, ':', 2) LIKE`   | `claim.anchor`                       |
 //! | current_claims `c.stale_at IS NULL`                  | `claim.stale_us`                     |
+//!
+//! Next to the KNN operator goes only a condition an index answers (`chunk.project`,
+//! `*.doc_updated_us`, `claim.project`): v3.3.5 turns it into an allow-list, and reads the whole
+//! record of every candidate for any other. The rest is checked on the rows that come back, and a
+//! walk that leaves fewer rows than asked is followed by an exact read (`nearest_claims`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +68,14 @@ const INDEX_BUILD_POLL: Duration = Duration::from_millis(500);
 const KEY_SEP: char = '\u{1f}';
 /// Keys per Surreal answer when a whole table's keys are read (`table_keys`).
 const KEY_PAGE: usize = 20_000;
+/// Claims asked of the graph per claim wanted, and at least how many: the filters checked after the
+/// graph walk drop few rows (13 stale and no generated note among 50,425 open claims).
+const CLAIM_OVERFETCH: usize = 5;
+const CLAIM_FETCH_MIN: usize = 50;
+/// Nearest claims of any project read first when one project is asked for: a question about a
+/// project finds its ten claims (or all it has) among these for 185 of 200 stored claims. Asking
+/// the index first is slower: the server reads every record of a project of up to 2,000 claims.
+const CLAIM_PROJECT_WALK: usize = 250;
 /// Notes per Surreal read when `claim_row_diff` looks up their `document` rows.
 const CATCH_UP_BATCH: usize = 500;
 /// Prefix of a per-project chunk table. The global `chunk` table keeps every chunk; a project table
@@ -297,6 +310,7 @@ fn chunk_ddl(table: &str, dim: usize) -> String {
     let t = quote_ident(table);
     let src_idx = quote_ident(&format!("{table}_source_path"));
     let emb_idx = quote_ident(&format!("{table}_embedding"));
+    let updated_idx = quote_ident(&format!("{table}_updated"));
     format!(
         "DEFINE TABLE {t} SCHEMAFULL;
          DEFINE FIELD cid ON {t} TYPE string;
@@ -307,6 +321,7 @@ fn chunk_ddl(table: &str, dim: usize) -> String {
          DEFINE FIELD origin ON {t} TYPE string;
          DEFINE FIELD embedding ON {t} TYPE array<float>;
          DEFINE INDEX {src_idx} ON {t} FIELDS source_path;
+         DEFINE INDEX {updated_idx} ON {t} FIELDS doc_updated_us;
          DEFINE INDEX {emb_idx} ON {t} FIELDS embedding
              HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
     )
@@ -536,6 +551,17 @@ pub(super) fn texts(items: &[String]) -> String {
     format!("[{}]", inner.join(","))
 }
 
+/// The records of `table` with these `cid`s, as a `FROM` source: every table's record id is its
+/// `cid`, so this is a key lookup. `WHERE cid IN [...]` has no index and reads the whole table.
+/// A `cid` with no record gives no row.
+pub(super) fn records_by_cid(table: &str, cids: &[String]) -> String {
+    let records: Vec<String> = cids
+        .iter()
+        .map(|c| format!("type::record('{table}', {})", text(c)))
+        .collect();
+    format!("[{}]", records.join(","))
+}
+
 /// A SurrealQL array literal of floats. `f32` Display is the shortest text that reads back to the
 /// same value, which keeps a 1024-float vector near 11 KB.
 pub(super) fn floats(v: &[f32]) -> String {
@@ -554,6 +580,8 @@ struct NearClaim {
     subject: String,
     predicate: String,
     valid_from_us: i64,
+    /// Whether the row passes every filter of the question (`SurrealClient::nearest_claims`).
+    keep: bool,
 }
 
 #[derive(Deserialize)]
@@ -649,15 +677,12 @@ impl SurrealView<'_> {
         if near.is_empty() {
             return Ok(Vec::new());
         }
-        let records: Vec<String> = near
-            .iter()
-            .map(|n| format!("type::record('chunk', {})", text(&n.cid)))
-            .collect();
+        let records: Vec<String> = near.iter().map(|n| n.cid.clone()).collect();
         let sql = format!(
             "SELECT cid, content, origin, project, source_path,
                     (SELECT VALUE updated_us FROM ONLY type::record('document', $parent.source_path)) AS doc_us
-               FROM [{}];",
-            records.join(",")
+               FROM {};",
+            records_by_cid("chunk", &records)
         );
         let rows: Vec<BaseChunk> = first_statement(&sql, self.client.rows(&sql).await?)?;
         let cutoff = since_hours
@@ -693,25 +718,6 @@ impl SurrealView<'_> {
         ensure!(missing.is_empty(), drift("chunk", "chunk", &missing));
         report_dropped("chunk", dropped);
         Ok(hits)
-    }
-
-    async fn chunk_knn(
-        &self,
-        sql: &str,
-        k: usize,
-        project: Option<&str>,
-        since_hours: Option<i32>,
-    ) -> Result<Vec<Hit>> {
-        let mut near: Vec<NearChunk> = self
-            .client
-            .rows(sql)
-            .await?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        near.truncate(k);
-        self.hydrate_hits(near, project, since_hours, DistKind::VectorCosine)
-            .await
     }
 
     /// The text stage of `retrieve` on `backend=surreal`: BM25 over `chunk.content`, same filters
@@ -846,12 +852,10 @@ impl VectorIndex for SurrealView<'_> {
         include_stale: bool,
     ) -> Result<Vec<AnchoredClaim>> {
         let want = usize::try_from(k).unwrap_or(0);
-        let ef = self.client.ef();
-        let mut conds = vec![format!(
-            "embedding <|{},{ef}|> {}",
-            want.max(1),
-            floats(query_emb)
-        )];
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conds = Vec::new();
         if !exclude_origins.is_empty() {
             conds.push(format!("!(origin IN {})", texts(exclude_origins)));
         }
@@ -866,27 +870,25 @@ impl VectorIndex for SurrealView<'_> {
             text(NOT_USER_MEMORY_RE)
         ));
         if let Some(prefix) = anchor_path {
+            // `anchor >= ''` is `anchor != NONE` in the shape index `claim_anchor` answers.
             conds.push(format!(
-                "anchor != NONE AND string::starts_with(string::split(anchor, ':')[1] ?? '', {})",
+                "anchor >= '' AND string::starts_with(string::split(anchor, ':')[1] ?? '', {})",
                 text(prefix)
             ));
         }
         if !include_stale {
             conds.push("stale_us = NONE".into());
         }
-        let sql = format!(
-            "SELECT subject, predicate, valid_from_us, vector::distance::knn() AS d FROM claim \
-             WHERE {} ORDER BY d ASC;",
-            conds.join(" AND ")
-        );
-        let mut near: Vec<NearClaim> = self
-            .client
-            .rows(&sql)
-            .await?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        near.truncate(want);
+        let conds = conds.join(" AND ");
+        let near = if anchor_path.is_some() {
+            // Few claims carry an anchor (2,104 of 50,425) and fewer share a path, so the graph
+            // would be walked for rows it mostly does not hold.
+            self.client.exact_claims(query_emb, want, &conds).await?
+        } else {
+            self.client
+                .nearest_claims(query_emb, want, project, &conds)
+                .await?
+        };
         if near.is_empty() {
             return Ok(Vec::new());
         }
@@ -969,7 +971,10 @@ impl VectorIndex for SurrealView<'_> {
             k.max(1),
             floats(vec)
         );
-        self.chunk_knn(&sql, k, None, None).await
+        let mut near: Vec<NearChunk> = first_statement(&sql, self.client.rows(&sql).await?)?;
+        near.truncate(k);
+        self.hydrate_hits(near, None, None, DistKind::VectorCosine)
+            .await
     }
 
     async fn vector_search_filtered(
@@ -980,7 +985,7 @@ impl VectorIndex for SurrealView<'_> {
         since_hours: Option<i32>,
     ) -> Result<Vec<Hit>> {
         let ef = self.client.ef();
-        let mut conds = vec![format!("embedding <|{},{ef}|> {}", k.max(1), floats(vec))];
+        let mut conds = Vec::new();
         let source = self.client.chunk_source(project).await?;
         if let (ChunkSource::Global, Some(p)) = (&source, project) {
             conds.push(format!("project = {}", text(p)));
@@ -991,12 +996,33 @@ impl VectorIndex for SurrealView<'_> {
                 now_micros()? - i64::from(hours) * 3_600_000_000
             ));
         }
+        let (table, v) = (source.table(), floats(vec));
+        let (and, only) = if conds.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let conds = conds.join(" AND ");
+            (format!(" AND {conds}"), format!(" WHERE {conds}"))
+        };
+        // Every condition here is answered by an index (`chunk_project`, `*_updated`), so the server
+        // turns them into an allow-list and walks the graph without reading a record per candidate.
         let sql = format!(
-            "SELECT cid, vector::distance::knn() AS d FROM {} WHERE {} ORDER BY d ASC;",
-            source.table(),
-            conds.join(" AND ")
+            "SELECT cid, vector::distance::knn() AS d FROM {table} \
+             WHERE embedding <|{},{ef}|> {v}{and} ORDER BY d ASC;",
+            k.max(1)
         );
-        self.chunk_knn(&sql, k, project, since_hours).await
+        let mut near: Vec<NearChunk> = first_statement(&sql, self.client.rows(&sql).await?)?;
+        if near.len() < k {
+            // Fewer rows than asked: either the filter admits no more, or the graph did not reach
+            // them. Only reading the admitted rows tells the two apart.
+            let sql = format!(
+                "SELECT cid, 1 - vector::similarity::cosine(embedding, {v}) AS d \
+                 FROM {table}{only} ORDER BY d ASC LIMIT {k};"
+            );
+            near = first_statement(&sql, self.client.rows(&sql).await?)?;
+        }
+        near.truncate(k);
+        self.hydrate_hits(near, project, since_hours, DistKind::VectorCosine)
+            .await
     }
 
     async fn nearest_document(&self, vec: &[f32], max_dist: f64) -> Result<Option<(String, f64)>> {
@@ -1809,6 +1835,65 @@ fn tables(pg: TableKeys, surreal: TableKeys) -> Vec<FillTable> {
 }
 
 impl SurrealClient {
+    /// The `want` open claims nearest to `emb` that satisfy `conds` (a `SurrealQL` condition).
+    ///
+    /// A condition next to the KNN operator that no index answers makes the server read the whole
+    /// record, 1,024 floats included, of every candidate it meets (measured 5,278 reads for one
+    /// question at ef 2000). So only `project`, which index `claim_project` answers, goes there;
+    /// the rest is evaluated on the rows that come back, as `keep`. Each walk returns the nearest
+    /// rows in order, so `want` kept rows are the answer. When too few are kept the next, wider
+    /// walk is asked, and after the last one the question is answered exactly, so a filter never
+    /// shortens the answer below what the table holds.
+    async fn nearest_claims(
+        &self,
+        emb: &[f32],
+        want: usize,
+        project: Option<&str>,
+        conds: &str,
+    ) -> Result<Vec<NearClaim>> {
+        let v = floats(emb);
+        let first = (want * CLAIM_OVERFETCH).max(CLAIM_FETCH_MIN);
+        let ef = self.ef().max(first);
+        let walks = match project {
+            None => vec![(first, String::new()), (ef, String::new())],
+            Some(p) => {
+                let only = format!(" AND project = {}", text(p));
+                let any = first.max(CLAIM_PROJECT_WALK);
+                vec![(any, String::new()), (first, only.clone()), (ef, only)]
+            }
+        };
+        for (fetch, only) in walks {
+            let sql = format!(
+                "SELECT subject, predicate, valid_from_us, ({conds}) AS keep,
+                        vector::distance::knn() AS d
+                   FROM claim WHERE embedding <|{fetch},{}|> {v}{only} ORDER BY d ASC;",
+                ef.max(fetch)
+            );
+            let mut near: Vec<NearClaim> = first_statement(&sql, self.rows(&sql).await?)?;
+            let answered = near.len();
+            near.retain(|n| n.keep);
+            if near.len() >= want {
+                near.truncate(want);
+                return Ok(near);
+            }
+            if answered < fetch {
+                break; // the graph has no more to give, a wider question gets the same rows
+            }
+        }
+        self.exact_claims(emb, want, conds).await
+    }
+
+    /// `nearest_claims` without the graph: the distance to every claim that satisfies `conds`.
+    async fn exact_claims(&self, emb: &[f32], want: usize, conds: &str) -> Result<Vec<NearClaim>> {
+        let sql = format!(
+            "SELECT subject, predicate, valid_from_us, true AS keep,
+                    1 - vector::similarity::cosine(embedding, {}) AS d
+               FROM claim WHERE {conds} ORDER BY d ASC LIMIT {want};",
+            floats(emb)
+        );
+        first_statement(&sql, self.rows(&sql).await?)
+    }
+
     async fn define_database(&self) -> Result<()> {
         self.run(&format!(
             "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};",
@@ -2179,7 +2264,7 @@ impl SurrealClient {
                 .filter(|(key, _)| !gone.contains(key))
                 .collect();
             let keys: Vec<String> = pg.keys().cloned().collect();
-            let query = format!("SELECT * FROM claim_row WHERE cid INSIDE {};", texts(&keys));
+            let query = format!("SELECT * FROM {};", records_by_cid("claim_row", &keys));
             let found: Vec<Value> = first_statement(&query, self.rows::<Value>(&query).await?)?;
             let surreal: HashMap<String, Value> = found
                 .into_iter()
@@ -2440,6 +2525,7 @@ impl SurrealClient {
              {EDGE_DDL}
              REMOVE TABLE IF EXISTS chunk;
              {global_ddl}
+             DEFINE INDEX chunk_project ON chunk FIELDS project;
              {project_ddl}
              REMOVE TABLE IF EXISTS claim;
              DEFINE TABLE claim SCHEMAFULL;
@@ -2454,6 +2540,8 @@ impl SurrealClient {
              DEFINE FIELD anchor ON claim TYPE option<string>;
              DEFINE FIELD stale_us ON claim TYPE option<int>;
              DEFINE FIELD embedding ON claim TYPE array<float>;
+             DEFINE INDEX claim_project ON claim FIELDS project;
+             DEFINE INDEX claim_anchor ON claim FIELDS anchor;
              DEFINE INDEX claim_embedding ON claim FIELDS embedding
                  HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
         ))

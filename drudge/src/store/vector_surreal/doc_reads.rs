@@ -20,7 +20,8 @@ use serde::Deserialize;
 
 use super::reads::en_us_order;
 use super::{
-    NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros, text, texts,
+    NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros, records_by_cid,
+    text, texts,
 };
 use crate::approved::EdgeRow;
 use crate::store::{
@@ -204,7 +205,7 @@ impl SurrealClient {
     async fn labels_of(&self, ids: &[String]) -> Result<HashMap<String, String>> {
         let mut labels = HashMap::new();
         for batch in ids.chunks(IN_BATCH) {
-            let sql = format!("SELECT cid, label FROM node WHERE cid IN {};", texts(batch));
+            let sql = format!("SELECT cid, label FROM {};", records_by_cid("node", batch));
             for n in first_statement(&sql, self.rows::<NodeLabel>(&sql).await?)? {
                 labels.insert(n.cid, n.label);
             }
@@ -665,8 +666,8 @@ impl SurrealClient {
         let mut labels = HashMap::new();
         for batch in ids.chunks(IN_BATCH) {
             let sql = format!(
-                "SELECT cid, label FROM node WHERE kind = 'concept' AND cid IN {};",
-                texts(batch)
+                "SELECT cid, label FROM {} WHERE kind = 'concept';",
+                records_by_cid("node", batch)
             );
             for n in first_statement(&sql, self.rows::<NodeLabel>(&sql).await?)? {
                 labels.insert(n.cid, n.label);

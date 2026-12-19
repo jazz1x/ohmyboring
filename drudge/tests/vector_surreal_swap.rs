@@ -164,7 +164,9 @@ async fn changed_rows_swap_in_a_new_index_and_answers_stay() {
         [
             "chunk_content_ft",
             "chunk_embedding_g1",
-            "chunk_source_path"
+            "chunk_project",
+            "chunk_source_path",
+            "chunk_updated"
         ]
     );
     let hits = f
@@ -216,7 +218,9 @@ async fn a_failing_define_keeps_the_old_index_and_fails_the_run() {
             "chunk_content_ft",
             "chunk_embedding",
             "chunk_embedding_g1",
-            "chunk_source_path"
+            "chunk_project",
+            "chunk_source_path",
+            "chunk_updated"
         ],
         "the old HNSW index is still there"
     );
