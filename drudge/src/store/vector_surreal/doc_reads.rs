@@ -632,8 +632,8 @@ impl SurrealClient {
         let mut found = HashMap::new();
         for batch in paths.chunks(IN_BATCH) {
             let sql = format!(
-                "SELECT source_path, author, updated_us FROM document WHERE source_path IN {};",
-                texts(batch)
+                "SELECT source_path, author, updated_us FROM {};",
+                records_by_cid("document", batch)
             );
             for a in first_statement(&sql, self.rows::<AuthorRow>(&sql).await?)? {
                 found.insert(a.source_path.clone(), a);

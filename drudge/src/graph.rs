@@ -52,6 +52,12 @@ pub struct GraphOut {
     pub linked: Vec<LinkedNote>,
     /// Every link the entry note has, shown or not.
     pub linked_total: usize,
+    /// The numbers the question names (`wiki-NNNN`, as written, in question order) that no stored
+    /// note answers to. Empty when the question names no number or every number has its note.
+    /// The entry note is the first number that has a note; when this list is not empty the
+    /// question named a note that is not here, whatever `hit` is. When no vault directory was
+    /// given to place a number in, every number the question names is listed.
+    pub named_not_found: Vec<String>,
 }
 
 impl GraphOut {
@@ -62,6 +68,7 @@ impl GraphOut {
             semantic_neighbors: vec![],
             linked: vec![],
             linked_total: 0,
+            named_not_found: vec![],
         }
     }
 
@@ -79,11 +86,14 @@ async fn named_anchor(
     store: &Store,
     wiki_dir: Option<&Path>,
     question: &str,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Vec<String>)> {
+    let ids = named_recall::named_ids(question);
     let Some(dir) = wiki_dir else {
-        return Ok(None);
+        return Ok((None, ids));
     };
-    for id in named_recall::named_ids(question) {
+    let mut anchor = None;
+    let mut missing = Vec::new();
+    for id in ids {
         let candidates: Vec<String> = named_recall::spellings(&id)
             .into_iter()
             .map(|name| {
@@ -93,11 +103,14 @@ async fn named_anchor(
             })
             .collect();
         let present = store.docs_present(&candidates).await?;
-        if let Some(found) = candidates.into_iter().find(|p| present.contains(p)) {
-            return Ok(Some(found));
+        match candidates.into_iter().find(|p| present.contains(p)) {
+            Some(found) => {
+                anchor.get_or_insert(found);
+            }
+            None => missing.push(id),
         }
     }
-    Ok(None)
+    Ok((anchor, missing))
 }
 
 /// The links of `path`, capped, with what the store knows of each shown note.
@@ -145,7 +158,8 @@ pub async fn query<E: Embed>(
     wiki_dir: Option<&Path>,
     q: &str,
 ) -> Result<GraphOut> {
-    let (hit, entry_path, entry_id) = if let Some(path) = named_anchor(store, wiki_dir, q).await? {
+    let (anchor, named_not_found) = named_anchor(store, wiki_dir, q).await?;
+    let (hit, entry_path, entry_id) = if let Some(path) = anchor {
         let briefs = store.note_briefs(std::slice::from_ref(&path)).await?;
         let project = briefs
             .get(&path)
@@ -156,7 +170,10 @@ pub async fn query<E: Embed>(
         let qe = llm.embed(q).await?;
         let hits = store.vector_search(&qe, 1).await?;
         let Some(top) = hits.into_iter().next() else {
-            return Ok(GraphOut::empty());
+            return Ok(GraphOut {
+                named_not_found,
+                ..GraphOut::empty()
+            });
         };
         (
             format!("{} ({})", top.source_path, top.project),
@@ -186,6 +203,7 @@ pub async fn query<E: Embed>(
         semantic_neighbors,
         linked,
         linked_total,
+        named_not_found,
     })
 }
 
@@ -203,6 +221,9 @@ pub async fn run(store: &Store, llm: &Llm, wiki_dir: Option<&Path>, q: &str) -> 
         return Ok(());
     }
     println!("entry note: {}", out.hit);
+    if !out.named_not_found.is_empty() {
+        println!("not found by number: {}", out.named_not_found.join(", "));
+    }
 
     println!("\ngraph 1-hop neighbors (same project, single-query traversal):");
     if out.graph_neighbors.is_empty() {
