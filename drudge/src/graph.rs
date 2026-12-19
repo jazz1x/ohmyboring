@@ -91,6 +91,10 @@ pub async fn named_anchor(
     let Some(dir) = wiki_dir else {
         return Ok((None, ids));
     };
+    // Most questions name no number: those ask the store nothing.
+    if ids.is_empty() {
+        return Ok((None, ids));
+    }
     let mut anchor = None;
     let mut missing = Vec::new();
     // Every spelling of every number, asked in one read.
