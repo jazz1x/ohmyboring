@@ -1214,3 +1214,63 @@ async fn pin_anchor_hash_counts_one_row_then_zero() {
     println!("C-ANCHOR1 pin first={first} second={second}");
     assert_eq!((first, second), (1, 0), "pin counts the changed rows");
 }
+
+/// `(anchor, is stale)` of one slot's row in `claim_row` and in the vector `claim` table, which
+/// must agree: the claim search filters on the second, every other read on the first.
+async fn anchor_and_stale(c: &SurrealClient, subject: &str) -> (Option<String>, bool) {
+    let mut sides = Vec::new();
+    for table in ["claim_row", "claim"] {
+        let sql = format!("SELECT anchor, stale_us FROM {table} WHERE subject = '{subject}';");
+        let rows = c.run(&sql).await.unwrap().remove(0);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{subject}: one row in {table}");
+        sides.push((
+            rows[0]["anchor"].as_str().map(str::to_owned),
+            rows[0]["stale_us"].is_i64(),
+        ));
+    }
+    assert_eq!(sides[0], sides[1], "{subject}: claim_row and claim agree");
+    sides.remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_moved_anchor_and_a_stale_mark_reach_both_tables_and_only_their_row() {
+    let c = client("z1_repin_stale").await;
+    let vf: i64 = 1_700_000_000_000_000;
+    let at = micros(vf.cast_unsigned());
+    doc(&c, "/v/z1-mark.md", "unknown").await;
+    for subject in ["z1-mark", "z1-other"] {
+        put(&c, subject, "goal", "/v/z1-mark.md", vf, "fact")
+            .await
+            .unwrap();
+    }
+    let anchor = |a: &str| Some(a.to_owned());
+
+    c.repin_claim("z1-mark", "goal", at, "repo:a.rs:f")
+        .await
+        .unwrap();
+    assert_eq!(
+        anchor_and_stale(&c, "z1-mark").await,
+        (anchor("repo:a.rs:f"), false)
+    );
+    assert_eq!(anchor_and_stale(&c, "z1-other").await, (None, false));
+
+    c.mark_claim_stale("z1-mark", "goal", at, "gone")
+        .await
+        .unwrap();
+    assert_eq!(
+        anchor_and_stale(&c, "z1-mark").await,
+        (anchor("repo:a.rs:f"), true)
+    );
+    assert_eq!(anchor_and_stale(&c, "z1-other").await, (None, false));
+
+    c.repin_claim("z1-mark", "goal", at, "repo:b.rs:g")
+        .await
+        .unwrap();
+    assert_eq!(
+        anchor_and_stale(&c, "z1-mark").await,
+        (anchor("repo:a.rs:f"), true),
+        "a stale row keeps the anchor it went stale with"
+    );
+}
