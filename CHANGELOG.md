@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+### Added
+
+- **노트 본문이 번호(`wiki-` + 11자리)로 부른 다른 노트를 `mentions` 간선으로 잇는다 (C-ONTO1-O2)** — 저장할 때(`ingest` 변경 경로)와 내용이 같은 노트를 다시 읽을 때(`sync`·스케줄러의 같은 경로) 쓴다. 자기 자신·없는 번호·11자리가 아닌 번호는 빼고, 코드 블록 안의 번호는 센다(11-22 정의 그대로). 머리말 안의 번호도 뺀다 — 다만 머리말을 닫는 `---` 줄이 없는 파일은 머리말로 읽히지 않아 전체가 본문이라 그 안의 번호도 센다. 본문에서 번호가 빠지면 간선도 빠지고, 뒤늦게 생긴 노트는 다음 다시 읽기에서 이어진다. 모델·임베딩 호출 없음, Postgres·Surreal 같은 답. `supersedes` 와 같은 짝이어도 간선은 종류별로 따로라 서로를 건드리지 않는다. 되돌리기는 `drudge mentions-clear [--apply]`(그 종류만 지움, 기본은 세기만). 공유 노드를 세는 읽는 쪽(`related_docs`·`related_doc_content`, 곧 `ask` 의 그래프 이웃 기록과 `relates_to` 투영, 그리고 그 투영의 다시 쓸 노트를 고르는 두 질의)은 종류를 안 가리고 세던 것을 `mentions` 만 양쪽에서 빼서 이 변경 전과 답이 같다(본문에 부르고 `supersedes` 로도 건 노트가 한 노드를 두 번으로 세어 이웃을 만드는 일이 없다). 번호로 부른 관계는 `mentions` 로만 남는다.
+
 ### Removed
 
 - **퇴역한 파이썬 문(`agents/door/`)과 그 문만 쓰던 모듈·스크립트·시험을 지웠다 (C-PORT-DEL1)** — 문 앱·`compact`·`events`·`gap`·`ingest`·`registers`·`store`·`sync`·`verdict`·`search`(pg·rank·retriever·hits)·`recall`(answer·shadow·wiki)·`remember`(writer·conflict·index·pii·render)·`briefing`(generate·daily·schedule)·`adapters/embed`·`entrypoints/http`, `*-parity.py`·`door-contrast`·`e3c1-verify.py`, 호출자 없던 `hook-timing-shim.py`·빈 `__init__.py` 열 개. `make door` 타깃·`agents/door/Dockerfile`·CI 의 문 기동 단계·`eval-gate.sh` 의 `BORING_EVAL_EXTRA_URL` 두 번째 판·`requirements.txt` 의 fastapi/uvicorn/httpx/starlette 도 같이. 문을 되살리는 `make door` 는 이제 없다 — 엔진(`boring-drudge`)이 7700·7710 을 답한다. 남긴 것: `remember/dedup`·`remember/graph`·`agents/door/pg_path_guard.py`(문 밖의 쓰는 곳이 있다).
