@@ -8,10 +8,13 @@
 //!   cargo test --test vector_surreal_project_tables -- --ignored --nocapture --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
+use std::time::Duration;
+
 use drudge::config::SurrealConfig;
 use drudge::frontmatter::FrontMatter;
 use drudge::store::{
-    NoteChunk, NoteWrite, ProjectTable, ProjectTableError, Store, SurrealClient, VectorRoute,
+    NoteChunk, NoteWrite, ProjectTable, ProjectTableError, Store, SurrealClient, TxPlace,
+    VectorRoute,
 };
 use drudge::vector::VectorIndex;
 use serde_json::{Value, json};
@@ -65,6 +68,35 @@ async fn fixture(namespace: &str) -> Fixture {
     }
 }
 
+/// A note of project `alpha` with `n` chunks.
+async fn alpha(client: &SurrealClient, path: &str, n: usize) -> anyhow::Result<()> {
+    let rows: Vec<(String, Vec<f32>)> =
+        (0..n).map(|i| (format!("{path}#{i}"), vec_at(i))).collect();
+    let chunks: Vec<NoteChunk> = rows
+        .iter()
+        .map(|(id, embedding)| NoteChunk {
+            id,
+            content: "c",
+            embedding,
+        })
+        .collect();
+    client
+        .write_note(&NoteWrite {
+            path,
+            origin: "personal",
+            project: "alpha",
+            kind: "note",
+            title: None,
+            tags: &[],
+            sha: "sha",
+            author: "unknown",
+            updated_us: 1_700_000_000_000_000,
+            chunks: &chunks,
+            dim: DIM,
+        })
+        .await
+}
+
 impl Fixture {
     async fn note(&self, path: &str, project: &str, hot: usize) {
         let front = front(path, project);
@@ -96,6 +128,17 @@ impl Fixture {
             .lock()
             .unwrap()
             .insert(path.to_owned(), project.to_owned());
+    }
+
+    async fn alpha(&self, path: &str, n: usize) -> anyhow::Result<()> {
+        alpha(&self.client, path, n).await
+    }
+
+    async fn drop_alpha(&self) {
+        self.client
+            .write_retrying(TxPlace::Doc, "REMOVE TABLE chunk_p_alpha;")
+            .await
+            .expect("drop the project table");
     }
 
     fn forget(&self, path: &str) {
@@ -203,6 +246,97 @@ async fn mirror_keeps_global_and_project_tables_equal() {
         f.cids("SELECT cid FROM chunk_p_beta;").await,
         f.expected_cids(Some("beta")),
         "a recreated project table holds every chunk of the project, not only the new one"
+    );
+}
+
+/// Two notes of a project that has no table yet, written at once, each make it. `RocksDB` refuses
+/// one of the two copies with a conflict (14 of 15 rounds when the copy was its own request); the
+/// table it left then counted as whole, and the project's older chunks stayed out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_project_table_two_writers_make_at_once_holds_every_older_chunk() {
+    let f = fixture("pt_two_makers").await;
+    f.alpha("/v/old.md", 300).await.expect("older chunks");
+    for round in 0..5 {
+        f.drop_alpha().await;
+        let (a, b) = tokio::join!(f.alpha("/v/1.md", 1), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            f.alpha("/v/2.md", 1).await
+        });
+        a.expect("first maker");
+        b.expect("second maker");
+        assert_eq!(
+            f.cids("SELECT cid FROM chunk_p_alpha;").await,
+            f.cids("SELECT cid FROM chunk;").await,
+            "round {round}"
+        );
+    }
+}
+
+/// A copy refused with a conflict while nobody else made the table is sent again. A real server
+/// gives that conflict too rarely to wait for, so a stand-in refuses the first copy.
+#[tokio::test]
+async fn a_copy_in_conflict_is_sent_again() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    async fn rpc(State(made): State<Arc<Mutex<u32>>>, Json(ask): Json<Value>) -> Json<Value> {
+        let sql = ask["params"][0].as_str().unwrap();
+        let (mut status, mut result) = ("OK", json!({"tables": {}}));
+        if sql.contains("SCHEMAFULL") {
+            let mut made = made.lock().unwrap();
+            *made += 1;
+            if *made == 1 {
+                status = "ERR";
+                result =
+                    json!("Transaction conflict: Resource busy. This transaction can be retried");
+            }
+        }
+        Json(json!({"id": 1, "result": [{"status": status, "result": result, "time": "1ms"}]}))
+    }
+    let made = Arc::new(Mutex::new(0));
+    let app = Router::new()
+        .route("/signin", post(|| async { Json(json!({"token": "t"})) }))
+        .route("/rpc", post(rpc))
+        .with_state(made.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let config: SurrealConfig =
+        serde_json::from_value(json!({"url": url, "namespace": "n", "database": "n"})).unwrap();
+    let password = |k: &str| (k == "BORING_SURREAL_PASSWORD").then(|| "p".to_owned());
+    let settings = config.settings(&password).unwrap();
+    let client = SurrealClient::new(settings).unwrap();
+    alpha(&client, "/v/new.md", 1).await.expect("the note");
+    assert_eq!(*made.lock().unwrap(), 2, "refused once, sent again once");
+}
+
+/// A copy that cannot finish leaves no table, so the next write of the project makes it whole.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_failed_copy_leaves_no_project_table_and_the_next_write_finishes_it() {
+    let f = fixture("pt_failed_copy").await;
+    f.note("/v/a1.md", "alpha", 1).await;
+    f.note("/v/a2.md", "alpha", 2).await;
+    // The project table's HNSW index refuses a vector of another width, and the global table's is
+    // out of the way for this one row: the copy fails on it after the table is defined.
+    let sql = "REMOVE TABLE chunk_p_alpha; REMOVE INDEX chunk_embedding ON chunk;
+               UPDATE chunk SET embedding = [1.0] WHERE cid = '/v/a2.md#0';";
+    f.client
+        .run(sql)
+        .await
+        .expect("a row that cannot be copied");
+    let said = f.alpha("/v/a3.md", 1).await.expect_err("copy refused");
+    assert!(format!("{said:#}").contains("dimension"), "{said:#}");
+    let mended = format!(
+        "UPDATE chunk SET embedding = {} WHERE cid = '/v/a2.md#0';",
+        json!(vec_at(2))
+    );
+    f.client.run(&mended).await.expect("mend the row");
+    f.alpha("/v/a3.md", 1).await.expect("the next write");
+    assert_eq!(
+        f.cids("SELECT cid FROM chunk_p_alpha;").await,
+        ["/v/a1.md#0", "/v/a2.md#0", "/v/a3.md#0"]
     );
 }
 

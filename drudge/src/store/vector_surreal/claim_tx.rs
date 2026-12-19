@@ -991,8 +991,12 @@ impl SurrealClient {
         Ok(rows.into_iter().map(|r| (r.subject, r.predicate)).collect())
     }
 
-    /// One write transaction made of `sql` alone, sent again on a conflict.
-    async fn write_retrying(&self, place: TxPlace, sql: &str) -> Result<()> {
+    /// One write transaction made of `sql` alone, sent again on a conflict. Public for tests that
+    /// write rows of their own: `RocksDB` can refuse even a lone writer, and `run` sends once.
+    ///
+    /// # Errors
+    /// A statement failed, or the conflict lasted for more than `tx_retries` resends.
+    pub async fn write_retrying(&self, place: TxPlace, sql: &str) -> Result<()> {
         self.retrying(place, || async {
             Ok(match self.tx_once(sql).await? {
                 Attempt::Done(_) => Attempt::Done(()),

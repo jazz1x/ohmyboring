@@ -178,20 +178,43 @@ impl SurrealClient {
 
     /// A project table that does not exist yet is made from the chunks Surreal already holds for
     /// that project (the global table is the source), then written like any other.
+    ///
+    /// Definition and copy are one transaction: every later write takes a table that exists as
+    /// whole and copies nothing into it, so one left behind by a failed copy would hide the
+    /// project's older chunks for good.
     async fn create_project_table_from_chunks(
         &self,
         table: &ProjectTable,
         dim: usize,
     ) -> Result<()> {
-        self.run(&chunk_ddl(table.name(), dim)).await?;
-        self.run(&format!(
-            "FOR $r IN (SELECT cid, source_path, project, doc_updated_us, content, origin, embedding \
+        let sql = format!(
+            "{ddl}
+             FOR $r IN (SELECT cid, source_path, project, doc_updated_us, content, origin, embedding \
              FROM chunk WHERE project = {slug}) {{ UPSERT type::record({name}, $r.cid) CONTENT $r; }};",
+            ddl = chunk_ddl(table.name(), dim),
             slug = text(table.slug()),
             name = text(table.name())
-        ))
+        );
+        self.retrying(TxPlace::Doc, || async {
+            let sent = self.tx_once(&sql).await;
+            if matches!(sent, Ok(Attempt::Done(_))) {
+                return Ok(Attempt::Done(()));
+            }
+            // Another writer of the project may have made it first, and then it is whole.
+            if self
+                .project_tables()
+                .await?
+                .iter()
+                .any(|t| t == table.name())
+            {
+                return Ok(Attempt::Done(()));
+            }
+            Ok(match sent? {
+                Attempt::Done(_) => Attempt::Done(()),
+                Attempt::Conflict(m) => Attempt::Conflict(m),
+            })
+        })
         .await
-        .map(drop)
     }
 
     /// Write a note's `document` row and its whole chunk set in one Surreal transaction.
