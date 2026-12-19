@@ -41,6 +41,8 @@ pub const TX_RETRIES: u32 = 8;
 /// What the split merge throws when the rows it planned on changed before it committed: not a
 /// Surreal conflict, but the same remedy (read again, plan again).
 const SPLIT_STALE: &str = "z1-split-stale";
+/// Thrown by a note write when a project table was made after it listed them (`doc_tx.rs`).
+pub(super) const TABLES_STALE: &str = "project-tables-stale";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxPlace {
@@ -461,6 +463,7 @@ fn is_retryable(message: &str) -> bool {
     message.contains("conflict")
         || message.contains("can be retried")
         || message.contains(SPLIT_STALE)
+        || message.contains(TABLES_STALE)
 }
 
 fn backoff(attempt: u32) -> Duration {
