@@ -1609,6 +1609,9 @@ pub(crate) struct GraphResp {
     pub(crate) hit: String,
     pub(crate) graph_neighbors: Vec<String>,
     pub(crate) semantic_neighbors: Vec<String>,
+    pub(crate) linked: Vec<crate::graph::LinkedNote>,
+    pub(crate) linked_total: usize,
+    pub(crate) linked_truncated: bool,
 }
 
 #[derive(Serialize)]

@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::reads::en_us_order;
-use super::{SurrealClient, first_statement, text, texts};
+use super::{NOT_MENTIONS, SurrealClient, first_statement, text, texts};
 use crate::store::{ProjectionBound, SEMANTIC_EDGE_KINDS};
 
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
@@ -166,7 +166,7 @@ impl SurrealClient {
     ) -> Result<BTreeSet<String>> {
         let ids: Vec<String> = changed.iter().map(|p| doc_node(p)).collect();
         let mut own: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        for e in self.edge_pairs("src", &ids, "true").await? {
+        for e in self.edge_pairs("src", &ids, NOT_MENTIONS).await? {
             if e.dst.starts_with("project:") || e.dst.starts_with("topic:") {
                 continue;
             }
@@ -175,7 +175,10 @@ impl SurrealClient {
         let dsts: BTreeSet<String> = own.values().flat_map(|d| d.keys().cloned()).collect();
         let dsts: Vec<String> = dsts.into_iter().collect();
         let mut holders: HashMap<String, Vec<String>> = HashMap::new();
-        let doc_edge = format!("string::starts_with(src, {})", text(DOC_PREFIX));
+        let doc_edge = format!(
+            "string::starts_with(src, {}) AND {NOT_MENTIONS}",
+            text(DOC_PREFIX)
+        );
         for e in self.edge_pairs("dst", &dsts, &doc_edge).await? {
             holders.entry(e.dst).or_default().push(e.src);
         }

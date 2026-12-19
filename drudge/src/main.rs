@@ -173,6 +173,14 @@ enum Cmd {
     },
     /// Delete orphan semantic nodes (remove edge-unreferenced legacy remnants)
     Gc,
+    /// Delete every `mentions` edge (note -> note its body names by number); dry-run unless --apply.
+    /// The revert of C-ONTO1-O2. Other edge kinds (supersedes included) are untouched. The next
+    /// sync writes them again unless the binary that writes them was rolled back first
+    MentionsClear {
+        /// actually delete instead of only counting
+        #[arg(long)]
+        apply: bool,
+    },
     /// Show loaded boring.json config (for debugging / migration verification)
     Config,
     /// Graph projection — write Postgres doc↔doc relations as wiki relates_to wikilinks (Obsidian)
@@ -1201,7 +1209,16 @@ async fn main() -> Result<()> {
         Cmd::Graph { query } => {
             let store = store.as_ref().context(VEC_OFF)?;
             let ol = llm::Llm::from_config(&cfg);
-            graph::run(store, &ol, &query).await?;
+            graph::run(
+                store,
+                &ol,
+                Some(std::path::Path::new(&vault_wiki_dir(
+                    config::env_set("BORING_VAULT_DIR").as_deref(),
+                    config::env_set("HOME").as_deref(),
+                )?)),
+                &query,
+            )
+            .await?;
         }
         Cmd::Sync => {
             let store = store.as_ref().context(VEC_OFF)?;
@@ -1212,7 +1229,7 @@ async fn main() -> Result<()> {
             let corpus = [vault_wiki_dir(vault_dir.as_deref(), home_dir.as_deref())?];
             let is = ingest::run(store, &ol, &cfg, &corpus).await?;
             println!(
-                "sync: ingest(new={} updated={} deleted={} kept_vanished={} chunks={}) graph(tools={} concepts={} claims={} claims_unchanged={} edges={})",
+                "sync: ingest(new={} updated={} deleted={} kept_vanished={} chunks={}) graph(tools={} concepts={} claims={} claims_unchanged={} mentions={} edges={})",
                 is.new,
                 is.updated,
                 is.deleted,
@@ -1222,6 +1239,7 @@ async fn main() -> Result<()> {
                 is.concepts,
                 is.claims,
                 is.claims_unchanged,
+                is.mentions,
                 is.edges,
             );
             let ss = store.semantic_stats().await?;
@@ -1364,6 +1382,18 @@ async fn main() -> Result<()> {
                 gc.claim_edges,
                 gc.total()
             );
+        }
+        Cmd::MentionsClear { apply } => {
+            let store = store.as_ref().context(VEC_OFF)?;
+            let held = store.mention_edge_count().await?;
+            if apply {
+                let removed = store.clear_mention_edges().await?;
+                println!("mentions-clear: deleted {removed} of {held} mentions edges");
+            } else {
+                println!(
+                    "mentions-clear (dry-run): {held} mentions edges would be deleted; pass --apply"
+                );
+            }
         }
         Cmd::Config => {
             println!(

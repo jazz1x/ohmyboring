@@ -558,6 +558,10 @@ impl SurrealClient {
     }
 }
 
+/// `edge` filter of the readers that count the nodes two notes share: a `mentions` edge (a note
+/// naming another by number) is a pointer, not a shared node (C-ONTO1-O2).
+pub(super) const NOT_MENTIONS: &str = "kind != 'mentions'";
+
 /// A SurrealQL string literal: quoted, with the characters a string cannot hold raw escaped.
 pub(super) fn text(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
