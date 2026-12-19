@@ -21,7 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use drudge::config::{BoringConfig, SurrealConfig};
 use drudge::graph::{self, LINKED_CAP};
 use drudge::ingest::{DefaultChunker, Embed, FrontmatterGraphExtractor, run_with};
-use drudge::store::{Store, SurrealClient, VectorRoute};
+use drudge::store::{
+    CLAIM_BATCH, Store, SurrealClient, VectorRoute, brief_sql, claim_sql, decision_sql,
+    link_edge_sql,
+};
 use serde_json::json;
 use tempfile::tempdir;
 use tokio_postgres::NoTls;
@@ -278,6 +281,49 @@ async fn scenario(store: &Store, raw: &Raw) {
         "without a vault directory the number cannot be placed"
     );
 
+    // A number with no note is said, not answered by another note in silence.
+    assert!(plain.named_not_found.is_empty(), "no number, none missing");
+    assert_eq!(missing.named_not_found, ["wiki-7999"], "the unknown number");
+    let found = graph::query(store, &ask, wiki, &id(1)).await.unwrap();
+    assert!(found.named_not_found.is_empty(), "a number with its note");
+    let some = graph::query(
+        store,
+        &ask,
+        wiki,
+        &format!("wiki-7998 then {} and wiki-7999", id(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        some.hit, found.hit,
+        "the number that has a note is the entry"
+    );
+    assert_eq!(
+        some.named_not_found,
+        ["wiki-7998", "wiki-7999"],
+        "only the numbers with no note, in question order"
+    );
+    let two_found = graph::query(store, &ask, wiki, &format!("{} then {}", id(2), id(1)))
+        .await
+        .unwrap();
+    assert!(
+        two_found.hit.starts_with(&b) && two_found.named_not_found.is_empty(),
+        "two notes named: the first one in the question is the entry: {}",
+        two_found.hit
+    );
+    let same_note_twice = graph::query(store, &ask, wiki, "wiki-7001 and wiki-00000007001")
+        .await
+        .unwrap();
+    assert!(
+        same_note_twice.named_not_found.is_empty(),
+        "one note under two spellings is one number"
+    );
+    assert_eq!(
+        nowhere.named_not_found,
+        [id(1)],
+        "no vault directory to place a number in: it is listed"
+    );
+
     // Links to a note whose `document` row is gone (a delete that died half way leaves the
     // edges): the note is not shown and not counted, in either direction.
     let (ghost_in, ghost_out) = (path(8), path(9));
@@ -418,4 +464,72 @@ async fn pg_neighbors_enter_at_a_named_note_and_list_its_links() {
 async fn surreal_neighbors_enter_at_a_named_note_and_list_its_links() {
     let (store, raw) = surreal_store().await;
     scenario(&store, &raw).await;
+}
+
+/// The plan of one statement, as text (`EXPLAIN` goes before the closing `;`).
+async fn plan_of(client: &SurrealClient, sql: &str) -> String {
+    let explain = format!("{} EXPLAIN;", sql.trim_end().trim_end_matches(';'));
+    client
+        .run(&explain)
+        .await
+        .expect("explain")
+        .remove(0)
+        .to_string()
+}
+
+/// No read of a `neighbors` answer walks a whole table or an index of every row, on Surreal.
+/// The planner turns an `INSIDE` list of 33 or more values into a table scan, which is why the
+/// claim read takes 32 notes at a time; the control below shows the check can see a scan.
+#[tokio::test]
+#[ignore = "needs a throwaway pg + surreal: see the run command in this file's header"]
+async fn surreal_neighbors_reads_walk_no_table() {
+    let (_store, raw) = surreal_store().await;
+    let client = match raw {
+        Raw::Surreal(client) => Some(client),
+        Raw::Pg(_) => None,
+    }
+    .expect("the Surreal fixture hands out a Surreal client");
+    let paths: Vec<String> = (0..40).map(|n| format!("/vault/wiki-{n:011}.md")).collect();
+    let mut statements = vec![
+        (
+            "outgoing links",
+            link_edge_sql(&paths[0], true),
+            "IndexScan",
+        ),
+        (
+            "incoming links",
+            link_edge_sql(&paths[0], false),
+            "IndexScan",
+        ),
+        ("document rows", brief_sql(&paths), "SourceExpr"),
+        ("decision nodes", decision_sql(&paths), "SourceExpr"),
+    ];
+    // 1 to 40 notes shown: every size the answer sends, in the batches it sends them in.
+    for shown in [1, 5, 32, 33, 40] {
+        for chunk in paths[..shown].chunks(CLAIM_BATCH) {
+            statements.push(("claims", claim_sql(chunk), "IndexScan"));
+        }
+    }
+    for (what, sql, wanted) in &statements {
+        let plan = plan_of(&client, sql).await;
+        for scan in ["TableScan", "DynamicScan"] {
+            assert!(
+                !plan.contains(scan),
+                "{what} reads a whole table ({scan}): {plan}"
+            );
+        }
+        assert!(
+            plan.contains(wanted),
+            "{what} does not show {wanted}: {plan}"
+        );
+        assert!(
+            !plan.contains("starts_with"),
+            "{what} filters every row it reaches by a function: {plan}"
+        );
+    }
+    let past_the_batch = plan_of(&client, &claim_sql(&paths[..=CLAIM_BATCH])).await;
+    assert!(
+        past_the_batch.contains("TableScan"),
+        "control: one note past the batch is a table scan: {past_the_batch}"
+    );
 }

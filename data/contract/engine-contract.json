@@ -377,7 +377,7 @@
     "neighbors": {
       "properties": {
         "query": {
-          "description": "topic or document to anchor traversal on; a wiki-NNNN number in it anchors on that note (no embedding)",
+          "description": "topic or document to anchor traversal on; a wiki-NNNN number in it anchors on that note (no embedding); a number with no stored note is listed in named_not_found",
           "type": "string"
         }
       },

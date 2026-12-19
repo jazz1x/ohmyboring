@@ -1612,6 +1612,7 @@ pub(crate) struct GraphResp {
     pub(crate) linked: Vec<crate::graph::LinkedNote>,
     pub(crate) linked_total: usize,
     pub(crate) linked_truncated: bool,
+    pub(crate) named_not_found: Vec<String>,
 }
 
 #[derive(Serialize)]

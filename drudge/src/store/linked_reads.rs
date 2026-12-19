@@ -1,7 +1,11 @@
 //! C-ONTO1-O2b: the reads the `neighbors` tool adds — the notes one note is linked to by a
 //! `mentions` or `supersedes` edge, in both directions, and what each of them is (title, kind,
 //! decision, handoff). One read per route: pg SQL on `edge`/`node`/`document`, or the same rows
-//! from Surreal. The incoming side is found by `dst` (index `edge_dst` on both backends).
+//! from Surreal. On Surreal no read walks a whole table: the outgoing side is a `src =` point read
+//! (index `edge_src`), the incoming side a `dst =` point read (index `edge_dst`), claims are asked
+//! for at most `CLAIM_BATCH` sources at a time (past 32 values an `INSIDE` list is planned as a
+//! table scan), and `document`/`node` rows are fetched by record id (`records_by_cid`), because a
+//! `WHERE source_path IN [...]` or `cid INSIDE [...]` on those tables is a table scan too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,11 +13,15 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::vector_route::VectorRoute;
-use super::vector_surreal::{SurrealClient, first_statement, text, texts};
+use super::vector_surreal::{SurrealClient, first_statement, records_by_cid, text, texts};
 use super::{MENTIONS_KIND, Store};
 
 /// The edge kinds a note is linked to other notes by: what it names and what it replaced.
 pub const LINK_KINDS: [&str; 2] = ["supersedes", MENTIONS_KIND];
+
+/// Most sources one `claims` read names: the planner walks an `INSIDE` list through the `edge_src`
+/// index up to 32 values and reads the whole table from 33.
+pub const CLAIM_BATCH: usize = 32;
 
 /// Tags that mark a session hand-over note (both spellings exist in the vault).
 const HANDOFF_TAGS: [&str; 2] = ["session-handoff", "session_handoff"];
@@ -151,6 +159,56 @@ impl Store {
     }
 }
 
+// The Surreal reads of a `neighbors` answer, one function per statement, so the plan of each can
+// be asked for (`EXPLAIN`) on exactly the text the engine sends. None of them reads a whole table:
+// the edge reads go through `edge_src` / `edge_dst`, the claim read names at most `CLAIM_BATCH`
+// sources, and the `document` / `node` rows are fetched by record id.
+
+/// The links of `path` in one direction: it names / replaced `other` (`outgoing`), or `other`
+/// names / replaced it.
+#[must_use]
+pub fn link_edge_sql(path: &str, outgoing: bool) -> String {
+    let doc_id = text(&format!("doc:{path}"));
+    let kinds: Vec<String> = LINK_KINDS.iter().map(|k| (*k).to_owned()).collect();
+    let (shown, held) = if outgoing {
+        ("dst", "src")
+    } else {
+        ("src", "dst")
+    };
+    format!(
+        "SELECT {shown} AS other, kind FROM edge WHERE {held} = {doc_id} AND kind INSIDE {k};",
+        k = texts(&kinds)
+    )
+}
+
+/// The `document` rows of `paths` (at most 500), by record id.
+#[must_use]
+pub fn brief_sql(paths: &[String]) -> String {
+    format!(
+        "SELECT source_path, title, project, kind, tags FROM {};",
+        records_by_cid("document", paths)
+    )
+}
+
+/// The `claims` edges of at most [`CLAIM_BATCH`] notes.
+#[must_use]
+pub fn claim_sql(paths: &[String]) -> String {
+    let ids: Vec<String> = paths.iter().map(|p| format!("doc:{p}")).collect();
+    format!(
+        "SELECT src, dst FROM edge WHERE kind = 'claims' AND src INSIDE {};",
+        texts(&ids)
+    )
+}
+
+/// Which of the claim nodes `claim_ids` (at most 500) state a decision, by record id.
+#[must_use]
+pub fn decision_sql(claim_ids: &[String]) -> String {
+    format!(
+        "SELECT cid FROM {} WHERE outcome = 'decision';",
+        records_by_cid("node", claim_ids)
+    )
+}
+
 #[derive(Deserialize)]
 struct OtherKind {
     other: String,
@@ -182,13 +240,10 @@ struct Cid {
 impl SurrealClient {
     /// `Store::link_edges`.
     pub(super) async fn link_edges(&self, path: &str) -> Result<Vec<LinkEdge>> {
-        let doc_id = text(&format!("doc:{path}"));
-        let kinds: Vec<String> = LINK_KINDS.iter().map(|k| (*k).to_owned()).collect();
         let sql = format!(
-            "SELECT dst AS other, kind FROM edge WHERE src = {doc_id} AND kind INSIDE {k};
-             SELECT src AS other, kind FROM edge WHERE dst = {doc_id} AND kind INSIDE {k}
-                 AND string::starts_with(src, 'doc:');",
-            k = texts(&kinds)
+            "{} {}",
+            link_edge_sql(path, true),
+            link_edge_sql(path, false)
         );
         let mut answers = self.rows::<OtherKind>(&sql).await?.into_iter();
         let mut out = Vec::new();
@@ -211,37 +266,37 @@ impl SurrealClient {
     pub(super) async fn note_briefs(&self, paths: &[String]) -> Result<HashMap<String, NoteBrief>> {
         let mut briefs = HashMap::new();
         for batch in paths.chunks(500) {
-            let sql = format!(
-                "SELECT source_path, title, project, kind, tags FROM document WHERE source_path IN {};",
-                texts(batch)
-            );
+            let sql = brief_sql(batch);
             for r in first_statement(&sql, self.rows::<BriefRow>(&sql).await?)? {
                 briefs.insert(
                     r.source_path,
                     NoteBrief::of(r.title, r.project, r.kind, &r.tags),
                 );
             }
-            let ids: Vec<String> = batch.iter().map(|p| format!("doc:{p}")).collect();
-            let edge_sql = format!(
-                "SELECT src, dst FROM edge WHERE kind = 'claims' AND src INSIDE {};",
-                texts(&ids)
-            );
-            let claims: Vec<EdgeEnds> =
-                first_statement(&edge_sql, self.rows::<EdgeEnds>(&edge_sql).await?)?;
-            let dsts: Vec<String> = claims.iter().map(|e| e.dst.clone()).collect();
-            let node_sql = format!(
-                "SELECT cid FROM node WHERE outcome = 'decision' AND cid INSIDE {};",
-                texts(&dsts)
-            );
-            let decisions: HashSet<String> =
+        }
+        let mut claims: Vec<EdgeEnds> = Vec::new();
+        for batch in paths.chunks(CLAIM_BATCH) {
+            let edge_sql = claim_sql(batch);
+            claims.extend(first_statement(
+                &edge_sql,
+                self.rows::<EdgeEnds>(&edge_sql).await?,
+            )?);
+        }
+        let mut dsts: Vec<String> = claims.iter().map(|e| e.dst.clone()).collect();
+        dsts.sort();
+        dsts.dedup();
+        let mut decisions: HashSet<String> = HashSet::new();
+        for batch in dsts.chunks(500) {
+            let node_sql = decision_sql(batch);
+            decisions.extend(
                 first_statement(&node_sql, self.rows::<Cid>(&node_sql).await?)?
                     .into_iter()
-                    .map(|n| n.cid)
-                    .collect();
-            for e in claims.into_iter().filter(|e| decisions.contains(&e.dst)) {
-                if let Some(brief) = e.src.strip_prefix("doc:").and_then(|p| briefs.get_mut(p)) {
-                    brief.decision = true;
-                }
+                    .map(|n| n.cid),
+            );
+        }
+        for e in claims.into_iter().filter(|e| decisions.contains(&e.dst)) {
+            if let Some(brief) = e.src.strip_prefix("doc:").and_then(|p| briefs.get_mut(p)) {
+                brief.decision = true;
             }
         }
         Ok(briefs)

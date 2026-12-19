@@ -42,7 +42,9 @@ mod vector_surreal;
 
 pub use code_copy_surreal::{CODE_TX_BYTES, CodeFileRow, code_upsert_stmt};
 pub use entity_reads::{ConceptNode, EntityDoc, NoteVector};
-pub use linked_reads::{LINK_KINDS, LinkEdge, NoteBrief};
+pub use linked_reads::{
+    CLAIM_BATCH, LINK_KINDS, LinkEdge, NoteBrief, brief_sql, claim_sql, decision_sql, link_edge_sql,
+};
 pub use log_copy_surreal::{LogCheck, LogCopy};
 pub use measure_reads::{ClosedClaims, HandedEdge, UptakeEdges};
 pub use relates_projection::{FullReason, ProjectionBound, ProjectionScope, ProjectionVia};

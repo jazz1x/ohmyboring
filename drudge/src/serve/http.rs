@@ -795,6 +795,7 @@ pub(crate) async fn handle_graph(
         linked: out.linked,
         linked_total: out.linked_total,
         linked_truncated,
+        named_not_found: out.named_not_found,
     }))
 }
 
