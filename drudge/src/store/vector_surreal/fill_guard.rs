@@ -12,15 +12,15 @@
 //! A new kind of engine write must leave one of these: `every_graph_write_of_the_engine_is_marked`
 //! (tests/vector_fill_guard.rs) lists the graph ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::{
-    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, KEY_PAGE, SurrealClient,
-    first_statement, pg_chunk_keys, pg_claim_row_keys, pg_graph_keys, stale_entries,
+    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, KEY_PAGE, ProjectTable,
+    SurrealClient, first_statement, pg_chunk_keys, pg_claim_row_keys, pg_graph_keys, stale_entries,
 };
 use crate::store::Store;
 
@@ -176,6 +176,31 @@ pub struct SelfCheck {
     pub chunks_without_document: Vec<String>,
     /// Rows of a `chunk_p_*` table that the global `chunk` table lacks.
     pub project_chunks_off: Vec<String>,
+    /// The other way round: a search in that project does not find these.
+    pub short: Vec<ShortTable>,
+}
+
+/// A project table that lacks rows `chunk` has for its project. A project without a table is not
+/// one: its searches read `chunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortTable {
+    pub table: String,
+    /// Chunks of the project.
+    pub chunks: usize,
+    pub missing: Vec<String>,
+}
+
+impl ShortTable {
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!("{} {}/{}", self.table, self.missing.len(), self.chunks)
+    }
+
+    fn seen_twice(mut self, again: &[Self]) -> Option<Self> {
+        let now = again.iter().find(|s| s.table == self.table)?;
+        self.missing.retain(|k| now.missing.contains(k));
+        (!self.missing.is_empty()).then_some(self)
+    }
 }
 
 impl SelfCheck {
@@ -193,7 +218,8 @@ impl SelfCheck {
     fn has_broken(&self) -> bool {
         !(self.claims_off.is_empty()
             && self.chunks_without_document.is_empty()
-            && self.project_chunks_off.is_empty())
+            && self.project_chunks_off.is_empty()
+            && self.short.is_empty())
     }
 
     /// Keep only what `again` also reports: the tables are read one after the other while the
@@ -204,6 +230,10 @@ impl SelfCheck {
             .retain(|k| again.chunks_without_document.contains(k));
         self.project_chunks_off
             .retain(|k| again.project_chunks_off.contains(k));
+        let short = std::mem::take(&mut self.short);
+        self.short = (short.into_iter())
+            .filter_map(|s| s.seen_twice(&again.short))
+            .collect();
         self
     }
 
@@ -219,9 +249,16 @@ impl SelfCheck {
         } else {
             "맞음"
         };
+        let short = if self.short.is_empty() {
+            "0".to_owned()
+        } else {
+            let lines: Vec<String> = self.short.iter().map(ShortTable::line).collect();
+            lines.join(", ")
+        };
         format!(
             "전환 뒤 — pg 는 더 안 쓰이므로 대조하지 않고 Surreal 안에서 봄: document {} · chunk {} · \
-             claim_row {} | claim(open) 어긋남 {} · chunk 의 문서 없음 {} · 프로젝트 표의 chunk 없음 {} | {verdict}",
+             claim_row {} | claim(open) 어긋남 {} · chunk 의 문서 없음 {} · 프로젝트 표의 chunk 없음 {} · \
+             프로젝트 표에 빠진 chunk {short} | {verdict}",
             self.documents,
             self.chunks,
             self.claim_rows,
@@ -236,6 +273,7 @@ impl SelfCheck {
 struct ChunkNote {
     cid: String,
     source_path: String,
+    project: String,
 }
 
 /// Keys of `have` that `known` lacks.
@@ -243,6 +281,27 @@ fn lacking(have: &[String], known: &HashSet<&String>) -> Vec<String> {
     have.iter()
         .filter(|k| !known.contains(k))
         .cloned()
+        .collect()
+}
+
+fn short_tables(notes: &[ChunkNote], held: &BTreeMap<String, Vec<String>>) -> Vec<ShortTable> {
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for note in notes {
+        if let Ok(table) = ProjectTable::parse(&note.project) {
+            let keys = wanted.entry(table.name().to_owned()).or_default();
+            keys.push(note.cid.clone());
+        }
+    }
+    held.iter()
+        .filter_map(|(table, keys)| {
+            let chunks = wanted.get(table)?;
+            let missing = lacking(chunks, &keys.iter().collect());
+            (!missing.is_empty()).then(|| ShortTable {
+                table: table.clone(),
+                chunks: chunks.len(),
+                missing,
+            })
+        })
         .collect()
 }
 
@@ -373,24 +432,19 @@ impl SurrealClient {
     async fn self_check_once(&self) -> Result<SelfCheck> {
         let documents = self.table_keys("document").await?;
         let claim_rows = self.table_keys("claim_row").await?;
-        let notes: HashMap<String, String> = self
-            .paged::<ChunkNote>("SELECT cid, source_path FROM chunk")
-            .await?
-            .into_iter()
-            .map(|c| (c.cid, c.source_path))
-            .collect();
+        let notes = self.chunk_notes().await?;
         let known: HashSet<&String> = documents.iter().collect();
         let chunks_without_document = notes
             .iter()
-            .filter(|(_, path)| !known.contains(path))
-            .map(|(cid, _)| cid.clone())
+            .filter(|c| !known.contains(&c.source_path))
+            .map(|c| c.cid.clone())
             .collect();
-        let in_chunk: HashSet<&String> = notes.keys().collect();
-        let mut project_chunks_off = Vec::new();
-        for table in self.project_tables().await? {
-            let keys = self.table_keys(&super::quote_ident(&table)).await?;
-            project_chunks_off.extend(lacking(&keys, &in_chunk));
-        }
+        let in_chunk: HashSet<&String> = notes.iter().map(|c| &c.cid).collect();
+        let held = self.project_rows().await?;
+        let project_chunks_off = held
+            .values()
+            .flat_map(|keys| lacking(keys, &in_chunk))
+            .collect();
         let searched = stale_entries(&self.surreal_claim_stales().await?);
         let open: ClaimStales = self
             .paged::<CidStale>(
@@ -412,7 +466,35 @@ impl SurrealClient {
             claims_off,
             chunks_without_document,
             project_chunks_off,
+            short: short_tables(&notes, &held),
         })
+    }
+
+    async fn chunk_notes(&self) -> Result<Vec<ChunkNote>> {
+        self.paged("SELECT cid, source_path, project FROM chunk")
+            .await
+    }
+
+    /// Keys of each project table, by table name.
+    async fn project_rows(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut held = BTreeMap::new();
+        for table in self.project_tables().await? {
+            let keys = self.table_keys(&super::quote_ident(&table)).await?;
+            held.insert(table, keys);
+        }
+        Ok(held)
+    }
+
+    /// `SelfCheck::short` for a store the engine has not written: pg has no project tables, so
+    /// comparing with it does not see them.
+    ///
+    /// # Errors
+    /// A read failed.
+    pub async fn short_project_tables(&self) -> Result<Vec<ShortTable>> {
+        Ok(short_tables(
+            &self.chunk_notes().await?,
+            &self.project_rows().await?,
+        ))
     }
 
     /// Every row of a `SELECT` without its own `LIMIT`, a page at a time like `table_keys`.

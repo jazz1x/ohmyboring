@@ -666,6 +666,10 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
     }
     let values = client.claim_row_diff(store).await.context(UNREAD)?;
     println!("{}", values.line());
+    let short = client.short_project_tables().await.context(UNREAD)?;
+    for table in &short {
+        println!("프로젝트 표에 빠진 chunk: {}", table.line());
+    }
     // The base tables `SelfCheck::measured` asks for: two empty sides are equal and say nothing.
     let empty: Vec<&str> = tables
         .iter()
@@ -682,6 +686,10 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         tables.iter().all(store::FillTable::same) && values.same(),
         "vector-check: pg 와 surreal 이 다름 (엔진이 Surreal 에 직접 쓴 흔적은 없음). 전환 전이면 vector-fill 로 맞춤 \
          (pg 에 없는 행이 있으면 스스로 거절함). 전환한 뒤인데 이 줄이 나오면 Surreal 을 잃은 것이니 백업에서 되살릴 것"
+    );
+    anyhow::ensure!(
+        short.is_empty(),
+        "vector-check: pg 와는 같으나 위 프로젝트 표에 행이 빠져 그 프로젝트 검색이 놓침 — vector-fill 이 채움"
     );
     anyhow::ensure!(
         faults.is_empty(),

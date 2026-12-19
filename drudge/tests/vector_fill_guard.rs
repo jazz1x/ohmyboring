@@ -1018,6 +1018,48 @@ async fn the_engine_replaces_a_dead_build_and_waits_for_one_at_work() {
     rig.done().await;
 }
 
+/// Before the cutover the check compares with pg, which has no project tables: one that lacks rows
+/// is told by itself, and the next fill completes it.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_project_table_that_lacks_rows_is_told_and_refilled() {
+    let rig = Rig::new("short").await;
+    let other = "INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
+                   SELECT id || 'x', source_path, 1, origin, 'other', content, embedding FROM chunk;";
+    rig.pg.batch_execute(other).await.unwrap();
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    assert!(rig.drudge(&["vector-check"]).ok);
+
+    let hurt = "DELETE chunk_p_guard WHERE cid = '/w/b.md#0'; DELETE chunk_p_other;";
+    rig.surreal.run(hurt).await.unwrap();
+    let check = rig.drudge(&["vector-check"]);
+    assert!(!check.ok && !check.text.contains("못 잼"), "{}", check.text);
+    for short in ["chunk_p_guard 1/2", "chunk_p_other 2/2"] {
+        assert!(
+            check
+                .text
+                .contains(&format!("프로젝트 표에 빠진 chunk: {short}")),
+            "{}",
+            check.text
+        );
+    }
+    assert!(rig.drudge(&["vector-fill"]).ok);
+    assert!(rig.drudge(&["vector-check"]).ok);
+
+    // A project without a table is searched in `chunk`: nothing is lacking.
+    rig.surreal
+        .run("REMOVE TABLE chunk_p_other;")
+        .await
+        .unwrap();
+    assert!(rig.drudge(&["vector-check"]).ok);
+
+    let unreadable = "DEFINE TABLE chunk_p_odd SCHEMALESS; CREATE chunk_p_odd SET cid = 5;";
+    rig.surreal.run(unreadable).await.unwrap();
+    let check = rig.drudge(&["vector-check"]);
+    assert!(!check.ok && check.text.contains("못 잼"), "{}", check.text);
+    rig.done().await;
+}
+
 /// pg without rows, Surreal without rows: equal, and nothing was measured.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
@@ -1093,6 +1135,12 @@ async fn vector_check_after_the_cutover_judges_surreal_by_itself() {
             "UPSERT chunk_p_guard:x CONTENT (SELECT * OMIT id FROM chunk_p_guard LIMIT 1)[0]; \
              UPDATE chunk_p_guard:x SET cid = 'nowhere';",
             "DELETE chunk_p_guard:x;",
+        ),
+        (
+            "프로젝트 표에 빠진 chunk chunk_p_guard 2/3 | 어긋남",
+            "DELETE chunk_p_guard WHERE cid != '/w/a.md#0';",
+            "FOR $r IN (SELECT * OMIT id FROM chunk) \
+               { UPSERT type::record('chunk_p_guard', $r.cid) CONTENT $r; };",
         ),
     ] {
         rig.surreal.run(hurt).await.expect(what);
