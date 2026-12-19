@@ -400,6 +400,9 @@ impl std::fmt::Debug for Store {
 /// the note body markdown, not as graph nodes — so those edge kinds are gone.
 const SEMANTIC_EDGE_KINDS: [&str; 3] = ["uses", "about", "claims"];
 
+/// `doc —mentions→ doc`: the note's body names the other note by number (C-ONTO1-O2).
+pub const MENTIONS_KIND: &str = "mentions";
+
 const OWNER_SPEAKER_NODE: &str = "person:owner";
 
 const STALE_CLAIM_MIRROR_NODES: &str = "(kind = 'claim' AND id NOT IN (SELECT 'claim:' || subject || ':' || predicate FROM claim)) \
@@ -622,6 +625,28 @@ impl DocLookup<'_> {
                 .collect()),
             Self::Surreal(client) => client.known_paths(paths).await,
         }
+    }
+
+    /// The paths a note's `mentions` edges reach, sorted.
+    pub async fn mention_targets(self, c: &impl GenericClient, path: &str) -> Result<Vec<String>> {
+        let mut found: Vec<String> = match self {
+            Self::Pg => c
+                .query(
+                    "SELECT dst FROM edge WHERE src = $1 AND kind = 'mentions';",
+                    &[&doc_node_id(path)],
+                )
+                .await
+                .context("mention targets")?
+                .iter()
+                .map(|r| {
+                    let dst: String = r.get(0);
+                    dst.strip_prefix("doc:").unwrap_or(&dst).to_owned()
+                })
+                .collect(),
+            Self::Surreal(client) => client.mention_targets(path).await?,
+        };
+        found.sort();
+        Ok(found)
     }
 
     /// Apply graph writes where the backend keeps `node` and `edge` (C0b1 bundle 2): on pgvector
@@ -1893,11 +1918,13 @@ impl Store {
             .query(
                 "WITH self_nodes AS (
                      SELECT dst FROM edge WHERE src = $1
+                     AND kind <> 'mentions'
                      AND dst NOT LIKE 'project:%' AND dst NOT LIKE 'topic:%'
                  )
                  SELECT e.src, count(*) AS shared
                  FROM edge e JOIN self_nodes sn ON e.dst = sn.dst
-                 WHERE e.src <> $1 AND e.src LIKE 'doc:%'
+                 WHERE e.src <> $1 AND e.kind <> 'mentions'
+                 AND e.src LIKE 'doc:%'
                  GROUP BY e.src
                  HAVING count(*) >= 2
                  ORDER BY shared DESC, e.src ASC
@@ -2033,12 +2060,14 @@ impl Store {
             .query(
                 "WITH self_nodes AS (
                      SELECT dst FROM edge WHERE src = $1
+                     AND kind <> 'mentions'
                      AND dst NOT LIKE 'project:%' AND dst NOT LIKE 'topic:%'
                  ),
                  ranked AS (
                      SELECT e.src AS doc_node, count(*) AS shared
                      FROM edge e JOIN self_nodes sn ON e.dst = sn.dst
-                     WHERE e.src <> $1 AND e.src LIKE 'doc:%'
+                     WHERE e.src <> $1 AND e.kind <> 'mentions'
+                     AND e.src LIKE 'doc:%'
                      GROUP BY e.src HAVING count(*) >= 2 ORDER BY shared DESC, e.src ASC LIMIT $2
                  )
                  SELECT d.source_path, d.project, d.tags,
@@ -5042,6 +5071,57 @@ impl Store {
                 }],
             )
             .await
+    }
+
+    /// A note's `mentions` edges become exactly `targets` (paths with a `document` row): the old
+    /// ones go and the new ones are written in one graph write. `mentions` is not a
+    /// `SEMANTIC_EDGE_KINDS` member: that list also feeds neighbour labels and the Surreal dirty
+    /// bump, and `clear_semantic_edges_on` must leave these edges alone.
+    pub async fn replace_mentions_on(
+        lookup: DocLookup<'_>,
+        c: &impl GenericClient,
+        doc_path: &str,
+        targets: &[String],
+    ) -> Result<()> {
+        let src = doc_node_id(doc_path);
+        let mut ops = vec![GraphOp::DeleteEdgesFrom {
+            src: src.clone(),
+            kinds: vec![MENTIONS_KIND.to_owned()],
+        }];
+        ops.extend(
+            targets
+                .iter()
+                .map(|t| GraphOp::edge(&src, &doc_node_id(t), MENTIONS_KIND, None)),
+        );
+        lookup.graph(c, &ops).await
+    }
+
+    /// How many `mentions` edges the active backend holds.
+    pub async fn mention_edge_count(&self) -> Result<usize> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                let db = self.db().await?;
+                count_edge_kind(&db, MENTIONS_KIND).await
+            }
+            VectorRoute::Surreal(client) => client.edge_kind_count(MENTIONS_KIND).await,
+        }
+    }
+
+    /// Delete every `mentions` edge on the active backend (the revert of C-ONTO1-O2); returns how
+    /// many went. Other edge kinds, `supersedes` included, are untouched.
+    pub async fn clear_mention_edges(&self) -> Result<usize> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                let n = self
+                    .db()
+                    .await?
+                    .execute("DELETE FROM edge WHERE kind = $1;", &[&MENTIONS_KIND])
+                    .await
+                    .context("clear mention edges")?;
+                Ok(usize::try_from(n).unwrap_or(usize::MAX))
+            }
+            VectorRoute::Surreal(client) => client.delete_edges_of_kind(MENTIONS_KIND).await,
+        }
     }
 
     // ── semantic edges (doc → entity) ───────────────────────────────────────────

@@ -535,8 +535,10 @@ shared AS (
     SELECT substr(e2.src, 5) AS p
     FROM edge e1
     JOIN edge e2 ON e2.dst = e1.dst AND e2.src <> e1.src AND e2.src LIKE 'doc:%'
+      AND e2.kind <> 'mentions'
     LEFT JOIN relates_projection_bound b ON b.src = substr(e2.src, 5)
     WHERE e1.src IN (SELECT 'doc:' || p FROM changed)
+      AND e1.kind <> 'mentions'
       AND e1.dst NOT LIKE 'project:%' AND e1.dst NOT LIKE 'topic:%'
     GROUP BY e1.src, e2.src, b.graph_kth_shared, b.graph_kth_src
     HAVING count(*) >= 2
