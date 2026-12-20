@@ -2781,6 +2781,13 @@ impl SurrealClient {
             .chunk_tables_to_write_over(&project_tables, dim)
             .await?;
         self.begin_wipe(&marked_tables(), wipe).await?;
+        // `REMOVE TABLE claim` below deletes its rows and the HNSW index in one in-memory
+        // transaction: 91,953 claims of 1,024 dimensions took 3.1 GiB of server memory on top of
+        // what the server held, and killed a 5 GiB server (C-SUR-REFILL1). Emptied in batches first.
+        if self.table_names().await?.iter().any(|t| t == "claim") {
+            let old_claims = self.table_keys("claim").await?;
+            self.delete_rows("claim", &old_claims).await?;
+        }
         self.run_retrying(&format!(
             "REMOVE TABLE IF EXISTS node;
              {NODE_DDL}
