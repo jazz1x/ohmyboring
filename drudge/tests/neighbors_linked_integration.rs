@@ -11,11 +11,13 @@
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::too_many_lines,
-    clippy::many_single_char_names
+    clippy::many_single_char_names,
+    clippy::await_holding_lock
 )]
 
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::{BoringConfig, SurrealConfig};
@@ -23,13 +25,20 @@ use drudge::graph::{self, LINKED_CAP};
 use drudge::ingest::{DefaultChunker, Embed, FrontmatterGraphExtractor, run_with};
 use drudge::store::{
     CLAIM_BATCH, Store, SurrealClient, VectorRoute, brief_sql, claim_sql, decision_sql,
-    link_edge_sql,
+    known_documents_sql, link_edge_sql,
 };
 use serde_json::json;
 use tempfile::tempdir;
 use tokio_postgres::NoTls;
 
 const DIM: usize = 1024;
+
+/// `pg_store` empties the shared database, so the pg tests of this file run one at a time.
+static PG_SERIAL: Mutex<()> = Mutex::new(());
+
+fn pg_serial() -> MutexGuard<'static, ()> {
+    PG_SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The same non-zero vector for every text: the vector top-1 is then whichever chunk the index
 /// returns first, the same for every question. Counts its calls.
@@ -455,6 +464,7 @@ async fn pg_neighbors_enter_at_a_named_note_and_list_its_links() {
         eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
         return;
     }
+    let _serial = pg_serial();
     let (store, raw) = pg_store().await;
     scenario(&store, &raw).await;
 }
@@ -490,6 +500,9 @@ async fn surreal_neighbors_reads_walk_no_table() {
     }
     .expect("the Surreal fixture hands out a Surreal client");
     let paths: Vec<String> = (0..40).map(|n| format!("/vault/wiki-{n:011}.md")).collect();
+    let many: Vec<String> = (0..500)
+        .map(|n| format!("/vault/wiki-{n:011}.md"))
+        .collect();
     let mut statements = vec![
         (
             "outgoing links",
@@ -502,6 +515,12 @@ async fn surreal_neighbors_reads_walk_no_table() {
             "IndexScan",
         ),
         ("document rows", brief_sql(&paths), "SourceExpr"),
+        ("known documents", known_documents_sql(&paths), "SourceExpr"),
+        (
+            "known documents, a full batch",
+            known_documents_sql(&many),
+            "SourceExpr",
+        ),
         ("decision nodes", decision_sql(&paths), "SourceExpr"),
     ];
     // 1 to 40 notes shown: every size the answer sends, in the batches it sends them in.
@@ -532,4 +551,71 @@ async fn surreal_neighbors_reads_walk_no_table() {
         past_the_batch.contains("TableScan"),
         "control: one note past the batch is a table scan: {past_the_batch}"
     );
+}
+
+/// A question that names many numbers is answered by one lookup, and the answer is what the
+/// numbers say one by one: the first number that has a note is the entry, the others with no note
+/// are listed in question order. Notes sit at eleven digits, the question names four.
+async fn many_numbers(store: &Store) {
+    let dir = tempdir().expect("vault dir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let number = |i: u32| 3000 + i;
+    let stored = |i: u32| i % 3 == 1;
+    let path = |i: u32| format!("{root}/wiki-{:011}.md", number(i));
+    for i in (0..500).filter(|i| stored(*i)) {
+        fs::write(path(i), note(&format!("n{i}"), &[], None, "body")).unwrap();
+    }
+    let embed = FixedEmbed(AtomicUsize::new(0));
+    sync(store, &embed, &root).await;
+    let wiki = Some(dir.path());
+    for count in [0_u32, 1, 33, 118, 500] {
+        let question = (0..count)
+            .map(|i| format!("wiki-{:04}", number(i)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (anchor, missing) = graph::named_anchor(store, wiki, &question).await.unwrap();
+        let want_anchor = (0..count).find(|i| stored(*i)).map(path);
+        let want_missing: Vec<String> = (0..count)
+            .filter(|i| !stored(*i))
+            .map(|i| format!("wiki-{:04}", number(i)))
+            .collect();
+        assert_eq!(anchor, want_anchor, "{count} numbers: the entry note");
+        assert_eq!(missing, want_missing, "{count} numbers: the unanswered");
+        if count >= 33 {
+            let ask = FixedEmbed(AtomicUsize::new(0));
+            let out = graph::query(store, &ask, wiki, &question).await.unwrap();
+            assert_eq!(out.named_not_found, want_missing, "{count} numbers: answer");
+            assert!(
+                out.hit.starts_with(&path(1)),
+                "{count} numbers: {}",
+                out.hit
+            );
+            assert_eq!(
+                ask.0.load(Ordering::SeqCst),
+                0,
+                "no embedding for a named note"
+            );
+        }
+    }
+    for i in (0..500).filter(|i| stored(*i)) {
+        store.delete_document(&path(i)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pg_many_numbers_in_one_question() {
+    if std::env::var("BORING_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    }
+    let _serial = pg_serial();
+    let (store, _raw) = pg_store().await;
+    many_numbers(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway pg + surreal: see the run command in this file's header"]
+async fn surreal_many_numbers_in_one_question() {
+    let (store, _raw) = surreal_store().await;
+    many_numbers(&store).await;
 }

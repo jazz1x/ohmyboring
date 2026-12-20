@@ -181,6 +181,16 @@ pub fn link_edge_sql(path: &str, outgoing: bool) -> String {
     )
 }
 
+/// `source_path`, `author` and `updated_us` of the `document` rows of `paths` (at most 500), by
+/// record id: what `known_paths` and the author reads ask.
+#[must_use]
+pub fn known_documents_sql(paths: &[String]) -> String {
+    format!(
+        "SELECT source_path, author, updated_us FROM {};",
+        records_by_cid("document", paths)
+    )
+}
+
 /// The `document` rows of `paths` (at most 500), by record id.
 #[must_use]
 pub fn brief_sql(paths: &[String]) -> String {
