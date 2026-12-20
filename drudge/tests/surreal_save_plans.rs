@@ -303,3 +303,174 @@ async fn a_note_of_any_number_of_slots_is_saved_restated_and_sealed() {
         }
     }
 }
+
+async fn put_note(c: &SurrealClient, path: &str, e: &[f32]) {
+    use drudge::store::{NoteChunk, NoteWrite};
+    let id = format!("{path}#0");
+    let chunk = [NoteChunk {
+        id: &id,
+        content: "c",
+        embedding: e,
+    }];
+    c.write_note(&NoteWrite {
+        path,
+        origin: "personal",
+        project: "revive",
+        kind: "note",
+        title: None,
+        tags: &[],
+        sha: "s",
+        author: "agent",
+        updated_us: 1,
+        chunks: &chunk,
+        dim: DIM,
+    })
+    .await
+    .unwrap();
+}
+
+async fn put_claim(c: &SurrealClient, path: &str, i: usize, vf: i64, e: &[f32]) {
+    use drudge::store::ClaimWrite;
+    c.claim_slot_upsert(&ClaimWrite {
+        subject: &format!("revive/s{i}"),
+        predicate: "state",
+        value: "a long enough value to count as a statement",
+        source_path: path,
+        valid_from_us: vf,
+        embedding: e,
+        kind: "fact",
+        confidence: "certain",
+        anchor: None,
+        anchor_hash: None,
+        anchor_symbol: None,
+    })
+    .await
+    .unwrap();
+}
+
+/// Sealing a note hands each of its slots back to the row it had closed, and in a note of many
+/// slots those rows are in many other notes: each slot's own condition reads its own past row, and
+/// a read that kept only the first condition's rows brought back 24 of 60 and no test noticed
+/// (every slot's past note was the same one). Here every slot has a past note of its own.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn sealing_a_note_brings_back_the_past_row_of_every_slot_each_from_its_own_note() {
+    use drudge::store::TxPlace;
+    const SLOTS: usize = 60;
+    let c = client("save_revive").await;
+    let e = embedding(0.25);
+    let (old, new) = ("/revive/old.md", "/revive/new.md");
+    put_note(&c, old, &e).await;
+    put_note(&c, new, &e).await;
+    for i in 0..SLOTS {
+        let past = format!("/revive/p{i}.md");
+        put_note(&c, &past, &e).await;
+        put_claim(&c, &past, i, 500, &e).await;
+        put_claim(&c, old, i, 1000, &e).await;
+    }
+    let closed = "SELECT VALUE count() FROM claim_row WHERE string::starts_with(source_path, '/revive/p') AND superseded_us != NONE GROUP ALL;";
+    assert_eq!(
+        c.run(closed).await.unwrap()[0],
+        json!([SLOTS]),
+        "the old note's rows closed every past row"
+    );
+    let key = format!("doc:{new}\u{1f}doc:{old}\u{1f}supersedes");
+    c.write_retrying(
+        TxPlace::Doc,
+        &format!(
+            "UPSERT type::record('edge', {k}) CONTENT {{cid: {k}, src: {s}, dst: {d}, kind: 'supersedes'}};",
+            k = json!(key),
+            s = json!(format!("doc:{new}")),
+            d = json!(format!("doc:{old}"))
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.seal_note(new, old).await.unwrap(), SLOTS);
+    let back = c
+        .run(
+            "SELECT VALUE count() FROM claim_row WHERE string::starts_with(source_path, '/revive/p') AND superseded_us = NONE GROUP ALL; \
+             SELECT VALUE count() FROM claim WHERE string::starts_with(source_path, '/revive/p') GROUP ALL;",
+        )
+        .await
+        .unwrap();
+    assert_eq!(back[0], json!([SLOTS]), "past rows open again in claim_row");
+    assert_eq!(back[1], json!([SLOTS]), "and in the vector claim table");
+}
+
+/// A seal's request names the spellings of the slots the note holds, not every pair of the table:
+/// with 60,000 other pairs (6 MB as text) beside a three-slot note it went out over the server's
+/// body limit (HTTP 413; 4.4 MB at production size) and nothing was sealed.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_seal_does_not_carry_the_pairs_of_slots_the_note_does_not_hold() {
+    use drudge::store::{ClaimWrite, NoteChunk, NoteWrite, TxPlace};
+    let c = client("save_wide").await;
+    let e = embedding(0.75);
+    for start in (0..60_000).step_by(2_000) {
+        let rows: Vec<_> = (start..start + 2_000)
+            .map(|k| {
+                json!({"cid": format!("other{k}"), "subject": format!("unrelated subject {k} {}", "x".repeat(70)),
+                       "predicate": "state", "value": "v", "source_path": "/other.md", "valid_from_us": 1,
+                       "kind": "fact", "confidence": "certain", "era": "unanchored", "via": "surreal"})
+            })
+            .collect();
+        c.run(&format!("INSERT INTO claim_row {};", json!(rows)))
+            .await
+            .unwrap();
+    }
+    let (old, new) = ("/wide/old.md", "/wide/new.md");
+    for path in [old, new] {
+        let id = format!("{path}#0");
+        let chunk = [NoteChunk {
+            id: &id,
+            content: "c",
+            embedding: &e,
+        }];
+        c.write_note(&NoteWrite {
+            path,
+            origin: "personal",
+            project: "wide",
+            kind: "note",
+            title: None,
+            tags: &[],
+            sha: "s",
+            author: "agent",
+            updated_us: 1,
+            chunks: &chunk,
+            dim: DIM,
+        })
+        .await
+        .unwrap();
+    }
+    for i in 0..3 {
+        c.claim_slot_upsert(&ClaimWrite {
+            subject: &format!("wide/s{i}"),
+            predicate: "state",
+            value: "a long enough value to count as a statement",
+            source_path: old,
+            valid_from_us: 1000,
+            embedding: &e,
+            kind: "fact",
+            confidence: "certain",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        })
+        .await
+        .unwrap();
+    }
+    let key = format!("doc:{new}\u{1f}doc:{old}\u{1f}supersedes");
+    c.write_retrying(
+        TxPlace::Doc,
+        &format!(
+            "UPSERT type::record('edge', {k}) CONTENT {{cid: {k}, src: {s}, dst: {d}, kind: 'supersedes'}};",
+            k = json!(key),
+            s = json!(format!("doc:{new}")),
+            d = json!(format!("doc:{old}"))
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.seal_note(new, old).await.unwrap(), 3);
+}

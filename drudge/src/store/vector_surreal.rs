@@ -907,25 +907,33 @@ impl SurrealClient {
         statements: &[String],
     ) -> Result<Vec<Vec<T>>> {
         let mut answers = Vec::with_capacity(statements.len());
-        let mut request = String::new();
-        let mut in_request = 0;
-        for statement in statements {
-            if in_request > 0
-                && (request.len() + statement.len() > REQUEST_BYTES
-                    || in_request == REQUEST_STATEMENTS)
-            {
-                answers.extend(self.rows::<T>(&request).await?);
-                request.clear();
-                in_request = 0;
-            }
-            request.push_str(statement);
-            in_request += 1;
-        }
-        if !request.is_empty() {
+        for request in requests_of(statements) {
             answers.extend(self.rows::<T>(&request).await?);
         }
         Ok(answers)
     }
+}
+
+/// The statements joined into requests of at most `REQUEST_STATEMENTS` statements and, but for a
+/// statement that is longer alone, `REQUEST_BYTES` bytes, in order.
+fn requests_of(statements: &[String]) -> Vec<String> {
+    let mut requests = Vec::new();
+    let mut request = String::new();
+    let mut in_request = 0;
+    for statement in statements {
+        if in_request > 0
+            && (request.len() + statement.len() > REQUEST_BYTES || in_request == REQUEST_STATEMENTS)
+        {
+            requests.push(std::mem::take(&mut request));
+            in_request = 0;
+        }
+        request.push_str(statement);
+        in_request += 1;
+    }
+    if !request.is_empty() {
+        requests.push(request);
+    }
+    requests
 }
 
 /// Of one source chunk's candidates, the ones that can be the nearest chunk of their note: its
@@ -2991,6 +2999,44 @@ impl SurrealClient {
             },
             self.surreal_keys().await?,
         ))
+    }
+}
+
+/// A note of a thousand chunks sends a thousand searches; the server holds a request's answers
+/// whole, so no request may carry more than `REQUEST_STATEMENTS` of them, however small each is.
+#[cfg(test)]
+mod request_limits {
+    use super::*;
+
+    fn count(request: &str) -> usize {
+        request.matches(';').count()
+    }
+
+    #[test]
+    fn a_request_holds_at_most_the_statement_limit_however_short_they_are() {
+        let statements: Vec<String> = (0..1000).map(|i| format!("RETURN {i};")).collect();
+        let requests = requests_of(&statements);
+        assert_eq!(count(&requests.concat()), 1000, "no statement lost");
+        assert_eq!(requests.concat(), statements.concat(), "order kept");
+        // The limit is written out here: a test that reads it from the constant cannot fail on it.
+        assert_eq!(requests.len(), 32, "1000 statements, 32 to a request");
+        for r in &requests {
+            assert!(count(r) <= 32, "{} statements", count(r));
+        }
+    }
+
+    #[test]
+    fn a_request_stays_under_the_byte_limit_unless_one_statement_is_longer_alone() {
+        // 384 KiB written out, as the statement limit is: the server refuses a body over 1 MiB.
+        let limit = 384 * 1024;
+        let long = format!("RETURN '{}';", "x".repeat(limit / 4));
+        let statements: Vec<String> = (0..10).map(|_| long.clone()).collect();
+        let requests = requests_of(&statements);
+        assert_eq!(requests.concat(), statements.concat());
+        assert!(requests.len() >= 3, "{} requests", requests.len());
+        assert!(requests.iter().all(|r| r.len() <= limit));
+        let huge = vec![format!("RETURN '{}';", "x".repeat(limit * 2)); 2];
+        assert_eq!(requests_of(&huge).len(), 2, "a long statement goes alone");
     }
 }
 

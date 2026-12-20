@@ -436,18 +436,52 @@ struct NotePlan {
     planned: Vec<(String, String)>,
     /// The same for `older`'s fact rows.
     facts: Vec<(String, String)>,
-    /// Every distinct `(subject, predicate)` in `claim_row`.
-    every: Vec<(String, String)>,
+    /// Every distinct `(subject, predicate)` in `claim_row` that spells one of `facts`' slots
+    /// (`spellings_read`): the spellings the unseal's groups are made of, and no others.
+    spelled: Vec<(String, String)>,
+}
+
+/// `canon` (`crate::ingest`) as SurrealQL over the expression `e`: lowercase, every run of
+/// whitespace, `_` and `-` one `-`, none at either end. `no_canon_drift_between_rust_and_sql`
+/// holds the two together.
+fn canon_sql(e: &str) -> String {
+    format!(
+        r"string::replace(string::replace(string::lowercase({e}), /^[\s_-]+|[\s_-]+$/, ''), /[\s_-]+/, '-')"
+    )
+}
+
+/// The guard keys (`guard_key`) of these slots, each once.
+fn slot_keys(pairs: &[(String, String)]) -> Vec<String> {
+    let keys: std::collections::BTreeSet<String> =
+        pairs.iter().map(|(s, p)| guard_key(s, p)).collect();
+    keys.into_iter().collect()
+}
+
+/// An array of `{subject, predicate}`: every distinct pair in `claim_row` whose guard key is one
+/// of `keys`. The slot's spellings are found by their canon, which is not an index, so this reads
+/// the table once; what it hands back (and what a request has to carry) is only the spellings of
+/// those slots, not every pair of the table.
+fn spellings_read(keys: &[String]) -> String {
+    let key = format!(
+        "string::concat({}, {}, {})",
+        canon_sql("$r.subject"),
+        text(&KEY_SEP.to_string()),
+        canon_sql("$r.predicate")
+    );
+    format!(
+        "array::filter((SELECT subject, predicate FROM claim_row GROUP BY subject, predicate), |$r| {key} INSIDE {})",
+        texts(keys)
+    )
 }
 
 /// `plan.planned` is the `(subject, predicate)` pairs of `older`'s rows as read before the
 /// transaction; the guards are made from them, and the transaction throws if the rows hold other
-/// pairs now (or if `claim_row` holds a different set of spellings than `plan.every`, which is
+/// pairs now (or if `claim_row` holds a different set of spellings than `plan.spelled` in the slots of `plan.facts`, which is
 /// what the unseal's groups were made from: a swapped spelling keeps the count and not the set).
 fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
     let (n, o) = (text(newer), text(older));
     let guards = guards_let(plan.planned.iter().map(|(s, p)| (s.as_str(), p.as_str())));
-    let groups = slot_groups(&plan.facts, &plan.every);
+    let groups = slot_groups(&plan.facts, &plan.spelled);
     let members: Vec<(String, String)> = groups
         .iter()
         .flat_map(|g| g.canon.iter().chain(g.other.iter()).cloned())
@@ -459,7 +493,24 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
         pairs_literal(&members),
         groups_literal(&groups),
     );
-    let every = pairs_literal(&plan.every);
+    // No fact slot, no group, nothing the spellings could change: the table is not read.
+    let spelled_check = if plan.facts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "LET $seen = {seen};
+         LET $spelled = array::map({read}, |$r| [$r.subject, $r.predicate]);
+         IF array::len(array::complement($spelled, $seen)) > 0 OR array::len(array::complement($seen, $spelled)) > 0 {{ THROW {stale}; }};",
+            seen = pairs_literal(
+                &groups
+                    .iter()
+                    .flat_map(|g| g.canon.iter().chain(g.other.iter()).cloned())
+                    .collect::<Vec<_>>()
+            ),
+            read = spellings_read(&slot_keys(&plan.facts)),
+            stale = text(SPLIT_STALE),
+        )
+    };
     format!(
         "{guards}
          LET $planned = {planned};
@@ -467,9 +518,8 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
          {SLOTS_UNCHANGED}
          {BUMP_GUARDS}
          LET $fslots = array::distinct(SELECT VALUE [subject, predicate] FROM claim_row WHERE source_path = {o} AND kind = 'fact');
-         LET $seen = {every};
-         LET $spelled = array::distinct(SELECT VALUE [subject, predicate] FROM claim_row);
-         IF array::len(array::complement($fslots, {facts})) > 0 OR array::len(array::complement({facts}, $fslots)) > 0 OR array::len(array::complement($spelled, $seen)) > 0 OR array::len(array::complement($seen, $spelled)) > 0 {{ THROW {stale}; }};
+         IF array::len(array::complement($fslots, {facts})) > 0 OR array::len(array::complement({facts}, $fslots)) > 0 {{ THROW {stale}; }};
+         {spelled_check}
          LET $slots = {members_lit};
          LET $groups = {groups_lit};
          {retired}
@@ -874,20 +924,21 @@ impl SurrealClient {
                 .filter(|r| r.kind == "fact")
                 .map(|r| (r.subject, r.predicate))
                 .collect();
-            let query = "SELECT subject, predicate FROM claim_row GROUP BY subject, predicate;";
-            let every: Vec<PairRow> =
-                super::first_statement(query, self.rows::<PairRow>(query).await?)?;
-            let every: Vec<(String, String)> = every
-                .into_iter()
-                .map(|r| (r.subject, r.predicate))
-                .collect();
+            let spelled: Vec<(String, String)> = if facts.is_empty() {
+                Vec::new()
+            } else {
+                let query = format!("{};", spellings_read(&slot_keys(&facts)));
+                let rows: Vec<PairRow> =
+                    super::first_statement(&query, self.rows::<PairRow>(&query).await?)?;
+                rows.into_iter().map(|r| (r.subject, r.predicate)).collect()
+            };
             let sql = note_sql(
                 newer,
                 older,
                 &NotePlan {
                     planned,
                     facts,
-                    every,
+                    spelled,
                 },
             );
             Ok(match self.tx_once(&sql).await? {
@@ -1311,7 +1362,7 @@ mod slow_forms {
         let plan = NotePlan {
             planned: planned.clone(),
             facts: planned.clone(),
-            every: planned.clone(),
+            spelled: planned.clone(),
         };
         for (what, sql) in [
             ("slot", slot_sql(&write())),
@@ -1377,5 +1428,86 @@ mod slow_forms {
             .max()
             .unwrap_or(0);
         assert!(longest < 2 * SLOTS_PER_READ, "a read chains {longest} ORs");
+    }
+}
+
+/// The seal finds a slot's spellings on the server by `canon_sql` and groups them by `canon`; if
+/// the two ever disagree on a string the seal's check would throw for ever or let a spelling by.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod canon_agrees {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn the_server_and_rust_name_the_same_slot_for_every_spelling() {
+        let url = std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL");
+        let name = format!("canon_{}", std::process::id());
+        let config: crate::config::SurrealConfig = serde_json::from_value(
+            serde_json::json!({"url": url, "namespace": name, "database": name}),
+        )
+        .expect("config");
+        let client = SurrealClient::new(config.settings(&|k| std::env::var(k).ok()).expect("set"))
+            .expect("client");
+        client.define_database().await.expect("database");
+        client.run("DEFINE TABLE claim_row;").await.expect("table");
+        let spellings = [
+            "Foo Bar",
+            "foo_bar",
+            "FOO--BAR",
+            "  foo\tbar ",
+            "foo\u{a0}bar",
+            "foo\u{3000}bar",
+            "foo\u{2028}bar",
+            "foo\u{85}bar",
+            "foo\u{200b}bar",
+            "ΟΔΟΣ",
+            "οδος",
+            "ΟΔΟΣ ΑΒ",
+            "İstanbul",
+            "i\u{307}stanbul",
+            "STRASSE",
+            "Straße",
+            "_foo_",
+            "-",
+            "---",
+            "_",
+            "",
+            "a.b",
+            "a-b",
+            "한글 주제",
+            "한글_주제",
+            "line\nbreak",
+            "line break",
+            "q\"uo'te\\ `b`",
+        ];
+        for s in spellings {
+            let row = json!({"subject": s, "predicate": "state"});
+            client
+                .run(&format!("CREATE claim_row CONTENT {row};"))
+                .await
+                .expect("row");
+        }
+        for s in spellings {
+            let keys = slot_keys(&[(s.to_owned(), "state".to_owned())]);
+            let answer = client
+                .run(&format!("{};", spellings_read(&keys)))
+                .await
+                .expect("read");
+            let mut got: Vec<String> = answer[0]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r["subject"].as_str().expect("subject").to_owned())
+                .collect();
+            got.sort();
+            let mut want: Vec<String> = spellings
+                .iter()
+                .filter(|t| canon(t) == canon(s))
+                .map(|t| (*t).to_owned())
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "slot of {s:?}");
+        }
     }
 }
