@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::reads::en_us_order;
-use super::{NOT_MENTIONS, SurrealClient, first_statement, floats, text, texts};
+use super::{NOT_MENTIONS, SurrealClient, first_statement, text, texts};
 use crate::store::{ProjectionBound, SEMANTIC_EDGE_KINDS};
 
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
@@ -69,12 +69,6 @@ struct Count {
 struct SourceChunk {
     source_path: String,
     embedding: Vec<f32>,
-}
-
-#[derive(Deserialize)]
-struct NearHit {
-    source_path: String,
-    d: f64,
 }
 
 fn doc_node(path: &str) -> String {
@@ -232,22 +226,18 @@ impl SurrealClient {
                 self.rows::<SourceChunk>(&sql).await?,
             )?);
         }
-        let ef = self.ef();
+        // No bound reaches past the farthest one: only candidates within it are measured.
+        let reach_dist = bounds
+            .values()
+            .filter_map(|b| b.sem_kth_dist)
+            .fold(max_dist, f64::max);
         let mut reached = BTreeSet::new();
         for batch in sources.chunks(NEAR_BATCH) {
-            let sql = batch
+            let asked: Vec<(&str, &[f32])> = batch
                 .iter()
-                .map(|s| {
-                    let v = floats(&s.embedding);
-                    format!(
-                        "SELECT source_path, 1 - vector::similarity::cosine(embedding, {v}) AS d \
-                         FROM chunk WHERE embedding <|{ef},{ef}|> {v} AND source_path != {};",
-                        text(&s.source_path)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .concat();
-            for hits in self.rows::<NearHit>(&sql).await? {
+                .map(|s| (s.source_path.as_str(), s.embedding.as_slice()))
+                .collect();
+            for hits in self.neighbour_chunks(&asked, reach_dist).await? {
                 for hit in hits {
                     if lands_in_near_bound(hit.d, max_dist, bounds.get(&hit.source_path)) {
                         reached.insert(hit.source_path);

@@ -1348,11 +1348,17 @@ async fn vector_check_after_the_cutover_judges_surreal_by_itself() {
                { UPSERT type::record('chunk_p_guard', $r.cid) CONTENT $r; };",
         ),
     ] {
-        rig.surreal.run(hurt).await.expect(what);
+        rig.surreal
+            .write_retrying(TxPlace::Doc, hurt)
+            .await
+            .expect(what);
         let check = rig.drudge(&["vector-check"]);
         assert!(!check.ok && check.text.contains(what), "{}", check.text);
         assert!(!check.text.contains("못 잼"), "wrong: {}", check.text);
-        rig.surreal.run(heal).await.expect(what);
+        rig.surreal
+            .write_retrying(TxPlace::Doc, heal)
+            .await
+            .expect(what);
         rig.passes(&["vector-check"]);
     }
 

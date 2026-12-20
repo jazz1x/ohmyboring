@@ -617,9 +617,9 @@ struct NearClaim {
 }
 
 #[derive(Deserialize)]
-struct NearDoc {
-    source_path: String,
-    d: f64,
+pub(super) struct NearDoc {
+    pub(super) source_path: String,
+    pub(super) d: f64,
 }
 
 /// The surreal side of the route: on `backend=surreal` every answer comes out of Surreal. The
@@ -792,6 +792,158 @@ impl SurrealView<'_> {
     }
 }
 
+/// What the graph's own distance may differ from the exact `1 - cosine` by (f32 against f64,
+/// measured 2.8e-8): candidates within this much beyond `max_dist` are re-measured exactly, and
+/// of one note's candidates only those within twice this of its nearest are (`closest_per_note`).
+const KNN_DISTANCE_MARGIN: f64 = 1e-3;
+
+/// The bytes of one request that carries source embeddings: the server refuses a body over 1 MiB
+/// (HTTP 413), and a statement with a 1,024-float vector is about 10 KB.
+const REQUEST_BYTES: usize = 384 * 1024;
+
+/// The statements of one such request, at most: a note of 1,000 chunks sent 1,000 searches of
+/// 2,000 rows each in one request, and a 600 MB server was killed by its answer.
+const REQUEST_STATEMENTS: usize = 32;
+
+#[derive(Deserialize)]
+struct NearCandidate {
+    cid: String,
+    source_path: String,
+    d: f64,
+}
+
+impl SurrealClient {
+    /// For each source chunk (its note's path and its embedding), the chunks of other notes within
+    /// `reach_dist` of it, each with the HNSW graph's own distance (within `KNN_DISTANCE_MARGIN`
+    /// of the exact one; `exact_distances` gives that, for the few that need it).
+    ///
+    /// The candidates are what the HNSW graph returns (`ef` of them, as before). They used to be
+    /// measured by `1 - cosine(embedding, ..)` one by one, which reads every candidate's 1024
+    /// floats (0.5 to 7 seconds for a note of seven chunks), with `source_path != ..` beside the
+    /// search, which makes the search read every record it visits. The source's own note is left
+    /// out here instead.
+    async fn neighbour_candidates(
+        &self,
+        sources: &[(&str, &[f32])],
+        reach_dist: f64,
+    ) -> Result<Vec<Vec<NearCandidate>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ef = self.ef();
+        // The own chunks come back too, so ask for as many more as there are of them.
+        let k = ef + sources.len();
+        let looks: Vec<String> = sources
+            .iter()
+            .map(|(_, emb)| {
+                format!(
+                    "SELECT cid, source_path, vector::distance::knn() AS d FROM chunk \
+                     WHERE embedding <|{k},{ef}|> {};",
+                    floats(emb)
+                )
+            })
+            .collect();
+        let found: Vec<Vec<NearCandidate>> = self.rows_in_requests(&looks).await?;
+        let reach = reach_dist + KNN_DISTANCE_MARGIN;
+        Ok(found
+            .into_iter()
+            .zip(sources)
+            .map(|(list, (own, _))| {
+                list.into_iter()
+                    .filter(|c| c.source_path != *own && c.d <= reach)
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// `neighbour_candidates`, then the exact `1 - cosine` distance for the ones that reach.
+    pub(super) async fn neighbour_chunks(
+        &self,
+        sources: &[(&str, &[f32])],
+        reach_dist: f64,
+    ) -> Result<Vec<Vec<NearDoc>>> {
+        let found = self.neighbour_candidates(sources, reach_dist).await?;
+        let picked: Vec<(&[f32], Vec<&str>)> = sources
+            .iter()
+            .zip(&found)
+            .map(|((_, emb), list)| {
+                let picked = closest_per_note(list);
+                (*emb, picked.iter().map(|c| c.cid.as_str()).collect())
+            })
+            .collect();
+        self.exact_distances(&picked).await
+    }
+
+    /// The exact `1 - cosine` distance from each source embedding to the chunks (by key) picked
+    /// for it; one list per source that has any.
+    pub(super) async fn exact_distances(
+        &self,
+        picked: &[(&[f32], Vec<&str>)],
+    ) -> Result<Vec<Vec<NearDoc>>> {
+        // A chunk the candidate list named may be gone by now (another save re-chunked its note
+        // between the two requests): by key it reads as an empty record, and `cosine` of nothing
+        // is an error. It is left out of the answer, as a note that was never there is.
+        let sql: Vec<String> = picked
+            .iter()
+            .filter(|(_, cids)| !cids.is_empty())
+            .map(|(emb, cids)| {
+                let cids: Vec<String> = cids.iter().map(|c| (*c).to_owned()).collect();
+                format!(
+                    "SELECT source_path, 1 - vector::similarity::cosine(embedding, {}) AS d \
+                     FROM array::map({}, |$c| type::record('chunk', $c)) WHERE embedding != NONE;",
+                    floats(emb),
+                    texts(&cids)
+                )
+            })
+            .collect();
+        self.rows_in_requests(&sql).await
+    }
+
+    /// The answers of these statements, as `rows` gives them for one request, sent in as few
+    /// requests as keep each under `REQUEST_BYTES` and `REQUEST_STATEMENTS` (each statement
+    /// answers up to 2,000 rows, and the server holds a request's answers whole).
+    async fn rows_in_requests<T: DeserializeOwned>(
+        &self,
+        statements: &[String],
+    ) -> Result<Vec<Vec<T>>> {
+        let mut answers = Vec::with_capacity(statements.len());
+        let mut request = String::new();
+        let mut in_request = 0;
+        for statement in statements {
+            if in_request > 0
+                && (request.len() + statement.len() > REQUEST_BYTES
+                    || in_request == REQUEST_STATEMENTS)
+            {
+                answers.extend(self.rows::<T>(&request).await?);
+                request.clear();
+                in_request = 0;
+            }
+            request.push_str(statement);
+            in_request += 1;
+        }
+        if !request.is_empty() {
+            answers.extend(self.rows::<T>(&request).await?);
+        }
+        Ok(answers)
+    }
+}
+
+/// Of one source chunk's candidates, the ones that can be the nearest chunk of their note: its
+/// own distance is the note's distance, and the graph's is within `KNN_DISTANCE_MARGIN` of the
+/// exact one, so a chunk farther than twice that from its note's nearest cannot be. The exact
+/// distance is read for these only, by `exact_distances`: a note has dozens of chunks among
+/// 2,000 candidates and each exact read is a 1,024-float row.
+fn closest_per_note(list: &[NearCandidate]) -> Vec<&NearCandidate> {
+    let mut nearest: HashMap<&str, f64> = HashMap::new();
+    for c in list {
+        let best = nearest.entry(c.source_path.as_str()).or_insert(c.d);
+        *best = best.min(c.d);
+    }
+    list.iter()
+        .filter(|c| c.d <= nearest[c.source_path.as_str()] + 2.0 * KNN_DISTANCE_MARGIN)
+        .collect()
+}
+
 impl SurrealView<'_> {
     /// `semantic_related_docs` with each neighbour's cosine distance, the value pg's `<=>` gives.
     /// The HNSW scan only picks the candidates; the distance is recomputed exactly
@@ -815,24 +967,11 @@ impl SurrealView<'_> {
         // One nearest-neighbour query per chunk of the source document, each excluding that
         // document; a doc's distance is its closest chunk to any source chunk (pgvector: MIN over
         // the cross product).
-        let ef = self.client.ef();
-        let sql: String = sources
+        let asked: Vec<(&str, &[f32])> = sources
             .iter()
-            .map(|emb| {
-                let v = floats(emb);
-                format!(
-                    "SELECT source_path, 1 - vector::similarity::cosine(embedding, {v}) AS d \
-                     FROM chunk WHERE embedding <|{ef},{ef}|> {v} AND source_path != {};",
-                    text(source_path)
-                )
-            })
-            .collect::<Vec<_>>()
-            .concat();
-        let per_chunk: Vec<Vec<NearDoc>> = if sources.is_empty() {
-            Vec::new()
-        } else {
-            self.client.rows(&sql).await?
-        };
+            .map(|e| (source_path, e.as_slice()))
+            .collect();
+        let per_chunk = self.client.neighbour_chunks(&asked, max_dist).await?;
         let mut best: HashMap<String, f64> = HashMap::new();
         for doc in per_chunk.into_iter().flatten() {
             let entry = best.entry(doc.source_path).or_insert(f64::INFINITY);
@@ -2852,5 +2991,99 @@ impl SurrealClient {
             },
             self.surreal_keys().await?,
         ))
+    }
+}
+
+/// The neighbour search is two requests, the candidates and then their exact distances; another
+/// save can re-chunk a note between them.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod neighbour_race {
+    use super::*;
+
+    const DIM: usize = 4;
+
+    async fn store(name: &str) -> SurrealClient {
+        let url = std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL");
+        let name = format!("nrace_{name}_{}", std::process::id()).to_lowercase();
+        let config: crate::config::SurrealConfig = serde_json::from_value(
+            serde_json::json!({"url": url, "namespace": name, "database": name}),
+        )
+        .expect("config");
+        let client = SurrealClient::new(config.settings(&|k| std::env::var(k).ok()).expect("set"))
+            .expect("client");
+        client.define_database().await.expect("database");
+        let tables = "DEFINE TABLE document; DEFINE TABLE claim; DEFINE TABLE claim_row;
+                      DEFINE TABLE vector_meta; DEFINE TABLE doc_guard;";
+        let ddl = format!("{}{tables}", chunk_ddl("chunk", DIM));
+        client.run(&ddl).await.expect("tables");
+        client
+    }
+
+    async fn write(client: &SurrealClient, path: &str, embedding: &[f32]) {
+        let id = format!("{path}#0");
+        let chunks = [NoteChunk {
+            id: &id,
+            content: "c",
+            embedding,
+        }];
+        let note = NoteWrite {
+            path,
+            origin: "personal",
+            project: "",
+            kind: "note",
+            title: None,
+            tags: &[],
+            sha: "sha",
+            author: "unknown",
+            updated_us: 1,
+            chunks: &chunks,
+            dim: DIM,
+        };
+        client.write_note(&note).await.expect("note");
+    }
+
+    /// A chunk named by the candidate list and gone before its distance is read is left out of
+    /// the answer, as a note that was never there is; it is not an error (`cosine` of an
+    /// embedding that is not there is one: 3,435 of 7,492 reads failed while notes were
+    /// re-chunked). The note is deleted between the two requests by the test itself, so no clock
+    /// decides the overlap.
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn a_chunk_deleted_between_the_candidates_and_their_distances_drops_out_of_the_answer() {
+        let client = store("gone").await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write(&client, "/n/a.md", &own).await;
+        write(&client, "/n/b.md", &[0.9, 0.1, 0.0, 0.0]).await;
+        write(&client, "/n/c.md", &[0.8, 0.2, 0.0, 0.0]).await;
+
+        let asked = [("/n/a.md", own.as_slice())];
+        let found = client
+            .neighbour_candidates(&asked, 1.0)
+            .await
+            .expect("candidates");
+        let mut cids: Vec<&str> = found[0].iter().map(|c| c.cid.as_str()).collect();
+        cids.sort_unstable();
+        assert_eq!(cids, ["/n/b.md#0", "/n/c.md#0"], "both were named");
+
+        client.delete_note("/n/c.md").await.expect("gone");
+
+        let picked = [(own.as_slice(), cids)];
+        let exact = client
+            .exact_distances(&picked)
+            .await
+            .expect("a vanished chunk is not an error");
+        let docs: Vec<&str> = exact
+            .iter()
+            .flatten()
+            .map(|n| n.source_path.as_str())
+            .collect();
+        assert_eq!(docs, ["/n/b.md"], "the note that is still there");
+
+        let whole = client
+            .neighbour_chunks(&asked, 1.0)
+            .await
+            .expect("the whole search");
+        assert_eq!(whole.iter().flatten().count(), 1, "and nothing of c");
     }
 }

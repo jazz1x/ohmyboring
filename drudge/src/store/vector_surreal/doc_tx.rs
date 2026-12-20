@@ -77,13 +77,17 @@ fn dirty_bump(table: &str, i: usize, written: usize) -> String {
 }
 
 /// The statements that bring one chunk table level with the note: keep `$keep`, delete the rest
-/// of this note's rows, bump the dirty count.
+/// of this note's rows, bump the dirty count. The rows go by their keys (a chunk row is keyed by
+/// its `cid`): `DELETE .. WHERE source_path = .. AND !(cid INSIDE ..)` is a scan of the whole table
+/// on v3.3.5 (4.3 seconds on the 71,533-row `chunk` for a note that has nothing to delete), while
+/// the `SELECT` beside it reads the `source_path` index.
 fn table_sql(table: &str, i: usize, path: &str, written: usize) -> String {
     let q = quote_ident(table);
     format!(
         "LET $gone{i} = (SELECT VALUE cid FROM {q} WHERE source_path = {path} AND !(cid INSIDE $keep));
-         DELETE {q} WHERE source_path = {path} AND !(cid INSIDE $keep);
+         DELETE array::map($gone{i}, |$c| type::record({name}, $c));
          {bump}",
+        name = text(table),
         bump = dirty_bump(table, i, written)
     )
 }
@@ -488,28 +492,27 @@ mod tests {
         }
     }
 
-    /// The whole call, not its transaction alone: the table is made while `leave` runs, so `leave`
-    /// loses once and must list the tables again. Stray rows make its transaction slow enough for
-    /// the maker to commit inside it; the conflict count proves that it did.
+    /// The whole call, not its transaction alone: the table is made after `leave` has listed the
+    /// tables and before its transaction is sent (held there, so no clock decides), so `leave`
+    /// loses once and must list the tables again.
     async fn leaves_the_table_made_meanwhile(leave: Leave) {
         let client = store(&format!("whole_{leave:?}")).await;
-        let strays = format!(
-            "FOR $i IN 0..4000 {{ CREATE chunk_p_beta SET cid = string::concat('stray', <string> $i), \
-             source_path = '{OLD}', project = 'beta', doc_updated_us = 1, content = 'c', \
-             origin = 'personal', embedding = [1.0, 0.0, 0.0, 0.0]; }};"
-        );
-        let filled = client.write_retrying(TxPlace::Doc, &strays).await;
-        filled.expect("strays");
-        let before = client.tx_count(TxPlace::Doc);
         let alpha = ProjectTable::parse("alpha").expect("slug");
-        let (left, made) = tokio::join!(leave.run(&client), async {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            client.create_project_table_from_chunks(&alpha, DIM).await
-        });
+        let before = client.tx_count(TxPlace::Doc);
+        let gate = client.hold_next_tx();
+        let leaver = client.clone();
+        let leaving = tokio::spawn(async move { leave.run(&leaver).await });
+        gate.reached.notified().await;
+        let made = client.create_project_table_from_chunks(&alpha, DIM).await;
         made.expect("made");
-        left.expect("left");
+        gate.go.notify_one();
+        leaving.await.expect("join").expect("left");
         let after = client.tx_count(TxPlace::Doc);
-        assert!(after.conflicts > before.conflicts, "they never overlapped");
+        // Once for the stale listing; an engine conflict on top of it is possible, so not `== 1`.
+        assert!(
+            after.conflicts > before.conflicts,
+            "the call never lost, so never listed again"
+        );
         alpha_is_level(&client, &format!("{leave:?}")).await;
     }
 
@@ -546,5 +549,42 @@ mod tests {
             left.await.expect("left");
             alpha_is_level(&client, &format!("{leave:?}")).await;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod save1_forms {
+    use super::*;
+
+    /// C-SUR-SAVE1: `DELETE <table> WHERE source_path = .. AND !(cid INSIDE ..)` scans the whole
+    /// table on v3.3.5 (4.3 seconds on `chunk`); the stale rows go by their keys.
+    #[test]
+    fn a_note_write_deletes_stale_chunks_by_key_not_by_a_condition() {
+        let tables = vec!["chunk_p_alpha".to_owned(), "chunk_p_beta".to_owned()];
+        let own = ProjectTable::parse("alpha").expect("a table name");
+        let w = NoteWrite {
+            path: "/w/a.md",
+            origin: "personal",
+            project: "alpha",
+            kind: "note",
+            title: None,
+            tags: &[],
+            sha: "s",
+            author: "agent",
+            updated_us: 1,
+            chunks: &[],
+            dim: 1,
+        };
+        let sql = note_sql(&w, Some(&own), &tables);
+        for line in sql.split(';').map(str::trim) {
+            if line.starts_with("DELETE ") {
+                assert!(
+                    !line.contains("INSIDE"),
+                    "a DELETE with INSIDE scans the table: {line}"
+                );
+            }
+        }
+        assert!(sql.contains("DELETE array::map($gone0,"), "{sql}");
     }
 }
