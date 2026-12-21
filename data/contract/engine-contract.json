@@ -513,7 +513,7 @@
           "type": "array"
         },
         "concepts": {
-          "description": "key technical concepts/patterns (1-6, required). 이미 쓰던 개념 이름을 먼저 쓴다(recall·neighbors 결과의 concepts). 영어 slug(예: mutation-testing).",
+          "description": "key technical concepts/patterns (1-6, required). 이미 쓰던 개념 이름을 먼저 쓴다(recall·neighbors·entity 결과의 concepts). 소문자 영어 낱말을 '-' 로 잇는다(예: mutation-testing). 단수만, 사건·PR·사이클·날짜 번호 금지(c-thread3, pr-617 아님), 넓은 한 낱말 금지(devops, blocked 아님).",
           "items": {
             "type": "string"
           },

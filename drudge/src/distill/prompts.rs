@@ -9,7 +9,7 @@ use crate::hook::pyfmt::dumps;
 use crate::verdict_window::py_repr;
 
 /// Appended to a prompt when the title of a Korean note came back with no Korean in it.
-pub const LANGUAGE_CORRECTION: &str = "\n\n=== CORRECTION ===\nYour previous output was in English — that is WRONG. Re-emit the SAME JSON object but with title, body, tags, and concepts ALL in Korean (한국어). Keep code, IDs, and proper nouns verbatim.";
+pub const LANGUAGE_CORRECTION: &str = "\n\n=== CORRECTION ===\nYour previous output was in English — that is WRONG. Re-emit the SAME JSON object but with title, body, and tags in Korean (한국어); concepts stay English (lowercase words joined by '-'), the graph drops a Korean concept. Keep code, IDs, and proper nouns verbatim.";
 
 /// `localized_section_headers(lang)[section]`; a language with no table reads as English.
 #[must_use]
@@ -74,14 +74,14 @@ pub fn body_format_contract(lang: &str, resolution: &str) -> String {
 fn lang_instruction(lang: &str) -> &'static str {
     match lang {
         "ko" => concat!(
-            "ALL fields MUST be in Korean (한국어), regardless of the transcript's language. ",
+            "ALL fields except concepts MUST be in Korean (한국어), regardless of the transcript's language. ",
             "The TITLE especially must be a Korean sentence — even if the session is full of English ",
             "ticket IDs (e.g. [FEDEV-97]) or English error names, write the title in Korean and keep ",
             "only the proper nouns/IDs/code verbatim. e.g. title → '[FEDEV-97] 하이드레이션 에러 및 ",
             "Relay 동기화 해결'. Never copy an all-English title from the transcript."
         ),
         "ja" => concat!(
-            "ALL fields MUST be in Japanese (日本語), regardless of the transcript's language. ",
+            "ALL fields except concepts MUST be in Japanese (日本語), regardless of the transcript's language. ",
             "The TITLE especially must be a Japanese sentence — even if the session is full of English ",
             "ticket IDs (e.g. [FEDEV-97]) or English error names, write the title in Japanese and keep ",
             "only the proper nouns/IDs/code verbatim. e.g. title → '[FEDEV-97] ハイドレーションエラーと ",
@@ -123,7 +123,11 @@ const DRAFT_WRITING_AND_RULES: &str = concat!(
     "Never use generic titles like '기능 개선', '작업 정리', '코드 수정'.\n",
     "- tags: up to 6, lowercase, no hashtags.\n",
     "- tools: concrete tools/commands used (e.g., git, bun, terraform). [] if none.\n",
-    "- concepts: recurring ideas/axes (e.g., code_parity, version_upgrade). [] if none.\n",
+    // C-CONCEPT-NAME1: the text after "concepts: recurring ideas/axes, " is `concept_name::RULE`.
+    "- concepts: recurring ideas/axes, lowercase English words joined by '-' (e.g. code-parity, version-upgrade); \
+singular, never plural; no incident, PR, cycle or date number in the name (not c-thread3, pr-617); \
+no broad one-word name (not devops, blocked, automation) — name the specific idea; \
+reuse an established concept name before coining a new one. [] if none.\n",
     "- claims: 3-5 durable facts/decisions/risks/next-steps as (subject, predicate, value, kind, confidence). [] only if none exist.\n",
     "  kind: one of fact, decision, assumption, risk, blocked, goal, next.\n",
     "  confidence: one of certain, likely, assumption, outdated.\n",
@@ -310,7 +314,13 @@ mod tests {
     #[test]
     fn the_draft_prompt_names_the_language_and_ends_with_the_transcript() {
         let p = build_prompt("T", "personal", "repo", "ko", "evidence");
-        assert!(p.contains("ALL fields MUST be in Korean"));
+        assert!(p.contains("ALL fields except concepts MUST be in Korean"));
+        // C-CONCEPT-NAME1: the concepts rule is the one the engine settles names by.
+        assert!(p.contains(&format!(
+            "- concepts: recurring ideas/axes, {}. [] if none.\n",
+            crate::concept_name::RULE
+        )));
+        assert!(LANGUAGE_CORRECTION.contains("concepts stay English"));
         assert!(p.contains(" origin='personal'. repo='repo'."));
         assert!(p.ends_with("=== SESSION TRANSCRIPT ===\nT"));
         assert!(p.contains("## 근거 / 검증 — commands, PRs"));
