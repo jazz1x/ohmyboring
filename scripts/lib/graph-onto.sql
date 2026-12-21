@@ -21,7 +21,10 @@ ab as (
 ),
 per_concept as (select dst, count(*) as k from ab group by dst),
 since as (select min(observed_at) as t from event_log where event_name = 'concept_merged')
-select 'S'
+-- One statement: a WITH name lives only inside the statement it opens, so the S line and the E lines
+-- are two arms of one union (a second `select ... from ab;` died with `relation "ab" does not exist`).
+select line from (
+select 0 as ord, ''::text as k, 'S'
     || '|' || (select count(*) from notes)
     || '|' || (select count(*) from notes where id not in (select src from ab))
     || '|' || (select count(*) from per_concept)
@@ -30,6 +33,9 @@ select 'S'
                where event_name = 'concept_merged' and attributes->>'judge' = 'owner')
     || '|' || (select count(*) from event_log, since
                where event_name = 'repair_reviewed' and attributes->>'kind' = 'concept'
-                 and attributes->>'choice' = 'drop' and observed_at >= since.t);
-select 'E|' || src || '|' || dst from ab;
+                 and attributes->>'choice' = 'drop' and observed_at >= since.t)
+    as line
+union all
+select 1, src || '|' || dst, 'E|' || src || '|' || dst from ab
+) lines order by ord, k;
 commit;

@@ -1493,6 +1493,8 @@ fi
 #     first recorded merge (approvals were not recorded before). No press yet is 「못 잼」, not 0%.
 # Red is "cannot measure" for the query, like A·B. No press yet is a `!` line: nothing is broken,
 # the owner has just not pressed, and a red nightly --strict for that would train people to ignore it.
+# This departs from fixing-doctor-gates §1 (denominator 0 is red): 소유자 확인 대기 — until the owner
+# decides, "no press yet" stays a `!` line.
 graph_onto_sql="$DOCTOR_LIB_DIR/graph-onto.sql"
 graph_onto_awk="$DOCTOR_LIB_DIR/graph-components.awk"
 graph_onto_why=""

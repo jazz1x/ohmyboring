@@ -662,7 +662,9 @@ pub const MERGED_EVENT: &str = "concept_merged";
 
 /// The `concept_merged` event of a merge the OWNER asked for (`owner` = the owner token was
 /// presented, as on the card's 합치기 button). A caller without the token leaves no event, so a
-/// script's merge never counts as an approval.
+/// script's merge never counts as an approval. A merge that rewrote no note (`rewritten_notes` 0:
+/// the group was pressed again before the sync read the first merge back) leaves no event either,
+/// or one approval would be counted twice.
 #[must_use]
 pub fn merged_event(
     owner: bool,
@@ -671,7 +673,7 @@ pub fn merged_event(
     rewritten_notes: usize,
     ts: &str,
 ) -> Option<serde_json::Value> {
-    owner.then(|| {
+    (owner && rewritten_notes > 0).then(|| {
         serde_json::json!({
             "ts": ts,
             "component": "door",
@@ -792,6 +794,8 @@ mod tests {
         assert_eq!(ev["judge"], "owner");
         assert_eq!(ev["rewritten_notes"], 3);
         assert!(merged_event(false, "handoff", &names, 3, "t").is_none());
+        // pressed again before the sync read the first merge back: 202 with 0 notes, no 2nd approval
+        assert!(merged_event(true, "handoff", &names, 0, "t").is_none());
     }
 
     fn members(of: &[&str]) -> HashSet<String> {

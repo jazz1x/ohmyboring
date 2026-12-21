@@ -1926,17 +1926,9 @@ graph_onto_cannot_measure no-concepts "S|5|5|0|0|0|0" "denominator 0 (notes 5, c
       echo "FAIL: two notes joined by one concept must be the largest component of 2 in 6" >&2
       exit 1
   }
-  # an owner who only declines is a reading of 0% (1 press), not 못 잼
-  if ! ( DOCTOR_FAKE_GRAPH_ONTO='S|6|1|4|1|0|2\nE|a|x' run_strict "$TMP/onto-nopress" "$TMP/onto-declined.out" ); then
-      cat "$TMP/onto-declined.out"
-      echo "FAIL: declines alone must not fail strict doctor" >&2
-      exit 1
-  fi
-  grep -qF "✓ graph 4 concept merge approval 0/2 presses (0.0%," "$TMP/onto-declined.out" || {
-      cat "$TMP/onto-declined.out"
-      echo "FAIL: 0 merges of 2 presses is a real 0.0% reading" >&2
-      exit 1
-  } ) || exit 1
+  # (graph-onto.sql counts declines only from the first concept_merged on, so "0 merges, some
+  # declines" is not an answer it can give: the real SQL says 0|0 there, which is the scene above.)
+  true ) || exit 1
 
 ( make_case "$TMP/graph-surreal" yes
   printf '{"vector":{"backend":"surreal"}}\n' >"$TMP/graph-surreal/boring/boring.json"
