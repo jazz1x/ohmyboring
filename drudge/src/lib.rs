@@ -18,6 +18,7 @@ pub mod card_run;
 pub mod claim_priors;
 pub mod claim_source;
 pub mod code_index;
+pub mod concept_name;
 pub mod concept_variants;
 pub mod config;
 pub mod distill;

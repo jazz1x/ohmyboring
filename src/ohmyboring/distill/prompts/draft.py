@@ -12,12 +12,12 @@ def build_prompt(text, origin, repo, note_lang=None, resolution=None):
     lang = note_lang or settings.NOTE_LANG
     resolution = normalize_resolution(resolution or settings.distill_resolution())
     lang_instruction = {
-        "ko": "ALL fields MUST be in Korean (한국어), regardless of the transcript's language. "
+        "ko": "ALL fields except concepts MUST be in Korean (한국어), regardless of the transcript's language. "
         "The TITLE especially must be a Korean sentence — even if the session is full of English "
         "ticket IDs (e.g. [FEDEV-97]) or English error names, write the title in Korean and keep "
         "only the proper nouns/IDs/code verbatim. e.g. title → '[FEDEV-97] 하이드레이션 에러 및 "
         "Relay 동기화 해결'. Never copy an all-English title from the transcript.",
-        "ja": "ALL fields MUST be in Japanese (日本語), regardless of the transcript's language. "
+        "ja": "ALL fields except concepts MUST be in Japanese (日本語), regardless of the transcript's language. "
         "The TITLE especially must be a Japanese sentence — even if the session is full of English "
         "ticket IDs (e.g. [FEDEV-97]) or English error names, write the title in Japanese and keep "
         "only the proper nouns/IDs/code verbatim. e.g. title → '[FEDEV-97] ハイドレーションエラーと "
@@ -57,7 +57,10 @@ def build_prompt(text, origin, repo, note_lang=None, resolution=None):
         "Never use generic titles like '기능 개선', '작업 정리', '코드 수정'.\n"
         "- tags: up to 6, lowercase, no hashtags.\n"
         "- tools: concrete tools/commands used (e.g., git, bun, terraform). [] if none.\n"
-        "- concepts: recurring ideas/axes (e.g., code_parity, version_upgrade). [] if none.\n"
+        "- concepts: recurring ideas/axes, lowercase English words joined by '-' (e.g. code-parity, version-upgrade); "
+        "singular, never plural; no incident, PR, cycle or date number in the name (not c-thread3, pr-617); "
+        "no broad one-word name (not devops, blocked, automation) — name the specific idea; "
+        "reuse an established concept name before coining a new one. [] if none.\n"
         "- claims: 3-5 durable facts/decisions/risks/next-steps as (subject, predicate, value, kind, confidence). [] only if none exist.\n"
         "  kind: one of fact, decision, assumption, risk, blocked, goal, next.\n"
         "  confidence: one of certain, likely, assumption, outdated.\n"
