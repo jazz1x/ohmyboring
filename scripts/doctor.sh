@@ -1483,6 +1483,65 @@ else
     failed_graph=1
 fi
 
+# (d5g, C-ONTO1-METRICS1) Four more "is the graph well connected" yardsticks next to A·B (owner
+# decision 2026-12-21), read daily and never judged by value:
+#   1 notes with no concept (lower is better)      2 concepts on one note (the same count as B)
+#   3 notes inside the largest connected component of the graph — nodes: notes and concepts,
+#     edges: the `about` edges note -> concept:* (tool:* left out, as in A·B); a note with no
+#     concept is a component of its own
+#   4 concept merge approval = owner merges / (owner merges + card 거절 presses), counted from the
+#     first recorded merge (approvals were not recorded before). No press yet is 「못 잼」, not 0%.
+# Red is "cannot measure" for the query, like A·B. No press yet is a `!` line: nothing is broken,
+# the owner has just not pressed, and a red nightly --strict for that would train people to ignore it.
+# This departs from fixing-doctor-gates §1 (denominator 0 is red): 소유자 확인 대기 — until the owner
+# decides, "no press yet" stays a `!` line.
+graph_onto_sql="$DOCTOR_LIB_DIR/graph-onto.sql"
+graph_onto_awk="$DOCTOR_LIB_DIR/graph-components.awk"
+graph_onto_why=""
+if [ -f "$BORING_HOME/boring.json" ] \
+   && grep -Eq '"backend"[[:space:]]*:[[:space:]]*"surreal"' "$BORING_HOME/boring.json"; then
+    graph_onto_why="backend=surreal — the query reads pg, where edges are no longer written"
+elif ! graph_docker="$(resolve_docker)"; then
+    graph_onto_why="docker not found"
+elif [ ! -f "$graph_onto_sql" ] || [ ! -f "$graph_onto_awk" ]; then
+    graph_onto_why="$graph_onto_sql or $graph_onto_awk missing"
+elif ! graph_onto_out="$(cd "$BORING_HOME" && "$graph_docker" compose exec -T boring-postgres \
+        psql -U boring -d boring -qAt -v ON_ERROR_STOP=1 -f - <"$graph_onto_sql" 2>&1)"; then
+    graph_onto_err="$(printf '%s\n' "$graph_onto_out" | grep -m1 -E 'ERROR|FATAL|error' || true)"
+    graph_onto_why="query failed: ${graph_onto_err:-$(printf '%s' "$graph_onto_out" | tail -n 1)}"
+elif ! graph_onto_line="$(printf '%s\n' "$graph_onto_out" | grep -E '^S\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+\|[0-9]+$' | tail -n 1)" \
+     || [ -z "$graph_onto_line" ]; then
+    graph_onto_why="answer was not S|notes|no_concept|concepts|single|approved|declined: $(printf '%s' "$graph_onto_out" | tail -n 1)"
+fi
+if [ -z "$graph_onto_why" ]; then
+    graph_o_notes="$(printf '%s' "$graph_onto_line" | cut -d'|' -f2)"
+    graph_o_none="$(printf '%s' "$graph_onto_line" | cut -d'|' -f3)"
+    graph_o_concepts="$(printf '%s' "$graph_onto_line" | cut -d'|' -f4)"
+    graph_o_single="$(printf '%s' "$graph_onto_line" | cut -d'|' -f5)"
+    graph_o_yes="$(printf '%s' "$graph_onto_line" | cut -d'|' -f6)"
+    graph_o_no="$(printf '%s' "$graph_onto_line" | cut -d'|' -f7)"
+    if [ "$graph_o_notes" -eq 0 ] || [ "$graph_o_concepts" -eq 0 ]; then
+        graph_onto_why="denominator 0 (notes $graph_o_notes, concepts $graph_o_concepts)"
+    elif ! graph_o_big="$(printf '%s\n' "$graph_onto_out" | awk -f "$graph_onto_awk")" \
+         || ! printf '%s' "$graph_o_big" | grep -Eq '^[0-9]+$'; then
+        graph_onto_why="components not counted: ${graph_o_big:-awk answered nothing}"
+    fi
+fi
+if [ -z "$graph_onto_why" ]; then
+    # A note with no concept is a component of one, so the floor is 1 whenever there is a note.
+    [ "$graph_o_big" -ge 1 ] || graph_o_big=1
+    ok "graph 1 notes with no concept $graph_o_none/$graph_o_notes ($(awk -v a="$graph_o_none" -v b="$graph_o_notes" 'BEGIN{printf "%.1f", 100*a/b}')%, lower is better) · 2 concepts on one note $graph_o_single/$graph_o_concepts ($(awk -v a="$graph_o_single" -v b="$graph_o_concepts" 'BEGIN{printf "%.1f", 100*a/b}')%, same count as B, lower is better) · 3 notes in the largest connected component $graph_o_big/$graph_o_notes ($(awk -v a="$graph_o_big" -v b="$graph_o_notes" 'BEGIN{printf "%.1f", 100*a/b}')%, higher is better)"
+    graph_o_press=$((graph_o_yes + graph_o_no))
+    if [ "$graph_o_press" -eq 0 ]; then
+        warn "graph 4 concept merge approval 못 잼 (cannot measure) — no merge or 거절 press recorded yet (0 of 0, not 0%)"
+    else
+        ok "graph 4 concept merge approval $graph_o_yes/$graph_o_press presses ($(awk -v a="$graph_o_yes" -v b="$graph_o_press" 'BEGIN{printf "%.1f", 100*a/b}')%, owner merges / (merges + 거절), since the first recorded merge)"
+    fi
+else
+    bad "cannot measure graph 1·2·3·4 — $graph_onto_why"
+    failed_graph=1
+fi
+
 # (d7) Three alarms for a distill that stops without a sound. 2026-11-27 11:45 the two folders hermes
 # read (omb-distill, omb-card) were deleted worktrees and read empty: distill failed every 20
 # minutes, the queue grew to 365 items, the morning card failed from 11-28, and for three days

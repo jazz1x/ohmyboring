@@ -68,7 +68,8 @@ case "${1:-} ${2:-}" in
   "compose version") echo "Docker Compose version v2.27.0"; exit 0 ;;
   "compose ps") echo "boring-drudge Up"; exit 0 ;;
   # (d5f) graph A·B query: one row notes|linked|concepts|single, so only the card line can flip readiness.
-  "compose exec") [ "${4:-}" = boring-postgres ] && { cat >/dev/null; echo "100|80|50|20"; }; exit 0 ;;
+  # (d5g) graph-onto.sql (marked C-ONTO1-METRICS1) answers an S line plus edges; A·B answers one row.
+  "compose exec") [ "${4:-}" = boring-postgres ] && { q="$(cat)"; case "$q" in *C-ONTO1-METRICS1*) printf 'S|100|10|50|20|3|1\nE|a|x\nE|b|x\n' ;; *) echo "100|80|50|20" ;; esac; }; exit 0 ;;
 esac
 [ "${1:-}" = logs ] && { echo "INFO ready"; exit 0; }
 # (d7c) boring-agent's bind mounts: one real, filled folder of the fixture home.
