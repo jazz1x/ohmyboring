@@ -109,6 +109,20 @@ async fn pg_similar(db: &tokio_postgres::Client) -> Vec<String> {
     .collect()
 }
 
+/// Physical identity of each `similar` row: a rewritten row gets a new ctid and xmin.
+async fn pg_similar_rows(db: &tokio_postgres::Client) -> Vec<String> {
+    db.query(
+        "SELECT src || '>' || dst || '@' || ctid::text || '/' || xmin::text
+         FROM edge WHERE kind = 'similar' ORDER BY 1",
+        &[],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
+}
+
 async fn surreal_similar(client: &SurrealClient) -> Vec<String> {
     let answers = client
         .run("SELECT VALUE string::concat(src, '>', dst) FROM edge WHERE kind = 'similar' ORDER BY cid;")
@@ -153,11 +167,35 @@ async fn similar_edges_replace_whole_and_never_keep_a_concept_alive() {
     println!("C-CONCEPT-SIMILAR1 pg: links={n} {got:?}");
     assert_eq!(got, expected(true));
     assert_eq!(n, 3);
+    let rows_before = pg_similar_rows(&db).await;
     assert_eq!(pg.rebuild_concept_similar().await.unwrap(), 3);
     assert_eq!(
         pg_similar(&db).await,
         expected(true),
         "pg rerun is idempotent"
+    );
+    assert_eq!(
+        pg_similar_rows(&db).await,
+        rows_before,
+        "pg rerun rewrites no row (same ctid and xmin)"
+    );
+    // a stale row goes, the rows that stay are not touched
+    db.execute(
+        "INSERT INTO edge (src, dst, kind) VALUES ('concept:stale', 'concept:gone', 'similar')",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(pg.rebuild_concept_similar().await.unwrap(), 3);
+    assert_eq!(
+        pg_similar(&db).await,
+        expected(true),
+        "pg stale row removed"
+    );
+    assert_eq!(
+        pg_similar_rows(&db).await,
+        rows_before,
+        "pg rows that stay are not rewritten"
     );
     // (the one-note parent `rare-thing` and the one-token parent `token` linked nothing: the
     // equality above is the whole set)
