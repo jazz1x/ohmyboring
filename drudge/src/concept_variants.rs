@@ -655,6 +655,36 @@ pub fn parse_limit(raw_query: Option<&str>) -> Result<usize, &'static str> {
     crate::split_subjects::parse_limit(raw_query)
 }
 
+/// Name of the event one owner-approved concept merge leaves. doctor's graph quality line
+/// (`scripts/lib/graph-onto.sql`) counts it as the numerator of the merge approval rate; the
+/// denominator adds the card's `repair_reviewed` drops with `kind=concept`.
+pub const MERGED_EVENT: &str = "concept_merged";
+
+/// The `concept_merged` event of a merge the OWNER asked for (`owner` = the owner token was
+/// presented, as on the card's 합치기 button). A caller without the token leaves no event, so a
+/// script's merge never counts as an approval.
+#[must_use]
+pub fn merged_event(
+    owner: bool,
+    canonical: &str,
+    members: &[String],
+    rewritten_notes: usize,
+    ts: &str,
+) -> Option<serde_json::Value> {
+    owner.then(|| {
+        serde_json::json!({
+            "ts": ts,
+            "component": "door",
+            "event": MERGED_EVENT,
+            "status": "ok",
+            "judge": "owner",
+            "canonical": canonical,
+            "members": members,
+            "rewritten_notes": rewritten_notes,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -752,6 +782,16 @@ mod tests {
         let g = build_groups(&clusters, &labels, &n);
         assert!(find_group(&g, "Handoff").is_some());
         assert!(find_group(&g, "handoffs").is_none());
+    }
+
+    #[test]
+    fn only_an_owner_merge_leaves_the_approval_event() {
+        let names = vec!["handoffs".to_owned()];
+        let ev = merged_event(true, "handoff", &names, 3, "2026-12-21T00:00:00Z").unwrap();
+        assert_eq!(ev["event"], "concept_merged");
+        assert_eq!(ev["judge"], "owner");
+        assert_eq!(ev["rewritten_notes"], 3);
+        assert!(merged_event(false, "handoff", &names, 3, "t").is_none());
     }
 
     fn members(of: &[&str]) -> HashSet<String> {

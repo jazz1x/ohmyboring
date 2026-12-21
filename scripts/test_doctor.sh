@@ -87,7 +87,19 @@ fi
 # (d5f) `compose exec -T boring-postgres psql … -f -` is the graph A·B query. DOCTOR_FAKE_GRAPH_AB
 # is its one-row answer; `fail` makes psql fail the way a down database does.
 if [ "${1:-}" = compose ] && [ "${2:-}" = exec ] && [ "${4:-}" = boring-postgres ]; then
-    cat >/dev/null
+    query="$(cat)"
+    # (d5g) graph-onto.sql announces itself in its first comment line. DOCTOR_FAKE_GRAPH_ONTO is its
+    # answer verbatim (the S line, then E lines); `fail` makes psql fail like a down database.
+    case "$query" in *C-ONTO1-METRICS1*)
+        if [ "${DOCTOR_FAKE_GRAPH_ONTO:-}" = fail ]; then
+            echo 'ERROR:  relation "event_log" does not exist' >&2
+            exit 3
+        fi
+        # Default: 6 notes, 1 with no concept (f), 4 concepts (1 on one note: w); a-b-c are one
+        # component (3 notes), d-e another (2). approved 3, declined 1.
+        printf '%b\n' "${DOCTOR_FAKE_GRAPH_ONTO:-S|6|1|4|1|3|1\nE|a|x\nE|b|x\nE|b|y\nE|c|y\nE|d|z\nE|e|z\nE|e|w}"
+        exit 0 ;;
+    esac
     if [ "${DOCTOR_FAKE_GRAPH_AB:-}" = fail ]; then
         # The shape psql prints under ON_ERROR_STOP: reason first, then LINE n: and a caret.
         echo 'ERROR:  relation "edge" does not exist' >&2
@@ -412,6 +424,18 @@ grep -q "✓ SessionEnd hook delivers its stdin to distill-session.py" "$TMP/pas
 grep -q "✓ graph A linked by a shared concept 80/100 notes (80.0%) · B concepts on one note 20/50 concepts (40.0%, lower is better)" "$TMP/pass.out" || {
     cat "$TMP/pass.out"
     echo "FAIL: the healthy case must print graph A and B with their denominators" >&2
+    exit 1
+}
+# (d5g) control: fixed graph a-b-c / d-e / f → 1 of 6 notes without a concept, 1 of 4 concepts on
+# one note, largest component 3 of 6 notes, 3 owner merges of 4 presses.
+grep -qF "✓ graph 1 notes with no concept 1/6 (16.7%, lower is better) · 2 concepts on one note 1/4 (25.0%, same count as B, lower is better) · 3 notes in the largest connected component 3/6 (50.0%, higher is better)" "$TMP/pass.out" || {
+    cat "$TMP/pass.out"
+    echo "FAIL: the healthy case must print graph 1·2·3 with their denominators" >&2
+    exit 1
+}
+grep -qF "✓ graph 4 concept merge approval 3/4 presses (75.0%," "$TMP/pass.out" || {
+    cat "$TMP/pass.out"
+    echo "FAIL: the healthy case must print graph 4 as merges over presses" >&2
     exit 1
 }
 
@@ -1856,6 +1880,61 @@ graph_cannot_measure no-concepts "100|0|0|0" "denominator 0 (notes 100, concepts
   grep -qF "✓ graph A linked by a shared concept 0/100 notes (0.0%) · B concepts on one note 50/50 concepts (100.0%, lower is better)" "$TMP/graph-worst.out" || {
       cat "$TMP/graph-worst.out"
       echo "FAIL: the worst graph values must still print as a reading" >&2
+      exit 1
+  } ) || exit 1
+
+# (d5g) graph 1·2·3·4: the query failing, a garbled answer and a denominator of 0 are red; zero
+# presses is 「못 잼」 on its own `!` line (never "0%") and does not fail strict doctor.
+graph_onto_cannot_measure() {
+    onto_dir="$TMP/onto-$1"
+    ( make_case "$onto_dir" yes
+      if ( DOCTOR_FAKE_GRAPH_ONTO="$2" run_strict "$onto_dir" "$onto_dir.out" ); then
+          cat "$onto_dir.out"
+          echo "FAIL: graph onto answer '$2' must fail strict doctor (cannot measure)" >&2
+          exit 1
+      fi
+      grep -qF "✗ cannot measure graph 1·2·3·4 — $3" "$onto_dir.out" || {
+          cat "$onto_dir.out"
+          echo "FAIL: graph onto answer '$2' must be named with its reason: $3" >&2
+          exit 1
+      } ) || exit 1
+}
+graph_onto_cannot_measure psql-error fail 'query failed: ERROR:  relation "event_log" does not exist'
+graph_onto_cannot_measure not-counts garbage "answer was not S|notes|no_concept|concepts|single|approved|declined: garbage"
+graph_onto_cannot_measure no-notes "S|0|0|0|0|0|0" "denominator 0 (notes 0, concepts 0)"
+graph_onto_cannot_measure no-concepts "S|5|5|0|0|0|0" "denominator 0 (notes 5, concepts 0)"
+
+( make_case "$TMP/onto-nopress" yes
+  if ! ( DOCTOR_FAKE_GRAPH_ONTO='S|6|1|4|1|0|0\nE|a|x\nE|b|x' run_strict "$TMP/onto-nopress" "$TMP/onto-nopress.out" ); then
+      cat "$TMP/onto-nopress.out"
+      echo "FAIL: no merge press yet must not fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF "! graph 4 concept merge approval 못 잼 (cannot measure) — no merge or 거절 press recorded yet (0 of 0, not 0%)" "$TMP/onto-nopress.out" || {
+      cat "$TMP/onto-nopress.out"
+      echo "FAIL: zero presses must read 못 잼, not 0%" >&2
+      exit 1
+  }
+  if grep -q "graph 4 concept merge approval 0/0\|approval 0/" "$TMP/onto-nopress.out"; then
+      cat "$TMP/onto-nopress.out"
+      echo "FAIL: zero presses must never print a rate" >&2
+      exit 1
+  fi
+  # components: edges a-x, b-x make 2 notes of 6 (the other 4 notes stand alone)
+  grep -qF "3 notes in the largest connected component 2/6 (33.3%" "$TMP/onto-nopress.out" || {
+      cat "$TMP/onto-nopress.out"
+      echo "FAIL: two notes joined by one concept must be the largest component of 2 in 6" >&2
+      exit 1
+  }
+  # an owner who only declines is a reading of 0% (1 press), not 못 잼
+  if ! ( DOCTOR_FAKE_GRAPH_ONTO='S|6|1|4|1|0|2\nE|a|x' run_strict "$TMP/onto-nopress" "$TMP/onto-declined.out" ); then
+      cat "$TMP/onto-declined.out"
+      echo "FAIL: declines alone must not fail strict doctor" >&2
+      exit 1
+  fi
+  grep -qF "✓ graph 4 concept merge approval 0/2 presses (0.0%," "$TMP/onto-declined.out" || {
+      cat "$TMP/onto-declined.out"
+      echo "FAIL: 0 merges of 2 presses is a real 0.0% reading" >&2
       exit 1
   } ) || exit 1
 

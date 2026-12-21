@@ -1484,6 +1484,19 @@ pub(crate) async fn handle_concept_merge(
         Ok(n) => n,
         Err(e) => return store_unreachable(&e),
     };
+    // The approval the graph quality line counts: one event per owner merge, written once the
+    // notes are rewritten. A write failure is logged, never turned into a failed merge.
+    let ts = chrono::Utc::now().to_rfc3339();
+    if let Some(event) = crate::concept_variants::merged_event(
+        owner,
+        &group.canonical,
+        &group.members,
+        report.rewritten.len(),
+        &ts,
+    ) && let Err(e) = store.log_event(&event).await
+    {
+        eprintln!("[concept-merge] concept_merged event not delivered: {e:#}");
+    }
     let answer = json!({
         "canonical": group.canonical,
         "members": group.members,
