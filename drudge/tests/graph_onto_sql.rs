@@ -30,17 +30,20 @@ fn dsn() -> String {
     std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL")
 }
 
-/// Run the query file as one simple-query batch (begin … commit) and keep the answer rows.
-async fn answer(db: &tokio_postgres::Client, sql: &str) -> Vec<String> {
-    db.simple_query(sql)
+/// Run the query file as one simple-query batch (begin … commit) and keep the answer rows. A
+/// failure comes back as a value, so the caller drops the scratch schema before it panics.
+async fn answer(db: &tokio_postgres::Client, sql: &str) -> Result<Vec<String>, String> {
+    let messages = db
+        .simple_query(sql)
         .await
-        .expect("graph-onto.sql must run on pg")
+        .map_err(|e| format!("graph-onto.sql must run on pg: {e}"))?;
+    Ok(messages
         .into_iter()
         .filter_map(|m| match m {
-            SimpleQueryMessage::Row(r) => Some(r.get(0).expect("one column").to_owned()),
+            SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
             _ => None,
         })
-        .collect()
+        .collect())
 }
 
 /// Note ids are wiki paths; `doc:` + path is the edge `src`, as the ingest writes it.
@@ -152,13 +155,22 @@ async fn the_query_counts_a_fixed_graph() {
         .unwrap();
     }
 
-    db.batch_execute(&setup).await.expect("scratch schema");
-    db.batch_execute(&data).await.expect("fixture");
-
-    let rows = answer(&db, SQL).await;
+    // Setup, fixture and query all answer before anything is asserted, and the scratch schema is
+    // dropped whichever way they went: a failing query no longer leaves `graph_onto_*` behind.
+    let run = async {
+        db.batch_execute(&setup)
+            .await
+            .map_err(|e| format!("scratch schema: {e}"))?;
+        db.batch_execute(&data)
+            .await
+            .map_err(|e| format!("fixture: {e}"))?;
+        answer(&db, SQL).await
+    }
+    .await;
     let dropped = db
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE;"))
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
         .await;
+    let rows = run.expect("graph-onto.sql on the fixed graph");
 
     // S|notes|no_concept|concepts|single|approved|declined
     assert_eq!(
