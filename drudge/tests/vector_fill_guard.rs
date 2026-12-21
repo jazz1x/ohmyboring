@@ -411,7 +411,8 @@ async fn owner_verdict(store: &Store, session: &str, used: &[&str], contested: &
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn every_graph_write_of_the_engine_is_marked() {
-    const WRITES: [&str; 10] = [
+    const WRITES: [&str; 11] = [
+        "similar edges replaced (C-CONCEPT-SIMILAR1)",
         "verdict on a new session",
         "judge of an existing used edge raised to owner",
         "handed to a new session",
@@ -429,36 +430,43 @@ async fn every_graph_write_of_the_engine_is_marked() {
         let c = &rig.surreal;
         assert!(!c.engine_marks().await.unwrap().any(), "before: {what}");
         match i {
-            0 => owner_verdict(&store, "fresh", &[A], &[]).await,
-            1 => owner_verdict(&store, "old", &[A], &[]).await,
-            2 => drop(
+            0 => {
+                let links = [("concept:c".to_owned(), "concept:d".to_owned())];
+                assert_eq!(
+                    c.replace_edges_of_kind("similar", &links).await.unwrap(),
+                    (1, 0)
+                );
+            }
+            1 => owner_verdict(&store, "fresh", &[A], &[]).await,
+            2 => owner_verdict(&store, "old", &[A], &[]).await,
+            3 => drop(
                 store
                     .handover_in_tx("n", "t", &[A.to_owned()])
                     .await
                     .unwrap(),
             ),
-            3 => drop(
+            4 => drop(
                 store
                     .handover_in_tx("old", "t9", &[A.to_owned()])
                     .await
                     .unwrap(),
             ),
-            4 => store.clear_semantic_edges(A).await.unwrap(),
-            5 => {
+            5 => store.clear_semantic_edges(A).await.unwrap(),
+            6 => {
                 let id = "session:old".to_owned();
                 c.graph_write(&[GraphOp::DeleteEdgesAt { id }])
                     .await
                     .unwrap();
             }
-            6 => c
+            7 => c
                 .graph_write(&[GraphOp::node("concept:c", "concept", "renamed", None)])
                 .await
                 .unwrap(),
-            7 => {
+            8 => {
                 c.run("DELETE edge WHERE dst = 'concept:c';").await.unwrap();
                 assert_eq!(c.gc_orphan_entities().await.unwrap(), (0, 1));
             }
-            8 => {
+            9 => {
                 let ids = ["concept:c".to_owned()];
                 assert_eq!(c.delete_nodes_with_edges(&ids).await.unwrap(), 1);
             }
