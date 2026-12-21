@@ -89,6 +89,14 @@ pub(crate) async fn do_sync(
         Err(e) => eprintln!("[scheduler] gc warning (ignored): {e:#}"),
     }
     clock.end();
+    // 「비슷함」 선: derived from the concepts as they stand after the gc, replaced whole each run
+    // (C-CONCEPT-SIMILAR1). Auxiliary — on failure the old set stays and the sync goes on.
+    let clock = StageClock::start("concept_similar");
+    match store.rebuild_concept_similar().await {
+        Ok(n) => eprintln!("[scheduler] concept similar: {n} links"),
+        Err(e) => eprintln!("[scheduler] concept_similar warning (ignored): {e:#}"),
+    }
+    clock.end();
     // graph → Obsidian projection: doc↔doc relations as wiki relates_to wikilinks (only when vault exists).
     // Auxiliary stage — on failure it does not break the core ingest, just logs.
     if let Some(vd) = vault_dir {

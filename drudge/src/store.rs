@@ -29,6 +29,7 @@ use tokio_postgres::{Client, Config as PgConfig, NoTls};
 use crate::frontmatter::{Claim, FrontMatter};
 
 mod code_copy_surreal;
+mod concept_similar_store;
 mod concept_variants_reads;
 mod entity_reads;
 mod linked_reads;
@@ -5292,7 +5293,8 @@ impl Store {
             .await?,
             decisions: count_node_kind(&db, "decision").await?,
             risks: count_node_kind(&db, "risk").await?,
-            edges: pg_count(&db, "SELECT count(*) FROM edge;").await?,
+            // `similar` edges are derived links between concepts, not graph the notes wrote.
+            edges: pg_count(&db, "SELECT count(*) FROM edge WHERE kind <> 'similar';").await?,
         })
     }
 
@@ -5593,14 +5595,22 @@ impl Store {
     async fn gc_orphans_pg(&self) -> Result<GcStats> {
         let mut gc = GcStats::default();
         for kind in ["tool", "concept"] {
+            // A `similar` edge is derived from the concepts, so it never keeps one alive; the
+            // ones at a node that goes are deleted in the same statement (C-CONCEPT-SIMILAR1).
             let removed: Vec<String> = self
                 .db()
                 .await?
                 .query(
-                    "DELETE FROM node WHERE kind = $1
-                       AND id NOT IN (SELECT src FROM edge UNION SELECT dst FROM edge)
-                     RETURNING id;",
-                    &[&kind],
+                    "WITH doomed AS (
+                         SELECT id FROM node WHERE kind = $1
+                           AND id NOT IN (SELECT src FROM edge WHERE kind <> $2
+                                          UNION SELECT dst FROM edge WHERE kind <> $2)
+                     ), similar_gone AS (
+                         DELETE FROM edge WHERE kind = $2
+                           AND (src IN (SELECT id FROM doomed) OR dst IN (SELECT id FROM doomed))
+                     )
+                     DELETE FROM node WHERE id IN (SELECT id FROM doomed) RETURNING id;",
+                    &[&kind, &crate::concept_similar::SIMILAR_KIND],
                 )
                 .await?
                 .iter()

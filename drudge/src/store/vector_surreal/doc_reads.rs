@@ -837,7 +837,8 @@ impl SurrealClient {
                     .to_owned(),
                 node("decision"),
                 node("risk"),
-                "SELECT count() AS n FROM edge GROUP ALL;".to_owned(),
+                // Same as pg: derived `similar` links are not counted.
+                "SELECT count() AS n FROM edge WHERE kind != 'similar' GROUP ALL;".to_owned(),
             ])
             .await?;
         Ok(GraphStats {
