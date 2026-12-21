@@ -59,7 +59,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "agents", "shared"))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 
+sys.path.insert(0, _HERE)  # engine_read sits beside this script
 import distill_core  # noqa: E402
+import engine_read  # noqa: E402
 import label_core  # noqa: E402
 import uptake_core  # noqa: E402
 import verdict_core  # noqa: E402
@@ -92,7 +94,10 @@ UPTAKE_EVENT = "injection_uptake"
 #: rows are dropped, a note says so — a truncated list must never read as a short one.
 MAX_PROMPT_ROWS = 200
 
-EVENT_LIMIT = 5000
+#: The event kinds this page reads: the verdict's three (`uptake-verdict.py` VERDICT_EVENT_NAMES).
+#: Each is walked to its start with `before_id` (`engine_read.events_all`) — the old single
+#: `/events?limit=5000` came back clamped to 1000 rows, so the window's counts were a lower bound.
+EVENT_NAMES = (UPTAKE_EVENT, "distill_resolution", "session_end")
 ENGINE_TIMEOUT_S = 20
 
 #: Never echoed into the response: it can carry a host name (`http://boring-drudge:7700`).
@@ -907,6 +912,31 @@ def why_block(entries):
 # --------------------------------------------------------------------------- state
 
 
+def _events_since_hours(now=None):
+    """Whole hours back to the earliest row the page reads: the window's first day (owner's
+    calendar), the fault check's 48 h, or the ledger's age — whichever is oldest. Padded by one."""
+    now = now or datetime.now(UTC)
+    window_start = datetime.fromisoformat(WINDOW_SINCE).replace(tzinfo=verdict_core.WINDOW_TZ)
+    oldest = min(
+        window_start,
+        now - timedelta(hours=FAULT_WINDOW_HOURS),
+        now - timedelta(days=uptake_core.LEDGER_MAX_AGE_DAYS),
+    )
+    return int((now - oldest).total_seconds() // 3600) + 1
+
+
+def _read_events():
+    """Every row of `EVENT_NAMES` the page needs, or None when the engine would not say."""
+    since = _events_since_hours()
+    rows = []
+    try:
+        for name in EVENT_NAMES:
+            rows.extend(engine_read.events_all(_ENGINE_URL, name, since))
+    except (engine_read.EngineError, OSError, ValueError, KeyError):
+        return None
+    return rows
+
+
 def build_state(offset=0):
     """Assemble the whole response. Every source is optional; every absence is distinguishable.
 
@@ -916,8 +946,7 @@ def build_state(offset=0):
     """
     notes = []
     health = _get_json("/health")
-    events = _get_json(f"/events?limit={EVENT_LIMIT}")
-    rows = events.get("entries") if isinstance(events, dict) else None
+    rows = _read_events()
     if rows is None:
         notes.append("엔진 이벤트 저장소에 접근 못 함 — 판정·계측 상태는 '알 수 없음'이다. 0 이 아니다.")
     if not isinstance(health, dict):

@@ -283,5 +283,35 @@ class InstrumentFaultReadsAnEndedSession(unittest.TestCase):
         self.assertEqual(out["session_ends_48h"], 1, "one session ended; b and c are still open")
 
 
+class EventsAreReadToTheWindowStart(unittest.TestCase):
+    """The page used to ask `/events?limit=5000` once; the engine clamps a page to 1000 rows, so the
+    window's counts were a lower bound. Now each kind is walked with `before_id`."""
+
+    def test_each_kind_is_walked_back_far_enough(self):
+        calls = []
+
+        def walk(base_url, name, since_hours=None):
+            calls.append((name, since_hours))
+            return [{"event": name, "id": 1}]
+
+        with mock.patch.object(peek.engine_read, "events_all", side_effect=walk):
+            rows = peek._read_events()
+        self.assertEqual([c[0] for c in calls], list(peek.EVENT_NAMES))
+        self.assertEqual(len(rows), len(peek.EVENT_NAMES))
+        # never shorter than the ledger's age, the fault window, or back to the window's first day
+        floor = peek.uptake_core.LEDGER_MAX_AGE_DAYS * 24
+        self.assertTrue(all(h >= floor for _, h in calls), calls)
+
+    def test_an_engine_that_will_not_page_is_unknown_not_empty(self):
+        err = peek.engine_read.EngineError("same page twice")
+        with mock.patch.object(peek.engine_read, "events_all", side_effect=err):
+            self.assertIsNone(peek._read_events())
+
+    def test_the_window_start_sets_the_reach_when_it_is_oldest(self):
+        now = datetime.fromisoformat(peek.WINDOW_SINCE).replace(tzinfo=UTC) + timedelta(days=40)
+        hours = peek._events_since_hours(now)
+        self.assertGreaterEqual(hours, 40 * 24)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
