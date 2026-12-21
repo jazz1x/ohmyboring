@@ -23,13 +23,18 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:7700";
-const EVENT_LIMIT: u32 = 5000;
+/// `engine_read.PAGE`: the engine's `/events` clamps `limit` to this many rows.
+const PAGE: u32 = 1000;
+/// `engine_read.CURSOR_TOP` (2**62): a `before_id` above every id, so the first page is cut in
+/// cursor order too.
+const CURSOR_TOP: i64 = 1 << 62;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct Page {
-    entries: Vec<Map<String, Value>>,
-    maybe_truncated: bool,
-    limit_applied: String,
+/// Why a walk stopped. `Engine` is Python's `EngineError` (exit 2, the text printed after
+/// `[uptake-verdict] `); `Crash` is a shape Python's code raises on (exit 1).
+enum Stop {
+    Engine(String),
+    Crash(Raised),
 }
 
 /// `uptake-verdict.hours_since`: whole hours from the start of the window until now, rounded up
@@ -43,66 +48,76 @@ fn hours_since(now: DateTime<Utc>) -> Option<i64> {
     Some(1.max(hours.ceil() as i64 + 1))
 }
 
-/// One `/events` page, or the reason it could not be had (the text after the URL on the line
+/// One GET of the engine's JSON, or why it could not be had (the text after the URL on the line
 /// Python prints).
-async fn fetch_page(
-    base: &str,
-    name: &str,
-    since_hours: i64,
-) -> Result<Result<Page, Raised>, (String, String)> {
-    let url = format!(
-        "{}/events?limit={EVENT_LIMIT}&since_hours={since_hours}&event={name}",
-        base.trim_end_matches('/')
-    );
-    let down = |why: String| (url.clone(), why);
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .map_err(|e| down(e.to_string()))?;
+async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
-        .map_err(|e| down(format!("<urlopen error {e}>")))?;
+        .map_err(|e| format!("<urlopen error {e}>"))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(down(format!(
+        return Err(format!(
             "HTTP Error {}: {}",
             status.as_u16(),
             status.canonical_reason().unwrap_or_default()
-        )));
+        ));
     }
-    let bytes = resp.bytes().await.map_err(|e| down(e.to_string()))?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| down(e.to_string()))?;
-    let body: Value = serde_json::from_str(text).map_err(|e| down(e.to_string()))?;
-    Ok(read_body(&body))
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
-/// `body.get("entries") or []`, `bool(body.get("maybe_truncated"))`, `body.get("limit_applied")`.
-fn read_body(body: &Value) -> Result<Page, Raised> {
-    let Some(map) = body.as_object() else {
-        return Err(Raised("AttributeError: the reply is not an object"));
-    };
-    let entries = match map.get("entries") {
-        None => Vec::new(),
-        Some(v) if !truthy(v) => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|i| {
-                i.as_object()
-                    .cloned()
-                    .ok_or(Raised("AttributeError: an entry is not an object"))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err(Raised("AttributeError: entries is not a list")),
-    };
-    Ok(Page {
-        entries,
-        maybe_truncated: map.get("maybe_truncated").is_some_and(truthy),
-        limit_applied: map
-            .get("limit_applied")
-            .map_or_else(|| "None".to_owned(), py_str),
-    })
+/// `engine_read.events_all`: every `/events` row of one event name since `since_hours`, walked
+/// back by `before_id` until the engine says `maybe_truncated: false`. Nothing here stops early
+/// on what a row says; a window larger than one page is read whole, not cut at the clamp.
+async fn events_all(base: &str, name: &str, since_hours: i64) -> Result<Vec<Value>, Stop> {
+    let client = reqwest::Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .map_err(|e| Stop::Engine(format!("engine unreachable at {base}: {e}")))?;
+    let (mut rows, mut before) = (Vec::new(), CURSOR_TOP);
+    loop {
+        let url = format!(
+            "{}/events?limit={PAGE}&event={name}&before_id={before}&since_hours={since_hours}",
+            base.trim_end_matches('/')
+        );
+        let body = get_json(&client, &url)
+            .await
+            .map_err(|why| Stop::Engine(format!("engine unreachable at {url}: {why}")))?;
+        let Some(map) = body.as_object() else {
+            return Err(Stop::Engine(format!(
+                "/events for event={name} answered something that is not an object"
+            )));
+        };
+        let (Some(Value::Array(page)), Some(Value::Bool(truncated))) =
+            (map.get("entries"), map.get("maybe_truncated"))
+        else {
+            return Err(Stop::Engine(format!(
+                "/events for event={name} answered without a list `entries` and a bool `maybe_truncated`"
+            )));
+        };
+        rows.extend(page.iter().cloned());
+        let Some(last) = page.last().filter(|_| *truncated) else {
+            return Ok(rows);
+        };
+        // `page[-1]["id"]`: a last row without a whole-number id is where Python raises.
+        let id = last
+            .as_object()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_i64)
+            .ok_or(Stop::Crash(Raised(
+                "KeyError: the last row of a full page has no integer id",
+            )))?;
+        if id >= before {
+            // the cursor did not move: the same page again would loop for ever
+            return Err(Stop::Engine(format!(
+                "/events returned the same page twice for event={name} (before_id={before})"
+            )));
+        }
+        before = id;
+    }
 }
 
 fn crashed(why: &Raised, stderr: &str) -> Outcome {
@@ -218,25 +233,34 @@ pub async fn midpoint(env: &Env, now: DateTime<Utc>) -> Outcome {
     };
     let mut stderr = String::new();
     let mut rows: Vec<Map<String, Value>> = Vec::new();
-    let mut truncated: Vec<String> = Vec::new();
+    let mut counts: Vec<String> = Vec::new();
     for name in VERDICT_EVENT_NAMES {
-        let page = match fetch_page(&base, name, since_hours).await {
-            Err((url, why)) => {
-                let _ = writeln!(
-                    stderr,
-                    "[uptake-verdict] engine unreachable at {url}: {why}"
-                );
+        let got = match events_all(&base, name, since_hours).await {
+            Err(Stop::Engine(why)) => {
+                let _ = writeln!(stderr, "[uptake-verdict] {why}");
                 return Outcome {
                     stdout: String::new(),
                     stderr,
                     exit: 2,
                 };
             }
-            Ok(Err(why)) => return crashed(&why, &stderr),
-            Ok(Ok(page)) => page,
+            Err(Stop::Crash(why)) => return crashed(&why, &stderr),
+            Ok(got) => got,
         };
+        let mut entries: Vec<Map<String, Value>> = Vec::with_capacity(got.len());
+        for item in got {
+            match item {
+                Value::Object(entry) => entries.push(entry),
+                _ => {
+                    return crashed(
+                        &Raised("AttributeError: an entry is not an object"),
+                        &stderr,
+                    );
+                }
+            }
+        }
         let mut others: Vec<(String, String)> = Vec::new();
-        for entry in &page.entries {
+        for entry in &entries {
             let event = entry.get("event");
             if matches!(event, Some(Value::Array(_) | Value::Object(_))) {
                 return crashed(&Raised("TypeError: unhashable type"), &stderr);
@@ -259,22 +283,10 @@ pub async fn midpoint(env: &Env, now: DateTime<Utc>) -> Outcome {
                 shown.join(", ")
             );
         }
-        if page.maybe_truncated {
-            truncated.push(format!(
-                "{name}={} (limit_applied={})",
-                page.entries.len(),
-                page.limit_applied
-            ));
-        }
-        rows.extend(page.entries);
+        counts.push(format!("{name}={}", entries.len()));
+        rows.extend(entries);
     }
-    if !truncated.is_empty() {
-        let _ = writeln!(
-            stderr,
-            "[uptake-verdict] the event feed came back full — {}. There may be more of the window behind it; the counts below are a lower bound, not the sample. §2 is a contract about a population, and a truncated one is not it.",
-            truncated.join(", ")
-        );
-    }
+    let _ = writeln!(stderr, "[uptake-verdict] paged rows: {}", counts.join(", "));
     let (post, pre) = after_repair(&rows);
     if let Err(why) = collect(&pre) {
         return crashed(&why, &stderr);

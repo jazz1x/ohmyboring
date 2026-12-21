@@ -11,9 +11,9 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Offset as _, TimeZone as _, Utc};
 use serde_json::Value;
 use std::fmt::Write as _;
 
-pub const WINDOW_SINCE: &str = "2026-12-03";
-pub const WINDOW_UNTIL: &str = "2026-12-09";
-pub const MIDPOINT: &str = "2026-12-06";
+pub const WINDOW_SINCE: &str = "2026-12-22";
+pub const WINDOW_UNTIL: &str = "2026-12-28";
+pub const MIDPOINT: &str = "2026-12-25";
 /// Scored sessions required at the midpoint, per adapter.
 pub const MIDPOINT_MIN_SCORED: u32 = 10;
 /// The window's own calendar is the owner's: UTC+09:00.

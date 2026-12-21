@@ -19,6 +19,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Changed
 
+- **feat(verdict): 주입 판정 창을 2026-12-22~12-28(7일, 끝 포함, 중간점 12-25)로 다시 열고, 판정이 이벤트를 1,000행에서 끊지 않고 끝까지 읽는다 (C-VERDICT-REOPEN1)** — 소유자 12-21 결정, 지난 창 12-03~12-09 는 보류(읽기가 `/events` 1,000행 상한에 걸려 숫자가 하한이었다). `scripts/uptake-verdict.py` 기본 읽기를 `--source paged`(`before_id` 로 끝까지)로, `drudge doctor-probe midpoint` 도 같은 쪽 나눔으로 바꿨다. 지표·하한·문턱·주입 방식은 그대로, 날짜 상수 셋(`verdict_core`·`verdict_window`)만 옮겼다.
 - **손으로 돌리는 측정 스크립트 셋이 `docker exec psql` 대신 엔진을 읽는다 (C-PORT-NODB1)** — `secretary_daily.py`(닫힘 claim) · `uptake-by-note.py`(주입 이벤트·`handed`/`supersedes` 간선) · `uptake-verdict.py --source paged`(옛 `--source db`)가 엔진의 읽기 전용 `GET /closed-claims` · `POST /uptake-edges` · `GET /events?before_id=` 를 부른다(pg·Surreal 양쪽). `before_id` 는 1000행 쪽 한도를 넘겨 창 전체를 걷는 커서. 스크립트의 `pg_path_refusal` 거부도 없앴고, 부르는 곳이 없어진 `agents/door/pg_path_guard.py` 를 지웠다 — 이제 pg 를 직접 읽지 않는다.
 - **카드 크론 넷이 Rust 카드 입구(`run-*.sh` → `drudge card run`)를 부른다 (C-PORT-S9-6)** — 기본 크론(`morning-card` · `weekly-card`)의 `script` 와 설치기가 `~/.hermes/scripts` 로 복사하는 목록이 `.py` 에서 `.sh` 로. 설치기는 `.sh` 입구의 import 를 읽지 않는다. 옛 `run-*.py` 는 되돌리기용으로 남긴다. 배달은 S9 날.
 
