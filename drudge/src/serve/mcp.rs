@@ -1905,7 +1905,9 @@ pub(crate) struct Remembered {
 }
 
 /// Sentence the `remember` tool schema appends to its `concepts` description.
-const CONCEPTS_HINT: &str = "이미 쓰던 개념 이름을 먼저 쓴다(recall·neighbors 결과의 concepts). 영어 slug(예: mutation-testing).";
+/// C-CONCEPT-NAME1: the naming rule follows; the engine settles the spelling, plurals and
+/// numbered names itself (`crate::concept_name`) and says so in the answer.
+const CONCEPTS_HINT: &str = "이미 쓰던 개념 이름을 먼저 쓴다(recall·neighbors·entity 결과의 concepts). 소문자 영어 낱말을 '-' 로 잇는다(예: mutation-testing). 단수만, 사건·PR·사이클·날짜 번호 금지(c-thread3, pr-617 아님), 넓은 한 낱말 금지(devops, blocked 아님).";
 
 async fn mcp_remember(
     s: &AppState,
@@ -1979,7 +1981,40 @@ async fn remember_on(
     owner::none_refused(&refused).map_err(|m| RpcError::refused((-32602_i32, m)))?;
 
     apply_pii_gate(s.pii.as_ref().as_ref(), &mut note).map_err(RpcError::refused)?;
+    let settled = settle_concepts(s.store.as_deref(), &mut note.front.concepts).await;
+    let written = remember_gated(s, vault_root, note, &supersedes, standing, edge_judge).await?;
+    Ok(Remembered {
+        message: written.message.clone() + &crate::concept_name::summary(&settled),
+        ..written
+    })
+}
 
+/// C-CONCEPT-NAME1: settle the note's concept names against the graph before the note is
+/// written (`crate::concept_name::settle_on`), and log what changed.
+async fn settle_concepts(
+    store: Option<&Store>,
+    concepts: &mut Vec<String>,
+) -> Vec<crate::concept_name::Change> {
+    let (kept, changes) = crate::concept_name::settle_on(store, concepts).await;
+    if !changes.is_empty() {
+        eprintln!(
+            "[remember] concepts settled: {}",
+            serde_json::to_string(&changes).unwrap_or_default()
+        );
+    }
+    *concepts = kept;
+    changes
+}
+
+/// The duplicate gate and the write it guards (the tail of [`remember_on`]).
+async fn remember_gated(
+    s: &AppState,
+    vault_root: &std::path::Path,
+    note: RememberNote,
+    supersedes: &[String],
+    standing: owner::Standing,
+    edge_judge: Option<String>,
+) -> Result<Remembered, RpcError> {
     let wiki_dir = vault_root.join("wiki");
     // A correction (supersedes names what it fixes) must land as a new note: a one-word
     // fix of a long note still embeds within DUPLICATE_MAX_DIST, so a corrected note that
@@ -1989,7 +2024,7 @@ async fn remember_on(
     // identical requests both see "no duplicate" and both land. Held to the end of the request
     // (before `sync_lock`, which `finish_remembered_note` takes; nothing takes them the other way).
     let _remember_turn = s.remember_gate.lock().await;
-    let DedupCheck { found, embedding } = if needs_dedup(&supersedes) {
+    let DedupCheck { found, embedding } = if needs_dedup(supersedes) {
         check_duplicate(
             s.store.as_deref(),
             &s.llm,
@@ -2027,7 +2062,7 @@ async fn remember_on(
                 duplicate: None,
                 embedding,
             };
-            Ok(store_new_note(s, &wiki_dir, note, &supersedes, trail, who, &telemetry).await?)
+            Ok(store_new_note(s, &wiki_dir, note, supersedes, trail, who, &telemetry).await?)
         }
     }
 }
@@ -3766,6 +3801,33 @@ mod tests {
         .unwrap();
         assert_eq!(fix.duplicate, None, "a correction skips the gate");
         assert_ne!(fix.source_path, first.source_path);
+    }
+
+    #[tokio::test]
+    async fn remember_writes_settled_concept_names_and_says_which_changed() {
+        // C-CONCEPT-NAME1: no store here, so only the spelling form and the numbered drop apply.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = vault_state(tmp.path());
+        let args = json!({
+            "title": "t", "body": "b", "repo": "r",
+            "concepts": ["Owner_Decision", "c-thread3", "owner decision", "new idea"],
+        });
+        let done = remember_note(&s, Caller::Unverified, Some(&args))
+            .await
+            .unwrap();
+        assert!(
+            done.message
+                .ends_with(" · concepts settled: c-thread3→(dropped), owner decision→(dropped)"),
+            "{}",
+            done.message
+        );
+        let wiki = tmp.path().join("wiki");
+        let file = std::fs::read_dir(&wiki).unwrap().next().unwrap().unwrap();
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert!(
+            text.contains("concepts:\n- owner-decision\n- new-idea\n"),
+            "{text}"
+        );
     }
 
     fn register(rows: &[(&str, &str, &str, &str)], total: i64) -> crate::store::RegisterRows {
