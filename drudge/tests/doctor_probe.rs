@@ -1771,6 +1771,9 @@ fn verdict_command(v: &V, world: &Path, url: &str, now: u64, python: Option<&str
         if v.probe == "hook-registrations" {
             cmd.arg("--boring-home");
         }
+        if pinned(v) {
+            cmd.arg("--now").arg(PINNED_NOW_RFC3339);
+        }
     }
     cmd.args(&args)
         .env_clear()
@@ -1784,11 +1787,24 @@ fn verdict_command(v: &V, world: &Path, url: &str, now: u64, python: Option<&str
     cmd
 }
 
+/// 2026-12-21 21:00 KST, the day the answers were recorded, before the window 12-22~12-28. On the
+/// wall clock they turned red the day each window opened (12-16, then 12-22).
+const PINNED_NOW: u64 = 1_797_854_400;
+const PINNED_NOW_RFC3339: &str = "2026-12-21T12:00:00Z";
+
+fn pinned(v: &V) -> bool {
+    matches!(v.probe, "duplicate-injections" | "midpoint")
+}
+
 fn run_verdict(v: &V, root: &Path, python: Option<&str>) -> (i32, String, String, Seen) {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = if pinned(v) && python.is_none() {
+        PINNED_NOW
+    } else {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
     let (url, seen) = if v.engine_down {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         (
