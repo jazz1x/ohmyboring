@@ -1633,6 +1633,7 @@ fn fake_engine(pages: &[(String, u16, String)]) -> (String, Seen) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
     let (pages, log) = (pages.to_vec(), seen.clone());
+    let asked: Arc<Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -1652,13 +1653,24 @@ fn fake_engine(pages: &[(String, u16, String)]) -> (String, Seen) {
                 .unwrap_or("")
                 .to_owned();
             log.lock().unwrap().push(target.clone());
-            let wanted = target.split("event=").nth(1).unwrap_or("");
-            let (status, body) = pages
-                .iter()
-                .find(|(e, ..)| e == wanted)
-                .map_or((200, r#"{"entries":[]}"#.to_owned()), |(_, s, b)| {
-                    (*s, b.clone())
-                });
+            let wanted = target
+                .split("event=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .unwrap_or("");
+            // The n-th request for an event gets the n-th page registered for it (the last one
+            // again after that): a walk over `before_id` reads one page per request.
+            let nth = {
+                let mut asked = asked.lock().unwrap();
+                let n = asked.entry(wanted.to_owned()).or_insert(0usize);
+                *n += 1;
+                *n - 1
+            };
+            let of_event: Vec<_> = pages.iter().filter(|(e, ..)| e == wanted).collect();
+            let (status, body) = of_event.get(nth).or(of_event.last()).map_or(
+                (200, r#"{"entries":[],"maybe_truncated":false}"#.to_owned()),
+                |(_, s, b)| (*s, b.clone()),
+            );
             let reason = match status {
                 200 => "OK",
                 500 => "Internal Server Error",
@@ -1820,9 +1832,9 @@ fn row(ts: &str, sid: &str, words: &str) -> String {
     format!(r#"{{"ts": {ts}, "session_id": "{sid}", "prompt_words": [{words}]}}"#)
 }
 
-/// Seconds since the epoch of the window's first midnight (2026-12-03 +09:00) and its last (2026-12-09).
-const SINCE: u64 = 1_796_223_600;
-const UNTIL: u64 = 1_796_742_000;
+/// Seconds since the epoch of the window's first midnight (2026-12-22 +09:00) and its last (2026-12-28).
+const SINCE: u64 = 1_797_865_200;
+const UNTIL: u64 = 1_798_383_600;
 
 fn ledger(rows: &[String]) -> String {
     rows.join("\n") + "\n"
@@ -2021,7 +2033,7 @@ fn uptake(agent: &str, sid: &str, at: &str) -> String {
     )
 }
 
-const IN_WINDOW: &str = "2026-12-05T03:00:00+00:00";
+const IN_WINDOW: &str = "2026-12-24T03:00:00+00:00";
 
 fn sessions_of(agent: &str, n: usize) -> Vec<String> {
     (0..n)
@@ -2030,7 +2042,25 @@ fn sessions_of(agent: &str, n: usize) -> Vec<String> {
 }
 
 fn entries(rows: &[String]) -> String {
-    format!(r#"{{"entries": [{}]}}"#, rows.join(", "))
+    format!(
+        r#"{{"entries": [{}], "maybe_truncated": false}}"#,
+        rows.join(", ")
+    )
+}
+
+/// `rows` with an `id` each, counting down from `top` (the engine returns newest first).
+fn with_ids(rows: &[String], top: i64) -> Vec<String> {
+    rows.iter()
+        .zip(0..)
+        .map(|(row, i)| format!(r#"{{"id": {}, {}"#, top - i, &row[1..]))
+        .collect()
+}
+
+fn page_of(rows: &[String], truncated: bool) -> String {
+    format!(
+        r#"{{"entries": [{}], "maybe_truncated": {truncated}}}"#,
+        rows.join(", ")
+    )
 }
 
 fn midpoint_cases() -> Vec<V> {
@@ -2038,82 +2068,104 @@ fn midpoint_cases() -> Vec<V> {
     let both = |rows: &[String]| entries(rows);
     let met: Vec<String> = [sessions_of("claude-code", 10), sessions_of("codex", 12)].concat();
     let short: Vec<String> = [sessions_of("claude-code", 10), sessions_of("codex", 3)].concat();
-    let old_format = r#"{"event": "injection_uptake", "observed_at": "2026-12-05T03:00:00+00:00", "agent": "claude-code", "session_id": "old-1"}"#;
+    let old_format = r#"{"event": "injection_uptake", "observed_at": "2026-12-24T03:00:00+00:00", "agent": "claude-code", "session_id": "old-1"}"#;
     let mut twice = sessions_of("claude-code", 10);
     twice.extend(sessions_of("claude-code", 10));
     vec![
-        m("mp-floor-met-every-adapter", "2026-12-08").page("injection_uptake", 200, &both(&met)),
-        m("mp-one-adapter-short-is-a-shortfall", "2026-12-08")
+        m("mp-floor-met-every-adapter", "2026-12-27").page("injection_uptake", 200, &both(&met)),
+        m("mp-one-adapter-short-is-a-shortfall", "2026-12-27")
             .page("injection_uptake", 200, &both(&short)),
-        m("mp-nine-is-short-ten-is-not", "2026-12-06")
+        m("mp-nine-is-short-ten-is-not", "2026-12-25")
             .page("injection_uptake", 200, &both(&sessions_of("claude-code", 9))),
-        m("mp-ten-meets-the-floor", "2026-12-09")
+        m("mp-ten-meets-the-floor", "2026-12-28")
             .page("injection_uptake", 200, &both(&sessions_of("claude-code", 10))),
-        m("mp-no-events-is-unreadable", "2026-12-08"),
-        m("mp-only-rows-from-before-the-control-counter", "2026-12-08")
+        m("mp-no-events-is-unreadable", "2026-12-27"),
+        m("mp-only-rows-from-before-the-control-counter", "2026-12-27")
             .page("injection_uptake", 200, &entries(&[old_format.to_owned()])),
-        m("mp-old-rows-beside-scored-ones-are-counted-out", "2026-12-08").page(
+        m("mp-old-rows-beside-scored-ones-are-counted-out", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[sessions_of("claude-code", 10), vec![old_format.to_owned()]].concat()),
         ),
-        m("mp-before-the-midpoint-is-not-due", "2026-12-05")
+        m("mp-before-the-midpoint-is-not-due", "2026-12-24")
             .page("injection_uptake", 200, &both(&short)),
-        m("mp-the-day-before-the-midpoint", "2026-12-05"),
-        m("mp-after-the-window-is-closed", "2026-12-10")
+        m("mp-the-day-before-the-midpoint", "2026-12-24"),
+        m("mp-after-the-window-is-closed", "2026-12-29")
             .page("injection_uptake", 200, &both(&short)),
-        m("mp-the-last-day-still-reads", "2026-12-09").page("injection_uptake", 200, &both(&short)),
+        m("mp-the-last-day-still-reads", "2026-12-28").page("injection_uptake", 200, &both(&short)),
         V {
             engine_down: true,
-            ..m("mp-engine-down", "2026-12-08")
+            ..m("mp-engine-down", "2026-12-27")
         },
-        m("mp-http-500", "2026-12-08").page("injection_uptake", 500, "{}"),
-        m("mp-second-page-503", "2026-12-08")
+        m("mp-http-500", "2026-12-27").page("injection_uptake", 500, "{}"),
+        m("mp-second-page-503", "2026-12-27")
             .page("injection_uptake", 200, &both(&met))
             .page("distill_resolution", 503, "{}"),
-        m("mp-reply-is-not-json", "2026-12-08").page("injection_uptake", 200, "<html>"),
-        m("mp-reply-is-a-list-dies", "2026-12-08").page("injection_uptake", 200, "[1, 2]"),
-        m("mp-entry-is-not-an-object-dies", "2026-12-08")
-            .page("injection_uptake", 200, r#"{"entries": [1]}"#),
-        m("mp-entries-null-is-empty", "2026-12-08")
-            .page("injection_uptake", 200, r#"{"entries": null}"#),
-        m("mp-feed-came-back-full", "2026-12-08").page(
-            "injection_uptake",
-            200,
-            &format!(
-                r#"{{"entries": [{}], "maybe_truncated": true, "limit_applied": 1000}}"#,
-                sessions_of("claude-code", 10).join(", ")
-            ),
-        ),
-        m("mp-two-feeds-came-back-full", "2026-12-08")
+        m("mp-reply-is-not-json", "2026-12-27").page("injection_uptake", 200, "<html>"),
+        m("mp-reply-is-a-list-dies", "2026-12-27").page("injection_uptake", 200, "[1, 2]"),
+        m("mp-entry-is-not-an-object-dies", "2026-12-27")
             .page(
                 "injection_uptake",
                 200,
-                r#"{"entries": [], "maybe_truncated": true, "limit_applied": 1000}"#,
+                r#"{"entries": [1], "maybe_truncated": false}"#,
+            ),
+        m("mp-entries-null-is-an-engine-fault", "2026-12-27")
+            .page("injection_uptake", 200, r#"{"entries": null}"#),
+        // C-VERDICT-REOPEN1: ten sessions split over two full-size pages. Read once (the old
+        // `limit=5000`, clamped to one page) five of them are seen and the gate says "short";
+        // walked back by `before_id` all ten are counted and the floor is met.
+        m("mp-window-over-one-page-is-walked", "2026-12-27")
+            .page(
+                "injection_uptake",
+                200,
+                &page_of(&with_ids(&sessions_of("claude-code", 10)[..5], 100), true),
             )
             .page(
-                "session_end",
+                "injection_uptake",
                 200,
-                r#"{"entries": [], "maybe_truncated": 1}"#,
+                &page_of(&with_ids(&sessions_of("claude-code", 10)[5..], 50), false),
             ),
-        m("mp-the-filter-did-not-apply", "2026-12-08").page(
+        m("mp-full-page-without-an-id-dies", "2026-12-27").page(
+            "injection_uptake",
+            200,
+            &page_of(&sessions_of("claude-code", 10), true),
+        ),
+        m("mp-cursor-that-does-not-move-is-an-engine-fault", "2026-12-27").page(
+            "injection_uptake",
+            200,
+            &page_of(
+                &with_ids(&sessions_of("claude-code", 10), 9_223_372_036_854_775_000),
+                true,
+            ),
+        ),
+        m("mp-empty-full-page-ends-the-walk", "2026-12-27").page(
+            "injection_uptake",
+            200,
+            r#"{"entries": [], "maybe_truncated": true}"#,
+        ),
+        m("mp-truncated-flag-must-be-a-bool", "2026-12-27").page(
+            "session_end",
+            200,
+            r#"{"entries": [], "maybe_truncated": 1}"#,
+        ),
+        m("mp-the-filter-did-not-apply", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[
                 sessions_of("claude-code", 10),
                 vec![
-                    r#"{"event": "session_end", "observed_at": "2026-12-05T03:00:00+00:00"}"#
+                    r#"{"event": "session_end", "observed_at": "2026-12-24T03:00:00+00:00"}"#
                         .to_owned(),
-                    r#"{"event": "doctor", "observed_at": "2026-12-05T03:00:00+00:00"}"#
+                    r#"{"event": "doctor", "observed_at": "2026-12-24T03:00:00+00:00"}"#
                         .to_owned(),
-                    r#"{"observed_at": "2026-12-05T03:00:00+00:00"}"#.to_owned(),
+                    r#"{"observed_at": "2026-12-24T03:00:00+00:00"}"#.to_owned(),
                 ],
             ]
             .concat()),
         ),
-        m("mp-same-session-firing-twice-is-one-session", "2026-12-08")
+        m("mp-same-session-firing-twice-is-one-session", "2026-12-27")
             .page("injection_uptake", 200, &both(&twice)),
-        m("mp-rows-from-before-the-repair-are-not-read", "2026-12-08").page(
+        m("mp-rows-from-before-the-repair-are-not-read", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[
@@ -2122,37 +2174,37 @@ fn midpoint_cases() -> Vec<V> {
                 uptake("claude-code", "pre-3", "2026-09-17T01:51:34+00:00"),
             ]),
         ),
-        m("mp-the-repair-instant-itself-is-after", "2026-12-08").page(
+        m("mp-the-repair-instant-itself-is-after", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[uptake("claude-code", "x", "2026-09-17T01:51:35+00:00")]),
         ),
         // The date reads, so the window keeps the row; the instant does not, so the repair drops it.
-        m("mp-a-dated-stamp-that-is-no-instant-is-before-the-repair", "2026-12-08").page(
+        m("mp-a-dated-stamp-that-is-no-instant-is-before-the-repair", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(
                 &[
                     sessions_of("claude-code", 9),
-                    vec![uptake("claude-code", "tenth", "2026-12-05 garbage")],
+                    vec![uptake("claude-code", "tenth", "2026-12-24 garbage")],
                 ]
                 .concat(),
             ),
         ),
-        m("mp-window-edges-on-the-owners-calendar", "2026-12-08").page(
+        m("mp-window-edges-on-the-owners-calendar", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[
                 uptake("codex", "before", "2026-12-02T14:59:59+00:00"),
                 uptake("codex", "first", "2026-12-02T15:00:00+00:00"),
-                uptake("codex", "last", "2026-12-08T14:59:59+00:00"),
-                uptake("codex", "after", "2026-12-08T15:00:00+00:00"),
-                uptake("codex", "z-suffix", "2026-12-05T03:00:00Z"),
-                uptake("codex", "no-offset", "2026-12-05T03:00:00"),
-                uptake("codex", "offset", "2026-12-05T12:00:00+09:00"),
+                uptake("codex", "last", "2026-12-27T14:59:59+00:00"),
+                uptake("codex", "after", "2026-12-27T15:00:00+00:00"),
+                uptake("codex", "z-suffix", "2026-12-24T03:00:00Z"),
+                uptake("codex", "no-offset", "2026-12-24T03:00:00"),
+                uptake("codex", "offset", "2026-12-24T12:00:00+09:00"),
             ]),
         ),
-        m("mp-agent-and-session-in-attributes", "2026-12-08").page(
+        m("mp-agent-and-session-in-attributes", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&(0..10)
@@ -2163,7 +2215,7 @@ fn midpoint_cases() -> Vec<V> {
                 })
                 .collect::<Vec<_>>()),
         ),
-        m("mp-no-agent-is-unknown-and-no-session-is-a-row", "2026-12-08").page(
+        m("mp-no-agent-is-unknown-and-no-session-is-a-row", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&(0..3)
@@ -2174,26 +2226,26 @@ fn midpoint_cases() -> Vec<V> {
                 })
                 .collect::<Vec<_>>()),
         ),
-        m("mp-null-control-counter-is-old", "2026-12-08").page(
+        m("mp-null-control-counter-is-old", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[format!(
                 r#"{{"event": "injection_uptake", "observed_at": "{IN_WINDOW}", "agent": "codex", "session_id": "n", "used_control_prompts": null}}"#
             )]),
         ),
-        m("mp-observed-at-missing", "2026-12-08").page(
+        m("mp-observed-at-missing", "2026-12-27").page(
             "injection_uptake",
             200,
             &entries(&[r#"{"event": "injection_uptake", "agent": "codex", "session_id": "n", "used_control_prompts": 1}"#.to_owned()]),
         ),
-        m("mp-other-kinds-are-not-counted", "2026-12-08")
+        m("mp-other-kinds-are-not-counted", "2026-12-27")
             .page("distill_resolution", 200, &entries(&sessions_of("codex", 12)))
             .page("session_end", 200, &entries(&sessions_of("codex", 12))),
         m("mp-today-malformed-short-month", "2026-12-8")
             .page("injection_uptake", 200, &both(&short)),
         m("mp-today-malformed-compact", "20261208").page("injection_uptake", 200, &both(&short)),
         m("mp-today-malformed-words", "tomorrow").page("injection_uptake", 200, &both(&short)),
-        m("mp-today-with-a-trailing-newline-is-a-date", "2026-12-08\n")
+        m("mp-today-with-a-trailing-newline-is-a-date", "2026-12-27\n")
             .page("injection_uptake", 200, &both(&short)),
         m("mp-today-empty-is-the-real-day", "").page("injection_uptake", 200, &both(&short)),
         V::new("mp-today-unset-is-the-real-day", "midpoint")
@@ -2448,14 +2500,28 @@ fn verdict_probes_answer_as_the_scripts_did() {
         if want.3 == "*" && !stderr.is_empty() {
             // a crash says something on stderr; the words are not compared
         }
+        if v.name == "mp-window-over-one-page-is-walked" {
+            let asked = seen.lock().unwrap().clone();
+            assert_eq!(
+                asked.len(),
+                4,
+                "two pages of one event, one request each of two: {asked:?}"
+            );
+            assert!(
+                asked[1].contains("&event=injection_uptake&before_id=96&"),
+                "the second page continues from the last id of the first: {}",
+                asked[1]
+            );
+        }
         if v.name == "mp-floor-met-every-adapter" {
             let asked = seen.lock().unwrap().clone();
             let names = ["injection_uptake", "distill_resolution", "session_end"];
             assert_eq!(asked.len(), 3, "one request per event name: {asked:?}");
             for (path, name) in asked.iter().zip(names) {
                 assert!(
-                    path.starts_with("/events?limit=5000&since_hours=")
-                        && path.ends_with(&format!("&event={name}")),
+                    path.starts_with(&format!(
+                        "/events?limit=1000&event={name}&before_id=4611686018427387904&since_hours="
+                    )),
                     "request shape: {path}"
                 );
             }
@@ -2487,7 +2553,7 @@ fn window_edges_read_the_same_on_every_day() {
         &'static str,
         Vec<(bool, f64, &'static str, &'static str)>,
         [&'static str; 5],
-        // `recent_rows`, `recent_duplicates` on 12-10.
+        // `recent_rows`, `recent_duplicates` on 12-29.
         (&'static str, &'static str),
     );
     // `true` = measured from UNTIL, `false` = from SINCE.
@@ -2534,9 +2600,9 @@ fn window_edges_read_the_same_on_every_day() {
             ("3", "1"),
         ),
     ];
-    // 2026-12-10 and 2026-12-20, each at 00:00 +09:00. 12-10 is the day the seven-day floor sits
-    // on SINCE; from 12-20 on nothing of the window is recent, so a later day (2027-03-01) is the
-    // same side as 12-20 and would test nothing new.
+    // 2026-12-29 and 2027-01-08, each at 00:00 +09:00. 12-29 is the day the seven-day floor sits
+    // on SINCE; from 01-08 on nothing of the window is recent, so a later day (2027-03-01) is the
+    // same side as 01-08 and would test nothing new.
     #[allow(clippy::cast_precision_loss)]
     let days = [1, 11].map(|d| (UNTIL + d * 86_400) as f64);
     let dir = tempfile::tempdir().unwrap();
@@ -2573,9 +2639,9 @@ fn window_edges_read_the_same_on_every_day() {
             if seen.as_slice() != want.as_slice() {
                 failures.push(format!("{name} @day{i}: want {want:?} got {seen:?}"));
             }
-            // From 12-20 on the window's rows are older than seven days: only the `now - 60` row
+            // From 01-08 on the window's rows are older than seven days: only the `now - 60` row
             // is recent, so nothing is a repeat and the probe is quiet.
-            // On 12-10 00:00 the seven-day floor is exactly SINCE, so a row at SINCE is recent
+            // On 12-29 00:00 the seven-day floor is exactly SINCE, so a row at SINCE is recent
             // (`ts >= cutoff`) and the rows at the window's end are too.
             let (recent_rows, recent_dups) = if i == 0 { *day0 } else { ("1", "0") };
             let rc = i32::from(recent_dups != "0");
@@ -2690,8 +2756,8 @@ fn a_window_check_that_cannot_read_or_find_goes_red() {
     assert_eq!(window_problems(&core, &verdict), Vec::<String>::new());
     // a date changed in Python alone
     let moved = core.replace(
-        "WINDOW_UNTIL = \"2026-12-09\"",
-        "WINDOW_UNTIL = \"2026-12-16\"",
+        "WINDOW_UNTIL = \"2026-12-28\"",
+        "WINDOW_UNTIL = \"2026-12-30\"",
     );
     assert_ne!(moved, core, "the mutant must apply");
     assert_eq!(window_problems(&moved, &verdict).len(), 1);

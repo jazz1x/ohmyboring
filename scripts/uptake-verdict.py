@@ -143,6 +143,16 @@ def fetch_events_paged(base_url, since_hours=None):
     try:
         for name in VERDICT_EVENT_NAMES:
             got = engine_read.events_all(base_url, name, since_hours)
+            # The same guard `fetch_events` carries: a filter that was sent and not applied
+            # returns the whole feed while this code says it read one kind.
+            others = {e.get("event") for e in got} - {name}
+            if others:
+                print(
+                    f"[uptake-verdict] asked /events for {name!r} and got"
+                    f" {', '.join(sorted(str(o) for o in others))} as well — the filter did not apply."
+                    " The counts below are over the whole feed, not that event.",
+                    file=sys.stderr,
+                )
             rows.extend(got)
             counts.append(f"{name}={len(got)}")
     except engine_read.EngineError as exc:
@@ -265,9 +275,10 @@ def main(argv=None):
     ap.add_argument(
         "--source",
         choices=("events", "paged"),
-        default="events",
-        help="events: the engine's /events (1000 rows per name at most); paged: the same route walked"
-        " back with before_id until the window is whole (the engine reads either backend)",
+        default="paged",
+        help="paged (default): the engine's /events walked back with before_id until the window is"
+        " whole (the engine reads either backend); events: one request, 1000 rows per name at most"
+        " — a lower bound once the window holds more (C-VERDICT-REOPEN1)",
     )
     ap.add_argument("--agent", help="report only this adapter")
     ap.add_argument(
