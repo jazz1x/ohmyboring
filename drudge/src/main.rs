@@ -465,6 +465,24 @@ impl WeeklyArgs {
     }
 }
 
+impl ProbeCmd {
+    #[cfg(feature = "test-knobs")]
+    fn clock(&self) -> DateTime<Utc> {
+        match self {
+            Self::DuplicateInjections { now, .. } | Self::Midpoint { now } => {
+                now.unwrap_or_else(Utc::now)
+            }
+            _ => Utc::now(),
+        }
+    }
+
+    #[cfg(not(feature = "test-knobs"))]
+    #[allow(clippy::unused_self)]
+    fn clock(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
 fn field_arg(raw: &str) -> Result<(String, serde_json::Value), String> {
     drudge::events_cli::parse_field(raw)
 }
@@ -534,9 +552,18 @@ enum ProbeCmd {
     DuplicateInjections {
         /// the ledger file; default $BORING_INJECTION_LEDGER or ~/.cache/boring-distill/injections.jsonl
         ledger: Option<String>,
+        /// Pin the clock (RFC 3339): the recorded answers hold only before the verdict window
+        #[cfg(feature = "test-knobs")]
+        #[arg(long, hide = true, value_parser = pinned_clock)]
+        now: Option<DateTime<Utc>>,
     },
     /// The injection verdict's one-time progress gate (reads the engine's /events)
-    Midpoint,
+    Midpoint {
+        /// Pin the clock (RFC 3339): the real day of `BORING_TODAY`-less cases is recorded
+        #[cfg(feature = "test-knobs")]
+        #[arg(long, hide = true, value_parser = pinned_clock)]
+        now: Option<DateTime<Utc>>,
+    },
     /// ok / failed / dead counts of the distill worker's `ingest_queue` events (reads `/events`)
     IngestQueue {
         #[arg(long)]
@@ -840,12 +867,12 @@ async fn main() -> Result<()> {
             }
             ProbeCmd::CronFailures { jobs, output_dir } => probe::cron_failures(jobs, output_dir),
             ProbeCmd::HookPaths { settings } => probe::hook_paths(settings),
-            ProbeCmd::DuplicateInjections { ledger } => {
+            ProbeCmd::DuplicateInjections { ledger, .. } => {
                 #[allow(clippy::cast_precision_loss)]
-                let now = Utc::now().timestamp_micros() as f64 / 1e6;
+                let now = sub.clock().timestamp_micros() as f64 / 1e6;
                 drudge::ledger_probe::duplicate_injections(&env, ledger.as_deref(), now)
             }
-            ProbeCmd::Midpoint => drudge::midpoint_probe::midpoint(&env, Utc::now()).await,
+            ProbeCmd::Midpoint { .. } => drudge::midpoint_probe::midpoint(&env, sub.clock()).await,
             ProbeCmd::IngestQueue { url, hours } => {
                 drudge::ingest_probe::ingest_queue(url, *hours).await
             }
