@@ -54,12 +54,21 @@ impl Store {
             .transaction()
             .await
             .context("begin similar replace transaction")?;
-        tx.execute("DELETE FROM edge WHERE kind = $1;", &[&SIMILAR_KIND])
-            .await
-            .context("clear similar edges")?;
+        // Only the difference is written: a link that stays keeps its row, so a sync that changes
+        // nothing leaves no dead tuples behind (a whole delete+insert rewrote ~3,800 rows a sync).
+        tx.execute(
+            "DELETE FROM edge e WHERE e.kind = $3 AND NOT EXISTS (
+                 SELECT 1 FROM unnest($1::text[], $2::text[]) AS t(s, d)
+                 WHERE t.s = e.src AND t.d = e.dst);",
+            &[&srcs, &dsts, &SIMILAR_KIND],
+        )
+        .await
+        .context("drop stale similar edges")?;
         tx.execute(
             "INSERT INTO edge (src, dst, kind)
              SELECT s, d, $3 FROM unnest($1::text[], $2::text[]) AS t(s, d)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM edge e WHERE e.src = t.s AND e.dst = t.d AND e.kind = $3)
              ON CONFLICT DO NOTHING;",
             &[&srcs, &dsts, &SIMILAR_KIND],
         )
