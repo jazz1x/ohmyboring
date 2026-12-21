@@ -228,6 +228,54 @@ impl SurrealClient {
         }
     }
 
+    /// Make the `kind` edges exactly `links` (`(src, dst)`): the ones no longer wanted go, the
+    /// missing ones are written, the rest are left alone. `BATCH` rows per transaction so one
+    /// request stays small; a rerun with the same `links` changes nothing. Returns
+    /// `(written, deleted)`.
+    ///
+    /// # Errors
+    /// A statement failed, or the rows stayed in conflict for more than `tx_retries` resends.
+    pub async fn replace_edges_of_kind(
+        &self,
+        kind: &str,
+        links: &[(String, String)],
+    ) -> Result<(usize, usize)> {
+        let sql = format!("SELECT src, dst FROM edge WHERE kind = {};", text(kind));
+        let held: HashSet<(String, String)> =
+            first_statement(&sql, self.rows::<EdgeEnds>(&sql).await?)?
+                .into_iter()
+                .map(|e| (e.src, e.dst))
+                .collect();
+        let wanted: HashSet<&(String, String)> = links.iter().collect();
+        let stale: Vec<String> = held
+            .iter()
+            .filter(|pair| !wanted.contains(pair))
+            .map(|(s, d)| edge_key(s, d, kind))
+            .collect();
+        for batch in stale.chunks(BATCH) {
+            let sql = format!(
+                "DELETE edge WHERE cid INSIDE {};\n{GRAPH_MARK}",
+                texts(batch)
+            );
+            self.retrying(TxPlace::Doc, || async {
+                Ok(match self.tx_once(&sql).await? {
+                    Attempt::Done(_) => Attempt::Done(()),
+                    Attempt::Conflict(m) => Attempt::Conflict(m),
+                })
+            })
+            .await?;
+        }
+        let missing: Vec<GraphOp> = links
+            .iter()
+            .filter(|pair| !held.contains(*pair))
+            .map(|(s, d)| GraphOp::edge(s, d, kind, None))
+            .collect();
+        for batch in missing.chunks(BATCH) {
+            self.graph_write(batch).await?;
+        }
+        Ok((missing.len(), stale.len()))
+    }
+
     /// `Store::handed_paths`: the notes a session's `handed` edges reach, distinct, in path order.
     ///
     /// # Errors
@@ -267,10 +315,16 @@ impl SurrealClient {
     /// A statement failed, or the rows stayed in conflict for more than `tx_retries` resends.
     pub async fn gc_orphan_entities(&self) -> Result<(usize, usize)> {
         // Marked only when something goes: the nightly compact must not block the first fill.
+        // A `similar` edge is derived from the concepts, so it never keeps one alive; the ones at
+        // a node that goes are deleted with it (C-CONCEPT-SIMILAR1).
+        let similar = text(crate::concept_similar::SIMILAR_KIND);
         let sql = format!(
-            "LET $used = array::union((SELECT VALUE src FROM edge), (SELECT VALUE dst FROM edge));
+            "LET $used = array::union(
+                 (SELECT VALUE src FROM edge WHERE kind != {similar}),
+                 (SELECT VALUE dst FROM edge WHERE kind != {similar}));
              LET $t = (SELECT VALUE cid FROM node WHERE kind = 'tool' AND !(cid INSIDE $used));
              LET $c = (SELECT VALUE cid FROM node WHERE kind = 'concept' AND !(cid INSIDE $used));
+             DELETE edge WHERE kind = {similar} AND (src INSIDE $c OR dst INSIDE $c);
              DELETE node WHERE cid INSIDE $t;
              DELETE node WHERE cid INSIDE $c;
              IF array::len($t) + array::len($c) > 0 {{ {GRAPH_MARK} }};
