@@ -45,7 +45,9 @@ DEFAULT_URL = os.environ.get("BORING_URL") or "http://127.0.0.1:7700"
 #: window's 1860 rows, and the pre-registered verdict was being computed on 54% of its own sample
 #: with no line anywhere saying so. Split by name, each query is far under the cap -- 364
 #: `distill_resolution` and 44 `injection_uptake` inside the window on 2026-09-10.
-VERDICT_EVENT_NAMES = ("injection_uptake", "distill_resolution", "session_end")
+# `injection_unreported` feeds `unreported(rows)` (sessions injected into and never scored); it
+# was missing, so that line always read 0 — a wrong zero, not a measurement.
+VERDICT_EVENT_NAMES = ("injection_uptake", "distill_resolution", "session_end", "injection_unreported")
 
 
 def hours_since(day, now=None):

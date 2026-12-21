@@ -302,6 +302,23 @@ class EventsAreReadToTheWindowStart(unittest.TestCase):
         floor = peek.uptake_core.LEDGER_MAX_AGE_DAYS * 24
         self.assertTrue(all(h >= floor for _, h in calls), calls)
 
+    def test_unreported_sessions_are_read_so_their_count_is_not_a_wrong_zero(self):
+        self.assertIn("injection_unreported", peek.EVENT_NAMES)
+        now = datetime.now(UTC).isoformat()
+        row = {
+            "event": "injection_unreported",
+            "observed_at": now,
+            "id": 1,
+            "attributes": {"aged_sessions": 1, "aged_rows": 4},
+        }
+
+        def walk(base_url, name, since_hours=None):
+            return [row] if name == "injection_unreported" else []
+
+        with mock.patch.object(peek.engine_read, "events_all", side_effect=walk):
+            rows = peek._read_events()
+        self.assertEqual(peek.verdict_core.unreported(rows)[0], 1)
+
     def test_an_engine_that_will_not_page_is_unknown_not_empty(self):
         err = peek.engine_read.EngineError("same page twice")
         with mock.patch.object(peek.engine_read, "events_all", side_effect=err):

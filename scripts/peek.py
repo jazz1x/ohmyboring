@@ -94,10 +94,11 @@ UPTAKE_EVENT = "injection_uptake"
 #: rows are dropped, a note says so — a truncated list must never read as a short one.
 MAX_PROMPT_ROWS = 200
 
-#: The event kinds this page reads: the verdict's three (`uptake-verdict.py` VERDICT_EVENT_NAMES).
-#: Each is walked to its start with `before_id` (`engine_read.events_all`) — the old single
-#: `/events?limit=5000` came back clamped to 1000 rows, so the window's counts were a lower bound.
-EVENT_NAMES = (UPTAKE_EVENT, "distill_resolution", "session_end")
+#: The event kinds this page reads: the verdict's (`uptake-verdict.py` VERDICT_EVENT_NAMES), with
+#: `injection_unreported` for `window.unreported`. Each is walked to its start with `before_id`
+#: (`engine_read.events_all`) — the old single `/events?limit=5000` came back clamped to 1000 rows,
+#: so the window's counts were a lower bound.
+EVENT_NAMES = (UPTAKE_EVENT, "distill_resolution", "session_end", "injection_unreported")
 ENGINE_TIMEOUT_S = 20
 
 #: Never echoed into the response: it can carry a host name (`http://boring-drudge:7700`).
