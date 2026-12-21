@@ -816,6 +816,51 @@ async fn a_refill_leaves_no_old_chunk_behind() {
     rig.done().await;
 }
 
+/// C-SUR-NODEEDGE1: `REMOVE TABLE` of a full table frees every row in one in-memory transaction
+/// (node·edge added about 2 GiB on the owner's copy). A refill deletes the old rows of `node`,
+/// `edge` and `claim` one statement at a time first: a `DELETE` event fires once per row that way,
+/// and never when the table is removed whole.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_refill_deletes_the_old_graph_and_claim_rows_before_removing_their_tables() {
+    let rig = Rig::new("rowwise").await;
+    rig.passes(&["vector-fill"]);
+    let tables = ["node", "edge", "claim"];
+    let mut held = Vec::new();
+    for table in tables {
+        let n = rig
+            .surreal
+            .run(&format!(
+                "DEFINE EVENT zz_gone ON TABLE {table} WHEN $event = 'DELETE'
+                   THEN (UPSERT type::record('zz_gone', '{table}') SET n = (n ?? 0) + 1);
+                 RETURN count(SELECT VALUE cid FROM {table});"
+            ))
+            .await
+            .unwrap()[1]
+            .as_u64()
+            .unwrap();
+        assert!(n > 0, "{table} is empty before the refill");
+        held.push(n);
+    }
+    rig.passes(&["vector-fill", "--discard-surreal-writes"]);
+    for (table, n) in tables.iter().zip(held) {
+        let gone = rig
+            .surreal
+            .run(&format!(
+                "RETURN type::record('zz_gone', '{table}').n ?? 0;"
+            ))
+            .await
+            .unwrap()[0]
+            .clone();
+        assert_eq!(
+            gone,
+            json!(n),
+            "{table}: rows deleted one by one before REMOVE TABLE"
+        );
+    }
+    rig.done().await;
+}
+
 impl Rig {
     /// Leaves the text index defined and its build at `indexing`, `per_chunk` for each chunk: ten
     /// minutes is what a server killed half way leaves (defined, not ready, not moving).
