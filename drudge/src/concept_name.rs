@@ -125,7 +125,28 @@ pub fn lookup_keys(names: &[String]) -> Vec<String> {
     keys
 }
 
+/// Keys that end like a plural and are not one: their "singular" is another idea (`https` is not
+/// several `http`, `windows` the OS is not several `window`). Found by the independent check of
+/// #624; widen it when a settled answer shows a wrong fold.
+const NOT_PLURAL: [&str; 12] = [
+    "https",
+    "windows",
+    "news",
+    "kubernetes",
+    "jenkins",
+    "rails",
+    "pandas",
+    "analytics",
+    "physics",
+    "graphics",
+    "status",
+    "series",
+];
+
 fn singular_keys(key: &str) -> Vec<String> {
+    if NOT_PLURAL.contains(&key) {
+        return Vec::new();
+    }
     PLURAL_SUFFIXES
         .iter()
         .filter_map(|s| key.strip_suffix(s))
@@ -336,6 +357,17 @@ mod tests {
         );
         assert_eq!(kept, names(&["merge-gate"]));
         assert_eq!(changes, Vec::<Change>::new());
+    }
+
+    #[test]
+    fn a_word_that_only_looks_plural_keeps_its_own_concept() {
+        let e = est(&[("http", "http"), ("window", "window")]);
+        let (kept, changes) = settle(&names(&["https", "Windows"]), &e);
+        assert_eq!(kept, names(&["https", "windows"]));
+        assert_eq!(
+            changes.iter().map(|c| c.why).collect::<Vec<_>>(),
+            [Why::Form]
+        );
     }
 
     #[test]
