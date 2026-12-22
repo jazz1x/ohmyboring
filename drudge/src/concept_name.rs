@@ -128,7 +128,7 @@ pub fn lookup_keys(names: &[String]) -> Vec<String> {
 /// Keys that end like a plural and are not one: their "singular" is another idea (`https` is not
 /// several `http`, `windows` the OS is not several `window`). Found by the independent check of
 /// #624; widen it when a settled answer shows a wrong fold.
-const NOT_PLURAL: [&str; 12] = [
+pub const NOT_PLURAL: [&str; 12] = [
     "https",
     "windows",
     "news",

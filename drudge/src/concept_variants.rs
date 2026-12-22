@@ -72,8 +72,31 @@ pub fn variant_clusters(slugs: &[String]) -> Vec<Vec<String>> {
     out
 }
 
+/// Which member of `members` is the singular every other member is a plural of (`-s` / `-es`),
+/// or `None` when the group is not plural-only: another suffix (`-ing`, `-ed`) takes part, a
+/// member is a [`NOT_PLURAL`](crate::concept_name::NOT_PLURAL) name (`windows` is not several
+/// `window`), or no one member is the stem of all the others. C-MERGE-BATCH1: those are the
+/// bundles the owner's one batch button approves, with the singular as the surviving name.
+fn singular_index(members: &[String]) -> Option<usize> {
+    let is_plural_of = |plural: &str, singular: &str| {
+        !crate::concept_name::NOT_PLURAL.contains(&plural)
+            && crate::concept_name::PLURAL_SUFFIXES
+                .iter()
+                .any(|suffix| plural.strip_suffix(suffix) == Some(singular))
+    };
+    members.iter().position(|singular| {
+        singular.chars().count() >= MIN_STEM
+            && members
+                .iter()
+                .all(|m| m == singular || is_plural_of(m, singular))
+    })
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq, Clone)]
 pub struct Group {
+    /// Every other member is a plural of the singular (see [`Group::plural_form`]): the batch
+    /// button's bundles. The card lists the groups where this is false one by one.
+    pub plural_only: bool,
     /// The canonical's label as the notes wrote it — the card's name for the group.
     pub subject: String,
     /// Every member's label, canonical first, then by slug.
@@ -119,6 +142,7 @@ pub fn build_groups(
                 .flatten()
                 .collect();
             Group {
+                plural_only: singular_index(&members).is_some(),
                 subject: label(&canonical),
                 variants: members.iter().map(label).collect(),
                 rows: members.iter().map(count).sum(),
@@ -128,12 +152,89 @@ pub fn build_groups(
             }
         })
         .collect();
+    // The bundles the batch button takes come last, so a page cut at `limit` still lists the
+    // ones the owner approves one by one.
     groups.sort_by(|a, b| {
-        b.notes
-            .cmp(&a.notes)
+        a.plural_only
+            .cmp(&b.plural_only)
+            .then_with(|| b.notes.cmp(&a.notes))
             .then_with(|| a.canonical.cmp(&b.canonical))
     });
     groups
+}
+
+impl Group {
+    /// This group with its singular as the canonical, for a plural-only group; `None` otherwise.
+    /// The per-bundle button keeps the most-used spelling as canonical; only the batch button
+    /// (the owner's 12-22 decision) makes the singular the surviving name.
+    #[must_use]
+    pub fn plural_form(&self) -> Option<Self> {
+        let at = singular_index(&self.members)?;
+        let order = std::iter::once(at).chain((0..self.members.len()).filter(|i| *i != at));
+        let (members, variants): (Vec<String>, Vec<String>) = order
+            .filter_map(|i| Some((self.members.get(i)?.clone(), self.variants.get(i)?.clone())))
+            .unzip();
+        Some(Self {
+            plural_only: true,
+            subject: variants.first()?.clone(),
+            canonical: members.first()?.clone(),
+            variants,
+            members,
+            rows: self.rows,
+            notes: self.notes,
+        })
+    }
+}
+
+/// What the batch button would do right now: the plural-only bundles and the distinct notes they
+/// would rewrite, with a few examples for the card to show.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct PluralBatch {
+    pub bundles: usize,
+    pub notes: usize,
+    pub examples: Vec<Example>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Example {
+    pub to: String,
+    pub from: Vec<String>,
+}
+
+const EXAMPLES: usize = 3;
+
+/// The plural-only bundles of `groups`, each as the batch would merge it (singular first).
+#[must_use]
+pub fn plural_bundles(groups: &[Group]) -> Vec<Group> {
+    groups.iter().filter_map(Group::plural_form).collect()
+}
+
+/// The batch's size on the store as it is now.
+pub async fn plural_batch(store: &crate::store::Store, groups: &[Group]) -> Result<PluralBatch> {
+    let bundles = plural_bundles(groups);
+    let changing: Vec<String> = bundles
+        .iter()
+        .flat_map(|g| g.members.iter().skip(1).cloned())
+        .collect();
+    let notes: BTreeSet<String> = store
+        .concept_variant_about(&changing)
+        .await?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let examples = bundles
+        .iter()
+        .take(EXAMPLES)
+        .map(|g| Example {
+            to: g.subject.clone(),
+            from: g.variants.iter().skip(1).cloned().collect(),
+        })
+        .collect();
+    Ok(PluralBatch {
+        bundles: bundles.len(),
+        notes: notes.len(),
+        examples,
+    })
 }
 
 pub fn page(groups: Vec<Group>, limit: usize) -> Groups {
@@ -372,6 +473,25 @@ fn provenance_lines(indent: &str, entries: &[Merged]) -> Result<Vec<String>, Not
     Ok(out)
 }
 
+/// One bundle's part of a rewrite: the slugs that become `canonical_label` (the group's members
+/// but its canonical).
+pub struct Target {
+    pub members: HashSet<String>,
+    pub canonical_slug: String,
+    pub canonical_label: String,
+}
+
+impl Target {
+    #[must_use]
+    pub fn of(group: &Group, canonical_label: &str) -> Self {
+        Self {
+            members: group.members.iter().skip(1).cloned().collect(),
+            canonical_slug: group.canonical.clone(),
+            canonical_label: canonical_label.to_owned(),
+        }
+    }
+}
+
 /// Rewrite the note's `concepts:` so every name whose slug is in `members` becomes
 /// `canonical_label` (once; a repeat is dropped) and append `concepts_merged:`. `Ok(None)`: the
 /// note names none of the members.
@@ -381,43 +501,61 @@ pub fn merge_note(
     canonical_slug: &str,
     canonical_label: &str,
 ) -> Result<Option<String>, NoteFault> {
+    let target = Target {
+        members: members.clone(),
+        canonical_slug: canonical_slug.to_owned(),
+        canonical_label: canonical_label.to_owned(),
+    };
+    merge_note_targets(text, &[target])
+}
+
+/// [`merge_note`] for several bundles at once: a note that names members of two bundles is
+/// rewritten once, with one `concepts_merged:` block that holds both. (A second rewrite would
+/// refuse the note: it already carries provenance.)
+pub fn merge_note_targets(text: &str, targets: &[Target]) -> Result<Option<String>, NoteFault> {
     let split = split_note(text)?;
     let Some(concepts) = read_concepts(&split.lines)? else {
         return Ok(None);
     };
-    if !concepts
-        .items
-        .iter()
-        .any(|i| members.contains(&slugify(&i.value)))
-    {
+    let target_of = |value: &str| {
+        let slug = slugify(value);
+        targets.iter().find(|t| t.members.contains(&slug))
+    };
+    if !concepts.items.iter().any(|i| target_of(&i.value).is_some()) {
         return Ok(None);
     }
     if find_key(&split.lines, PROVENANCE_KEY).is_some() {
         return Err(NoteFault::AlreadyMerged);
     }
-    let mut placed = concepts
-        .items
+    let mut placed: HashSet<&str> = targets
         .iter()
-        .any(|i| slugify(&i.value) == canonical_slug);
+        .filter(|t| {
+            concepts
+                .items
+                .iter()
+                .any(|i| slugify(&i.value) == t.canonical_slug)
+        })
+        .map(|t| t.canonical_slug.as_str())
+        .collect();
     let mut items = Vec::new();
     let mut entries = Vec::new();
     for (at, item) in concepts.items.iter().enumerate() {
-        if !members.contains(&slugify(&item.value)) {
+        let Some(target) = target_of(&item.value) else {
             items.push(item.clone());
             continue;
-        }
+        };
+        let already = !placed.insert(target.canonical_slug.as_str());
         entries.push(Merged {
             from: item.value.clone(),
-            to: canonical_label.to_owned(),
+            to: target.canonical_label.clone(),
             at,
-            dropped: placed,
+            dropped: already,
         });
-        if !placed {
+        if !already {
             items.push(Item {
-                raw: scalar(canonical_label)?,
-                value: canonical_label.to_owned(),
+                raw: scalar(&target.canonical_label)?,
+                value: target.canonical_label.clone(),
             });
-            placed = true;
         }
     }
     let indent = match &concepts.style {
@@ -594,6 +732,74 @@ pub fn merge_files(
         );
     }
     report
+}
+
+/// What one batch press did, bundle by bundle.
+#[derive(Debug, Default)]
+pub struct BatchReport {
+    pub files: FileReport,
+    /// Each bundle with how many of the rewritten notes carried one of its plurals; the handler
+    /// writes one `concept_merged` event for every bundle whose count is above zero.
+    pub per_bundle: Vec<(Group, usize)>,
+    /// Notes whose sha was blanked, so the next sync reads them again.
+    pub reread: u64,
+}
+
+/// The batch button: every plural-only bundle of `groups`, singular as the survivor, in one pass
+/// over the notes (a note in two bundles is rewritten once). The bundles are worked out from the
+/// store here, never taken from the caller, so the press cannot name a bundle of its own.
+pub async fn merge_plural_batch(
+    store: &crate::store::Store,
+    vault: &Path,
+    groups: &[Group],
+    owner: bool,
+) -> Result<BatchReport> {
+    let bundles = plural_bundles(groups);
+    let changing: Vec<String> = bundles
+        .iter()
+        .flat_map(|g| g.members.iter().skip(1).cloned())
+        .collect();
+    let mut carried: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (slug, path) in store.concept_variant_about(&changing).await? {
+        carried.entry(path).or_default().insert(slug);
+    }
+    let paths: Vec<String> = carried
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let targets: Vec<Target> = bundles.iter().map(|g| Target::of(g, &g.subject)).collect();
+    let mut files = FileReport::default();
+    for path in &paths {
+        one_note(
+            vault,
+            path,
+            owner,
+            |text| merge_note_targets(text, &targets),
+            &mut files,
+        );
+    }
+    let rewritten: HashSet<&String> = files.rewritten.iter().collect();
+    let per_bundle = bundles
+        .into_iter()
+        .map(|g| {
+            let members: HashSet<&String> = g.members.iter().skip(1).collect();
+            let n = carried
+                .iter()
+                .filter(|(path, slugs)| {
+                    rewritten.contains(path) && slugs.iter().any(|s| members.contains(s))
+                })
+                .count();
+            (g, n)
+        })
+        .collect();
+    let reread = store.concept_variant_blank_sha(&files.rewritten).await?;
+    Ok(BatchReport {
+        files,
+        per_bundle,
+        reread,
+    })
 }
 
 /// Every note under `vault` that still carries provenance naming `canonical_slug`, reverted.
@@ -898,5 +1104,99 @@ mod tests {
     fn owner_authorship_is_read_from_the_frontmatter() {
         assert!(is_owner_authored("---\nauthor: owner\n---\nb\n"));
         assert!(!is_owner_authored("---\nauthor: inferred\n---\nb\n"));
+    }
+
+    fn group_of(names: &[&str], notes_of: &[(&str, &[&str])]) -> Group {
+        let clusters = variant_clusters(&slugs(names));
+        let labels: HashMap<String, String> = names
+            .iter()
+            .map(|s| ((*s).to_owned(), (*s).to_owned()))
+            .collect();
+        build_groups(&clusters, &labels, &notes(notes_of)).remove(0)
+    }
+
+    #[test]
+    fn a_plural_only_bundle_survives_as_its_singular_even_when_the_plural_is_used_more() {
+        let group = group_of(
+            &["handoff", "handoffs"],
+            &[("handoffs", &["a", "b"]), ("handoff", &["c"])],
+        );
+        assert_eq!(
+            group.canonical, "handoffs",
+            "the per-bundle button keeps the most-used name"
+        );
+        assert!(group.plural_only);
+        let batch = group.plural_form().unwrap();
+        assert_eq!(
+            (batch.canonical.as_str(), batch.members),
+            ("handoff", slugs(&["handoff", "handoffs"]))
+        );
+        assert_eq!(batch.subject, "handoff");
+    }
+
+    #[test]
+    fn es_plurals_and_two_plurals_of_one_singular_are_plural_only() {
+        // `status` is on the NOT_PLURAL list as a plural of nothing, but `statuses` is its plural
+        for set in [&["class", "classes"][..], &["status", "statuses"]] {
+            assert!(group_of(set, &[]).plural_only, "{set:?}");
+        }
+        let both = group_of(&["handoff", "handoffs", "handoffes"], &[]);
+        assert_eq!(
+            both.plural_form().unwrap().members,
+            slugs(&["handoff", "handoffes", "handoffs"])
+        );
+    }
+
+    #[test]
+    fn not_plural_names_and_ing_ed_bundles_are_not_plural_only() {
+        for set in [
+            &["window", "windows"][..],
+            &["build", "building"],
+            &["deploy", "deployed"],
+            &["test", "tests", "testing"],
+            &["test", "tests", "tested"],
+        ] {
+            let group = group_of(set, &[]);
+            assert!(!group.plural_only, "{set:?}");
+            assert_eq!(group.plural_form(), None, "{set:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_cut_short_still_lists_the_bundles_that_are_approved_one_by_one() {
+        let clusters = variant_clusters(&slugs(&["handoff", "handoffs", "build", "building"]));
+        let groups = build_groups(
+            &clusters,
+            &HashMap::new(),
+            &notes(&[("handoffs", &["a", "b", "c"])]),
+        );
+        assert_eq!(page(groups, 1).groups[0].canonical, "build");
+    }
+
+    #[test]
+    fn a_note_in_two_bundles_is_rewritten_once_and_reverts_byte_for_byte() {
+        let note = "---\nconcepts:\n- handoffs\n- rust\n- deploys\n- deploy\n---\nb\n";
+        let targets = [
+            Target {
+                members: members(&["handoffs"]),
+                canonical_slug: "handoff".into(),
+                canonical_label: "handoff".into(),
+            },
+            Target {
+                members: members(&["deploys"]),
+                canonical_slug: "deploy".into(),
+                canonical_label: "deploy".into(),
+            },
+        ];
+        let out = merge_note_targets(note, &targets).unwrap().unwrap();
+        assert_eq!(out.matches("concepts_merged:").count(), 1);
+        assert!(
+            out.starts_with("---\nconcepts:\n- handoff\n- rust\n- deploy\n"),
+            "{out}"
+        );
+        // pressed again before the sync read the notes back: nothing left to rewrite
+        assert_eq!(merge_note_targets(&out, &targets), Ok(None));
+        assert_eq!(revert_note(&out, "deploy").unwrap().unwrap(), note);
+        assert_eq!(revert_note(&out, "handoff").unwrap().unwrap(), note);
     }
 }

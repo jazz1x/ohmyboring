@@ -62,6 +62,7 @@ from card_types import (  # noqa: E402
     MoreSent,
     Outcome,
     Pending,
+    PluralBatchRepair,
     Press,
     Proposal,
     ProposedVerdict,
@@ -462,7 +463,11 @@ def _repair_verdict_block(
     reason and no count — the rows may already be gone, so 0 would be a lie. Hold/reject,
     or adopt before the door has answered, fall back to the same verdict words the advice
     lane uses — 보류/거절 mean the same thing in either lane."""
-    if verdict.choice == "do" and isinstance(result, RepairDone) and result.kind == "concept":
+    if verdict.choice == "do" and isinstance(result, RepairDone) and result.kind == "concept-plural":
+        text = strings["repair_verdict_done_concept_plural"].format(
+            bundles=result.bundles or 0, rewritten=result.rewritten_notes or 0, reread=result.reread_notes
+        ) + _owner_held_suffix(result.owner_held, strings)
+    elif verdict.choice == "do" and isinstance(result, RepairDone) and result.kind == "concept":
         text = strings["repair_verdict_done_concept"].format(
             rewritten=result.rewritten_notes or 0, reread=result.reread_notes
         ) + _owner_held_suffix(result.owner_held, strings)
@@ -487,12 +492,20 @@ def _owner_held_suffix(held: list[str], strings: dict[str, str]) -> str:
 
 
 def _repair_tag_block(idx: int, total: int, repair: Repair, strings: dict[str, str]) -> dict:
+    if repair.kind == "concept-plural":  # the batch has no name of its own to show
+        text = f"{REPAIR_ICON} *{strings['repair_tag_label_concept_plural']}* · {idx + 1}/{total}"
+        return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
     label = strings["repair_tag_label_concept" if repair.kind == "concept" else "repair_tag_label"]
     text = f"{REPAIR_ICON} *{label}* · `{repair.subject}` · {idx + 1}/{total}"
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
 
 
 def _repair_section_block(repair: Repair, strings: dict[str, str]) -> dict:
+    if isinstance(repair, PluralBatchRepair):
+        body = strings["repair_body_concept_plural"].format(
+            bundles=repair.rows, notes=repair.notes, examples=", ".join(f"`{e}`" for e in repair.examples)
+        )
+        return {"type": "section", "text": {"type": "mrkdwn", "text": body}}
     if repair.kind == "concept":
         # variants[0] is the canonical itself; the names that change are the rest
         body = strings["repair_body_concept"].format(

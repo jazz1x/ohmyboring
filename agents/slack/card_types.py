@@ -350,8 +350,13 @@ class Rejected(BaseModel):
     reason: str
 
 
-#: What a repair row merges: claim subjects (split-subjects) or concept names (concept-variants).
-RepairKind = Literal["subject", "concept"]
+#: What a repair row merges: claim subjects (split-subjects), one bundle of concept names
+#: (concept-variants), or — "concept-plural", C-MERGE-BATCH1 — every bundle whose names differ
+#: only by a plural, in one press.
+RepairKind = Literal["subject", "concept", "concept-plural"]
+
+#: The batch row has no subject of its own; this is the key its hold and its 사건 rows carry.
+PLURAL_BATCH_SUBJECT = "concept-plural-batch"
 
 
 class CardPress(BaseModel):
@@ -572,6 +577,16 @@ class Repair(BaseModel):
     kind: RepairKind = "subject"
 
 
+class PluralBatchRepair(Repair):
+    """The "concept-plural" row (C-MERGE-BATCH1): `rows` is the bundle count, `notes` the notes
+    the press rewrites, `examples` a few "plural → singular" lines the door chose to show. A
+    subclass, not a field on Repair: every Repair row is dumped into its card_row 사건, and the
+    rows that exist today must keep the exact fields they have."""
+
+    kind: RepairKind = "concept-plural"
+    examples: list[str] = []
+
+
 class RepairDone(BaseModel):
     """execute_repair's success value — the door's own committed counts, straight through."""
 
@@ -583,6 +598,8 @@ class RepairDone(BaseModel):
     #: A concept merge deletes no claim rows (deleted_rows is a true 0) — it rewrites notes.
     kind: RepairKind = "subject"
     rewritten_notes: int | None = None
+    #: A "concept-plural" merge: how many bundles the door merged.
+    bundles: int | None = None
 
 
 class RepairFailed(BaseModel):
