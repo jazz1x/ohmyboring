@@ -411,9 +411,11 @@ pub const MENTIONS_KIND: &str = "mentions";
 
 const OWNER_SPEAKER_NODE: &str = "person:owner";
 
-const STALE_CLAIM_MIRROR_NODES: &str = "(kind = 'claim' AND id NOT IN (SELECT 'claim:' || subject || ':' || predicate FROM claim)) \
-     OR (kind IN (SELECT DISTINCT kind FROM claim WHERE kind <> 'fact') \
-         AND id NOT IN (SELECT kind || ':' || subject || ':' || predicate FROM claim WHERE kind <> 'fact'))";
+const STALE_CLAIM_MIRROR_NODES: &str = "id IN (SELECT n.id FROM node n WHERE n.kind = 'claim' \
+         AND NOT EXISTS (SELECT 1 FROM claim c WHERE 'claim:' || c.subject || ':' || c.predicate = n.id) \
+     UNION ALL SELECT n.id FROM node n WHERE n.kind IN (SELECT kind FROM claim WHERE kind <> 'fact') \
+         AND NOT EXISTS (SELECT 1 FROM claim c WHERE c.kind <> 'fact' \
+             AND c.kind || ':' || c.subject || ':' || c.predicate = n.id))";
 
 /// Retirement, defined once: a note is retired when a `supersedes` edge points at it
 /// whose source was allowed to retire it — an owner-written note yields to an
@@ -5603,8 +5605,8 @@ impl Store {
                 .query(
                     "WITH doomed AS (
                          SELECT id FROM node WHERE kind = $1
-                           AND id NOT IN (SELECT src FROM edge WHERE kind <> $2
-                                          UNION SELECT dst FROM edge WHERE kind <> $2)
+                           AND NOT EXISTS (SELECT 1 FROM edge e WHERE e.kind <> $2 AND e.src = node.id)
+                           AND NOT EXISTS (SELECT 1 FROM edge e WHERE e.kind <> $2 AND e.dst = node.id)
                      ), similar_gone AS (
                          DELETE FROM edge WHERE kind = $2
                            AND (src IN (SELECT id FROM doomed) OR dst IN (SELECT id FROM doomed))
