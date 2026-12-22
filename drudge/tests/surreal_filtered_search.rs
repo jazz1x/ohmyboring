@@ -430,12 +430,13 @@ async fn recent_two_on_the_wire(namespace: &str) -> (Vec<String>, String) {
     (ids, wire)
 }
 
-/// `recent` notes updated an hour ago, then `old` ones from 200 hours ago.
-fn aged(recent: usize, old: usize) -> Vec<Note> {
-    (0..recent + old)
+/// `total` notes, those in `recent` updated an hour ago and the rest 200 hours ago. An old note
+/// ranks nearer than every recent one, so an answer that ignores the window is visibly wrong.
+fn aged(recent: std::ops::Range<usize>, total: usize) -> Vec<Note> {
+    (0..total)
         .map(|i| Note {
             path: format!("/v/a{i:02}.md"),
-            age_hours: if i < recent { 1 } else { 200 },
+            age_hours: if recent.contains(&i) { 1 } else { 200 },
             ..Default::default()
         })
         .collect()
@@ -446,9 +447,10 @@ fn aged(recent: usize, old: usize) -> Vec<Note> {
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_narrow_window_compares_every_admitted_chunk_instead_of_walking_the_graph() {
-    pair("ff_narrow", 2000, &aged(3, 21)).await;
+    let p = pair("ff_narrow", 2000, &aged(3..6, 24)).await;
     let (ids, wire) = recent_two_on_the_wire("ff_narrow").await;
-    assert_eq!(ids, ["/v/a00.md#0", "/v/a01.md#0"]);
+    assert_eq!(ids, ["/v/a03.md#0", "/v/a04.md#0"]);
+    assert_eq!(ids, chunk_ids(&p.pg, 2, None, Some(48)).await);
     assert!(wire.contains("<|2,COSINE|>"), "no exact read on the wire");
     assert!(!wire.contains("<|2,2000|>"), "the graph was walked");
 }
@@ -458,9 +460,9 @@ async fn a_narrow_window_compares_every_admitted_chunk_instead_of_walking_the_gr
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_wide_window_still_walks_the_graph() {
-    pair("ff_wide", 2000, &aged(12, 2)).await;
+    pair("ff_wide", 2000, &aged(2..14, 14)).await;
     let (ids, wire) = recent_two_on_the_wire("ff_wide").await;
-    assert_eq!(ids, ["/v/a00.md#0", "/v/a01.md#0"]);
+    assert_eq!(ids, ["/v/a02.md#0", "/v/a03.md#0"]);
     assert!(wire.contains("<|2,2000|>"), "no graph walk on the wire");
     assert!(
         !wire.contains("COSINE|>"),
