@@ -2520,8 +2520,8 @@ fn verdict_probes_answer_as_the_scripts_did() {
             let asked = seen.lock().unwrap().clone();
             assert_eq!(
                 asked.len(),
-                4,
-                "two pages of one event, one request each of two: {asked:?}"
+                5,
+                "two pages of one event, one request each of the other three: {asked:?}"
             );
             assert!(
                 asked[1].contains("&event=injection_uptake&before_id=96&"),
@@ -2531,8 +2531,13 @@ fn verdict_probes_answer_as_the_scripts_did() {
         }
         if v.name == "mp-floor-met-every-adapter" {
             let asked = seen.lock().unwrap().clone();
-            let names = ["injection_uptake", "distill_resolution", "session_end"];
-            assert_eq!(asked.len(), 3, "one request per event name: {asked:?}");
+            let names = [
+                "injection_uptake",
+                "distill_resolution",
+                "session_end",
+                "injection_unreported",
+            ];
+            assert_eq!(asked.len(), 4, "one request per event name: {asked:?}");
             for (path, name) in asked.iter().zip(names) {
                 assert!(
                     path.starts_with(&format!(
@@ -2796,9 +2801,13 @@ fn a_window_check_that_cannot_read_or_find_goes_red() {
         );
     }
     // the event names moved in the verdict script
-    let renamed = verdict.replace("\"session_end\")", "\"session_over\")");
+    let renamed = verdict.replace("\"session_end\",", "\"session_over\",");
     assert_ne!(renamed, verdict, "the mutant must apply");
     assert_eq!(window_problems(&core, &renamed).len(), 1);
+    // the verdict script stops reading `injection_unreported` (C-VERDICT-UNREPORTED1): red
+    let dropped = verdict.replace(", \"injection_unreported\")", ")");
+    assert_ne!(dropped, verdict, "the mutant must apply");
+    assert_eq!(window_problems(&core, &dropped).len(), 1);
     // a file that cannot be read at all
     assert!(window_problems("", &verdict).len() >= 6);
     assert_ne!(window_problems(&core, ""), Vec::<String>::new());
