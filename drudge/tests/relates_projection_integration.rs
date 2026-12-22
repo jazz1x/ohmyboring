@@ -1674,3 +1674,152 @@ async fn a_fill_hands_the_pg_ledger_to_surreal_only_when_it_is_pg_s() {
         .expect("empty ledger");
     assert_eq!(refill().await, REFUSED, "pg's ledger is empty");
 }
+
+#[tokio::test]
+#[ignore = "needs a throwaway SurrealDB"]
+async fn surreal_near_reaches_a_note_behind_a_dense_cluster() {
+    let Some(fx) = Fixture::new().await else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let pg = Side::open(&fx, false, "dense").await;
+    let (db, conn) = tokio_postgres::connect(&pg.dsn, NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    let config: drudge::config::SurrealConfig = serde_json::from_value(serde_json::json!({
+        "url": std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL"),
+        "namespace": format!("dense_{}", fx.nonce),
+        "database": format!("dense_{}", fx.nonce),
+        "ef": 4,
+    }))
+    .unwrap();
+    let client =
+        drudge::store::SurrealClient::new(config.settings(&|n| std::env::var(n).ok()).unwrap())
+            .unwrap();
+    let routed = Store::open(&pg.dsn, 1024)
+        .await
+        .unwrap()
+        .with_vector_route(drudge::store::VectorRoute::Surreal(client.clone()));
+    pg.put(199, "p", &[], false, 7, 200, 240);
+    for i in 0..60u32 {
+        let lo = 300 + i as usize * 10;
+        pg.put(110 + i, "p", &[], false, 7, lo, lo + 10);
+    }
+    pg.put(198, "s", &[], false, 8, 200, 240);
+    pg.sync().await;
+    pg.project(true).await;
+    db.batch_execute("UPDATE document SET ingested_at = ingested_at - interval '1 hour';")
+        .await
+        .expect("age");
+    pg.put(900, "q", &[], false, 7, 0, 0);
+    pg.put(901, "r", &[], false, 8, 0, 0);
+    pg.sync().await;
+    let on_pg = scope_names(&pg.store, pg.vault.path())
+        .await
+        .expect("pg is incremental");
+    assert!(
+        on_pg.contains("wiki-0198.md") && on_pg.contains("wiki-0199.md"),
+        "pg marks one note for each new note: {on_pg:?}"
+    );
+    client.fill_from(&pg.store).await.expect("fill");
+    assert_eq!(
+        scope_names(&routed, pg.vault.path()).await,
+        Ok(on_pg),
+        "surreal marks what pg marks"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway SurrealDB"]
+async fn a_fill_keeps_the_watermark_it_found_and_a_surreal_run_leaves_a_trace() {
+    let Some(fx) = Fixture::new().await else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let pg = Side::open(&fx, false, "mark").await;
+    let (db, conn) = tokio_postgres::connect(&pg.dsn, NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    let config: drudge::config::SurrealConfig = serde_json::from_value(serde_json::json!({
+        "url": std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL"),
+        "namespace": format!("mark_{}", fx.nonce),
+        "database": format!("mark_{}", fx.nonce),
+    }))
+    .unwrap();
+    let client =
+        drudge::store::SurrealClient::new(config.settings(&|n| std::env::var(n).ok()).unwrap())
+            .unwrap();
+    let routed = Store::open(&pg.dsn, 1024)
+        .await
+        .unwrap()
+        .with_vector_route(drudge::store::VectorRoute::Surreal(client.clone()));
+    let age = "UPDATE document SET ingested_at = ingested_at - interval '1 hour';";
+
+    semantic_cluster(&pg);
+    pg.sync().await;
+    pg.project(true).await;
+    db.batch_execute(age).await.expect("age");
+    pg.put(900, "px", &[], false, 7, 200, 225);
+    pg.sync().await;
+    db.batch_execute(age).await.expect("age");
+    db.batch_execute(
+        "UPDATE sync_state SET value = value - interval '1 hour'
+         WHERE key = 'relates_projection_watermark';",
+    )
+    .await
+    .expect("age the watermark");
+    let on_pg = scope_names(&pg.store, pg.vault.path())
+        .await
+        .expect("pg is incremental");
+    assert!(on_pg.contains("wiki-0900.md"), "{on_pg:?}");
+
+    db.batch_execute(
+        "ALTER TABLE node RENAME TO node_real;
+         CREATE FUNCTION move_pg_watermark() RETURNS boolean LANGUAGE plpgsql VOLATILE AS
+         $$ BEGIN
+             UPDATE sync_state SET value = now() WHERE key = 'relates_projection_watermark';
+             RETURN true;
+         END $$;
+         CREATE VIEW node AS SELECT * FROM node_real WHERE move_pg_watermark();",
+    )
+    .await
+    .expect("move the watermark while the fill reads");
+    let filled = client.fill_from(&pg.store).await;
+    db.batch_execute(
+        "DROP VIEW node; ALTER TABLE node_real RENAME TO node; DROP FUNCTION move_pg_watermark();",
+    )
+    .await
+    .expect("node back");
+    filled.expect("fill");
+    assert!(
+        !scope_names(&pg.store, pg.vault.path())
+            .await
+            .expect("pg is incremental")
+            .contains("wiki-0900.md"),
+        "the watermark moved during the fill"
+    );
+    assert_eq!(
+        scope_names(&routed, pg.vault.path()).await,
+        Ok(on_pg),
+        "surreal starts where pg stood when the fill began"
+    );
+
+    pg.project(true).await;
+    db.batch_execute(age).await.expect("age");
+    client.fill_from(&pg.store).await.expect("fill");
+    assert_eq!(
+        scope_names(&routed, pg.vault.path()).await,
+        Ok(BTreeSet::new())
+    );
+    project_links(&routed, pg.vault.path(), 6, false)
+        .await
+        .expect("surreal run over nothing");
+    client.fill_from(&pg.store).await.expect("fill");
+    assert_eq!(
+        scope_names(&routed, pg.vault.path()).await,
+        Err("no-surreal-full"),
+        "a Surreal run that wrote no note still leaves its trace"
+    );
+}
