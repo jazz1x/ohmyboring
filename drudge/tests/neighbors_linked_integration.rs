@@ -55,9 +55,9 @@ impl Embed for FixedEmbed {
     }
 }
 
-/// Notes turn away from the question's vector by an angle their text decides, so no two different
-/// bodies tie and the vector top-1 is one note. With one vector for every note, the first of the
-/// tied chunks changed between two identical questions while Surreal's index was still settling.
+/// Notes turn away from the question's vector by an angle their text decides, so the bodies of
+/// `scenario` do not tie and the vector top-1 is one note. With one vector for every note, the first
+/// of the tied chunks changed between two identical questions while Surreal's index was settling.
 struct NoteEmbed;
 
 impl Embed for NoteEmbed {
@@ -67,7 +67,9 @@ impl Embed for NoteEmbed {
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<f32>>> + Send {
         let hash = text
             .bytes()
-            .fold(7_u16, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+            .fold(7_u16, |h, b| h.wrapping_mul(31).wrapping_add(b.into()))
+            // Spreads one-letter bodies ("b", "c") apart: their hashes are neighbours.
+            .wrapping_mul(40_503);
         let angle = 0.1 + f32::from(hash) / f32::from(u16::MAX);
         let mut v = vec![0.0_f32; DIM];
         v[0] = angle.cos();
