@@ -26,11 +26,16 @@ async fn gc_deletes_exactly_the_nodes_nothing_holds() {
     );
     let unclaimed_kind = format!("{k}-kind");
 
-    for (slot, kind) in [("live", "decision"), ("changed", "risk"), ("plain", "fact")] {
+    for (slot, kind, sealed) in [
+        ("live", "decision", false),
+        ("changed", "risk", false),
+        ("plain", "fact", false),
+        ("sealed", "decision", true),
+    ] {
         db.execute(
-            "INSERT INTO claim (subject, predicate, value, source_path, valid_from, kind)
-             VALUES ($1, 'p', 'v', $2, now(), $3);",
-            &[&format!("{k}-{slot}"), &format!("/{k}.md"), &kind],
+            "INSERT INTO claim (subject, predicate, value, source_path, valid_from, kind, superseded_at)
+             VALUES ($1, 'p', 'v', $2, now(), $3, CASE WHEN $4 THEN now() END);",
+            &[&format!("{k}-{slot}"), &format!("/{k}.md"), &kind, &sealed],
         )
         .await
         .expect("insert claim");
@@ -42,6 +47,8 @@ async fn gc_deletes_exactly_the_nodes_nothing_holds() {
         ("claim", format!("claim:{k}-changed:p")),
         ("risk", format!("risk:{k}-changed:p")),
         ("claim", format!("claim:{k}-plain:p")),
+        ("claim", format!("claim:{k}-sealed:p")),
+        ("decision", format!("decision:{k}-sealed:p")),
         ("fact", format!("fact:{k}-gone:p")),
         (unclaimed_kind.as_str(), format!("{unclaimed_kind}:{k}:p")),
         ("tool", format!("tool:{k}-src")),
@@ -55,6 +62,7 @@ async fn gc_deletes_exactly_the_nodes_nothing_holds() {
         ("tool", format!("tool:{k}-orphan")),
         ("concept", format!("concept:{k}-orphan")),
         ("concept", format!("concept:{k}-similar-only")),
+        ("concept", format!("concept:{k}-similar-dst")),
     ];
     for (src, dst, kind) in [
         (
@@ -72,6 +80,11 @@ async fn gc_deletes_exactly_the_nodes_nothing_holds() {
         (
             format!("concept:{k}-similar-only"),
             format!("concept:{k}-dst"),
+            "similar",
+        ),
+        (
+            format!("concept:{k}-dst"),
+            format!("concept:{k}-similar-dst"),
             "similar",
         ),
     ] {
