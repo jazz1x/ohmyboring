@@ -114,12 +114,13 @@ class Callers(unittest.TestCase):
         self.assertIn("lo=2026-12-09T15%3A00%3A00Z", fake.urls[0])
         self.assertIn("hi=2026-12-10T15%3A00%3A00Z", fake.urls[0])
 
-    def test_uptake_verdict_paged_source_walks_all_three_event_names(self):
+    def test_uptake_verdict_paged_source_walks_all_four_event_names(self):
         uv = load("uptake_verdict", "uptake-verdict.py")
         fake = FakeEngine([1, 2, 3], page=2)
         with mock.patch.object(engine_read.urllib.request, "urlopen", fake):
             rows = uv.fetch_events_paged("http://e", 24)
-        self.assertEqual(len(rows), 9, "3 rows for each of the three event names")
+        self.assertEqual(len(rows), 12, "3 rows for each of the four event names")
+        self.assertIn("injection_unreported", uv.VERDICT_EVENT_NAMES)
         for name in uv.VERDICT_EVENT_NAMES:
             self.assertTrue(any(f"event={name}" in u for u in fake.urls))
 

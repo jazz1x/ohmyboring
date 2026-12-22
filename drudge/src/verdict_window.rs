@@ -21,8 +21,12 @@ pub const WINDOW_TZ_HOURS: i32 = 9;
 /// Rows observed before this instant were scored by a different instrument.
 pub const LEDGER_REPAIR_AT: &str = "2026-09-17T01:51:35+00:00";
 /// The event names the verdict reads (`scripts/uptake-verdict.py` `VERDICT_EVENT_NAMES`).
-pub const VERDICT_EVENT_NAMES: [&str; 3] =
-    ["injection_uptake", "distill_resolution", "session_end"];
+pub const VERDICT_EVENT_NAMES: [&str; 4] = [
+    "injection_uptake",
+    "distill_resolution",
+    "session_end",
+    "injection_unreported",
+];
 
 #[must_use]
 pub fn tz() -> FixedOffset {

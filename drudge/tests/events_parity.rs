@@ -1349,3 +1349,37 @@ async fn verdict_spool_loss_reads_like_events_py() {
         table.len()
     );
 }
+
+/// C-VERDICT-UNREPORTED1: the verdict reads `injection_unreported`, so a spool row of that kind
+/// inside the window is a row the verdict could lose. Both sides agree with each other either way
+/// (the table above would have passed with the kind missing from both), so this pins the count.
+/// The row carries no session: rows go up, sessions do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_spool_loss_counts_the_unreported_kind_inside_the_window() {
+    let h = Harness::new().await;
+    let spool = [
+        spool_row("injection_uptake", "a", "2026-12-23T01:00:00+09:00"),
+        r#"{"event": "injection_unreported", "ts": "2026-12-23T02:00:00+09:00", "attributes": {"aged_sessions": 2, "aged_rows": 9}}"#
+            .to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+    let spec = Spec {
+        py_args: strs(&["--verdict-spool-loss"]),
+        rs_args: strs(&["verdict-spool-loss"]),
+        spool_before: Some(spool),
+        ..Spec::default()
+    };
+    let (py, rs) = h
+        .compare("spool-loss-unreported-inside", &spec)
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    for (side, run) in [("python", &py), ("rust", &rs)] {
+        assert!(
+            run.stdout
+                .contains("in_window_rows=2 in_window_sessions=1 "),
+            "{side}: 2 rows (uptake + unreported), 1 session: {:?}",
+            run.stdout
+        );
+    }
+}
