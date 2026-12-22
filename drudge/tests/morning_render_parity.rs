@@ -674,6 +674,22 @@ fn empty_scenes() -> Vec<Case> {
     ]
 }
 
+/// The door's concept answer once it offers the one-press batch: `(name, plural_only)` groups
+/// plus `plural_batch`.
+fn batch_payload(groups: &[(&str, bool)]) -> Value {
+    let groups: Vec<Value> = groups
+        .iter()
+        .map(|(name, plural_only)| {
+            json!({"subject": name, "variants": [name, format!("{name}s")], "rows": 4, "notes": 3,
+                "canonical": name, "members": [name, format!("{name}s")], "plural_only": plural_only})
+        })
+        .collect();
+    json!({"groups": groups, "total_groups": groups.len(),
+        "plural_batch": {"bundles": 192, "notes": 640, "examples": [
+            {"to": "handoff", "from": ["handoffs"]},
+            {"to": "test", "from": ["tests", "testes"]}]}})
+}
+
 fn judged_groups(n: usize) -> (Value, Vec<Value>) {
     let mut groups = Vec::new();
     let mut judgments = Vec::new();
@@ -732,6 +748,92 @@ fn repair_scenes() -> Vec<Case> {
                     {"subject": "alpha-name", "variants": ["alpha-name", "alpha-names"], "rows": 0, "notes": 2},
                     {"subject": "beta-name", "variants": ["beta-name", "beta-names"], "rows": 0, "notes": 9}],
                     "total_groups": 2});
+            },
+        ),
+        // C-MERGE-BATCH1: a door that offers the one-press batch. The batch row stands first, the
+        // plural-only bundles are never rows of their own, and three of the others ride under it.
+        with(
+            "batch-row-first-then-three-of-the-rest",
+            vec![
+                Expect::Has("복수형만 다른 개념 이름 한꺼번에 합치기"),
+                Expect::Has("복수형만 다른 192묶음을 단수형 이름으로"),
+                Expect::Has("노트 640개"),
+                Expect::Has("`handoffs → handoff`"),
+                Expect::Has("`tests, testes → test`"),
+                Expect::Has("`rest-a`"),
+                Expect::Has("`rest-c`"),
+                Expect::Lacks("rest-d"),
+                Expect::Lacks("plural-only-name"),
+            ],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                c.concept = batch_payload(&[
+                    ("plural-only-name", true),
+                    ("rest-a", false),
+                    ("rest-b", false),
+                    ("rest-c", false),
+                    ("rest-d", false),
+                ]);
+            },
+        ),
+        with(
+            "batch-row-alone",
+            vec![Expect::Has("복수형만 다른 개념 이름 한꺼번에 합치기")],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                c.concept = batch_payload(&[("plural-only-name", true)]);
+            },
+        ),
+        with(
+            "batch-with-split-subjects-keeps-one-slot-for-the-concept-lane",
+            vec![
+                Expect::Has("주제 0"),
+                Expect::Has("주제 1"),
+                Expect::Lacks("주제 2"),
+                Expect::Has("복수형만 다른 개념 이름 한꺼번에 합치기"),
+                Expect::Has("`rest-a`"),
+            ],
+            |c| {
+                let (split, judgments) = judged_groups(5);
+                c.split = split;
+                c.concept = batch_payload(&[("rest-a", false), ("rest-b", false)]);
+                put(c, "repair_judged", judgments);
+            },
+        ),
+        with(
+            "no-plural-bundle-left-means-no-batch-row",
+            vec![Expect::Lacks("한꺼번에"), Expect::Has("`rest-a`")],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                let mut payload = batch_payload(&[("rest-a", false)]);
+                payload["plural_batch"]["bundles"] = json!(0);
+                c.concept = payload;
+            },
+        ),
+        with(
+            "a-held-batch-stays-off",
+            vec![Expect::Lacks("한꺼번에"), Expect::Has("`rest-a`")],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                c.concept = batch_payload(&[("rest-a", false)]);
+                put(
+                    c,
+                    "repair_reviewed",
+                    vec![ev(
+                        TODAY_AT,
+                        &json!({"subject": "concept-plural-batch", "kind": "concept-plural"}),
+                    )],
+                );
+            },
+        ),
+        with(
+            "a-door-with-the-batch-key-null-is-an-old-door",
+            vec![Expect::Lacks("한꺼번에"), Expect::Has("alpha-name")],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                c.concept = json!({"groups": [
+                    {"subject": "alpha-name", "variants": ["alpha-name", "alpha-names"], "rows": 0, "notes": 2}],
+                    "total_groups": 1, "plural_batch": null});
             },
         ),
         with(
@@ -1214,7 +1316,7 @@ fn repair_failure_scenes() -> Vec<Case> {
         ),
         dies(
             "concept-door-aborts",
-            Crash::With("/repairs/concept-variants?limit=50"),
+            Crash::With("/repairs/concept-variants?limit=50&plural=exclude"),
             |c| {
                 c.over
                     .push(over("GET", "/repairs/concept-variants", "", Resp::Abort));

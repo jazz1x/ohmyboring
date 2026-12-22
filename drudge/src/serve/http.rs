@@ -1413,10 +1413,28 @@ pub(crate) async fn handle_concept_variants(
     let Some(store) = s.store.as_ref() else {
         return no_store();
     };
-    match crate::concept_variants::read_groups(store).await {
-        Ok(groups) => Json(crate::concept_variants::page(groups, limit)).into_response(),
-        Err(e) => store_unreachable(&e),
-    }
+    let groups = match crate::concept_variants::read_groups(store).await {
+        Ok(groups) => groups,
+        Err(e) => return store_unreachable(&e),
+    };
+    // What the owner's batch button would take right now rides along, so the card can offer it.
+    let batch = match crate::concept_variants::plural_batch(store, &groups).await {
+        Ok(batch) => batch,
+        Err(e) => return store_unreachable(&e),
+    };
+    // `?plural=exclude`: only the bundles approved one by one (the card's view; a plain read is
+    // every bundle, as it always was)
+    let groups = if uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "plural=exclude"))
+    {
+        crate::concept_variants::without_plural_only(groups)
+    } else {
+        groups
+    };
+    let mut page = json!(crate::concept_variants::page(groups, limit));
+    page["plural_batch"] = json!(batch);
+    Json(page).into_response()
 }
 
 /// The `canonical` of a concept-variants POST body, or the 400 that answers its absence.
@@ -1428,6 +1446,81 @@ fn parse_canonical(body: &[u8]) -> Result<String, &'static str> {
         Some(name) if !name.trim().is_empty() => Ok(name.to_owned()),
         _ => Err("canonical is required"),
     }
+}
+
+/// `{"batch": "plural"}`: the owner's one press for every plural-only bundle. `Ok(false)` when the
+/// body does not ask for a batch at all.
+fn asks_plural_batch(body: &[u8]) -> Result<bool, &'static str> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return Ok(false);
+    };
+    match body.get("batch") {
+        None => Ok(false),
+        Some(_) if body.get("canonical").is_some() => Err("batch and canonical are exclusive"),
+        Some(Value::String(kind)) if kind == "plural" => Ok(true),
+        Some(_) => Err("batch must be \"plural\""),
+    }
+}
+
+/// The batch press: 403 unless the owner token is presented (no one else's call may merge
+/// bundles it did not pick), 202 `{batch, bundles, merged_bundles, rewritten_notes,
+/// reread_notes, owner_held, skipped}`. One `concept_merged` event per bundle that rewrote a note,
+/// the singular as `canonical`, so `/revert {canonical}` works on each.
+async fn merge_plural_batch(s: &AppState, headers: &HeaderMap) -> Response {
+    use axum::response::IntoResponse;
+    let owner = matches!(
+        owner::Caller::from_headers((*s.owner_token).as_deref(), headers),
+        owner::Caller::Owner
+    );
+    if !owner {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "the batch merge needs the owner door token"}),
+        );
+    }
+    let Some(store) = s.store.as_ref() else {
+        return no_store();
+    };
+    let Some(vault) = (*s.vault_dir).as_ref() else {
+        return no_vault();
+    };
+    let _guard = s.sync_lock.lock().await;
+    let groups = match crate::concept_variants::read_groups(store).await {
+        Ok(groups) => groups,
+        Err(e) => return store_unreachable(&e),
+    };
+    let report =
+        match crate::concept_variants::merge_plural_batch(store, vault, &groups, owner).await {
+            Ok(report) => report,
+            Err(e) => return store_unreachable(&e),
+        };
+    let ts = chrono::Utc::now().to_rfc3339();
+    let mut merged_bundles = 0;
+    for (group, rewritten) in &report.per_bundle {
+        let Some(event) = crate::concept_variants::merged_event(
+            owner,
+            &group.canonical,
+            &group.members,
+            *rewritten,
+            &ts,
+        ) else {
+            continue;
+        };
+        merged_bundles += 1;
+        if let Err(e) = store.log_event(&event).await {
+            eprintln!("[concept-merge] concept_merged event not delivered: {e:#}");
+        }
+    }
+    let answer = json!({
+        "batch": "plural",
+        "bundles": report.per_bundle.len(),
+        "merged_bundles": merged_bundles,
+        "rewritten_notes": report.files.rewritten.len(),
+        "reread_notes": report.reread,
+        "owner_held": report.files.owner_held,
+        "skipped": report.files.skipped,
+    });
+    (StatusCode::ACCEPTED, Json(answer)).into_response()
 }
 
 fn no_vault() -> Response {
@@ -1449,6 +1542,11 @@ pub(crate) async fn handle_concept_merge(
     body: axum::body::Bytes,
 ) -> Response {
     use axum::response::IntoResponse;
+    match asks_plural_batch(&body) {
+        Ok(true) => return merge_plural_batch(&s, &headers).await,
+        Ok(false) => {}
+        Err(message) => return json_response(StatusCode::BAD_REQUEST, json!({"error": message})),
+    }
     let canonical = match parse_canonical(&body) {
         Ok(c) => c,
         Err(message) => return json_response(StatusCode::BAD_REQUEST, json!({"error": message})),

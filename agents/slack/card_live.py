@@ -661,7 +661,8 @@ def _live_repairs(limit: int = REPAIRS_LIMIT) -> dict[str, Any]:
 def _live_concept_repairs(limit: int = REPAIRS_LIMIT) -> dict[str, Any]:
     """The door's GET /repairs/concept-variants — concept names that differ only by a suffix,
     the same {groups, total_groups} envelope as the claim-subject read."""
-    return _door_json(f"{_door_url()}/repairs/concept-variants?limit={limit}")
+    # plural=exclude: the bundles the batch button takes are not spent from the card's scan
+    return _door_json(f"{_door_url()}/repairs/concept-variants?limit={limit}&plural=exclude")
 
 
 def _live_merged_yesterday() -> int | None:

@@ -950,6 +950,22 @@ mod tests {
         ));
     }
 
+    /// C-MERGE-BATCH1: the Python card draws a batch row (`kind: concept-plural`) that this port
+    /// does not know. It must refuse the press, never fall back to merging one bundle by name.
+    #[test]
+    fn a_batch_row_press_is_refused_until_this_port_draws_the_row() {
+        let c = click(
+            "card:0:do",
+            Some(
+                r#"{"lane":"repair","subject":"concept-plural-batch","variants":["a","b"],"kind":"concept-plural"}"#,
+            ),
+        );
+        assert!(matches!(
+            parse_press(&c, Some("U1"), None),
+            Parsed::Rejected(_)
+        ));
+    }
+
     #[test]
     fn a_delegate_press_is_the_review_lanes_alone() {
         let c = click(

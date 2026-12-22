@@ -169,7 +169,7 @@ class DoorTests(unittest.TestCase):
             card_live, "_door_json", return_value={"groups": [], "total_groups": 0}
         ) as read:
             card_live._live_concept_repairs(50)
-        read.assert_called_once_with("http://door.test/repairs/concept-variants?limit=50")
+        read.assert_called_once_with("http://door.test/repairs/concept-variants?limit=50&plural=exclude")
 
 
 def _collabs(**over) -> card.Collaborators:
@@ -227,6 +227,187 @@ class ReadRepairsTests(unittest.TestCase):
 
     def test_no_concept_endpoint_data_leaves_the_lane_as_it_was(self):
         self.assertEqual(self._read()["repairs"], [])
+
+
+#: C-MERGE-BATCH1 — what the door's GET sends when some bundles differ only by a plural.
+PLURAL_BATCH = {
+    "bundles": 192,
+    "notes": 640,
+    "examples": [{"to": "handoff", "from": ["handoffs"]}, {"to": "test", "from": ["tests", "testes"]}],
+}
+REST_GROUP = {
+    "subject": "build",
+    "variants": ["build", "building"],
+    "rows": 4,
+    "notes": 3,
+    "canonical": "build",
+    "members": ["build", "building"],
+    "plural_only": False,
+}
+PLURAL_GROUP = {**GROUP, "plural_only": True}
+
+
+def _batch_payload(groups) -> dict:
+    return {"groups": groups, "total_groups": len(groups), "plural_batch": PLURAL_BATCH}
+
+
+def _batch() -> cc.Repair:
+    return cc.PluralBatchRepair(
+        subject=cc.PLURAL_BATCH_SUBJECT,
+        variants=["handoff", "handoffs", "test", "tests", "testes"],
+        rows=192,
+        notes=640,
+        examples=["handoffs → handoff", "tests, testes → test"],
+        kind="concept-plural",
+    )
+
+
+class BatchViewTests(unittest.TestCase):
+    def test_the_batch_row_says_how_many_bundles_and_that_the_singular_stays(self):
+        blocks = cv.build_blocks([], repairs=[_batch(), _concept()], repairs_total_groups=2, lang="ko")
+        text = json.dumps(blocks, ensure_ascii=False)
+        self.assertIn("복수형만 다른 개념 이름 한꺼번에 합치기", text)
+        self.assertIn("192묶음", text)
+        self.assertIn("노트 640개", text)
+        self.assertIn("단수형", text)
+        self.assertIn("handoffs → handoff", text)
+        self.assertEqual(cv._repair_row_value(_batch())["kind"], "concept-plural")
+
+    def test_every_language_has_the_three_batch_strings(self):
+        for lang, strings in cv.card_i18n.STRINGS.items():
+            for key in (
+                "repair_tag_label_concept_plural",
+                "repair_body_concept_plural",
+                "repair_verdict_done_concept_plural",
+            ):
+                self.assertIn(key, strings, (lang, key))
+
+    def test_a_done_batch_names_bundles_and_notes(self):
+        done = cc.RepairDone(
+            subject=cc.PLURAL_BATCH_SUBJECT,
+            deleted_rows=0,
+            reread_notes=600,
+            rewritten_notes=600,
+            kind="concept-plural",
+            bundles=192,
+        )
+        block = cv._repair_verdict_block(
+            cc.ButtonVerdict(idx=0, choice="do", user=OWNER, at="2026-12-22T00:00:00Z"),
+            done,
+            cv.card_i18n.STRINGS["ko"],
+        )
+        self.assertEqual(
+            block["elements"][0]["text"], "✓ 합침 — 192묶음 · 고친 노트 600 · 다시 읽는 노트 600"
+        )
+
+
+class BatchPressTests(unittest.TestCase):
+    def test_the_press_is_one_effect_that_asks_for_the_whole_batch(self):
+        press = cp.parse_press(_payload("card:0:do"), owner_id=OWNER, row=cv._repair_row_value(_batch()))
+        self.assertEqual(press.kind, "concept-plural")
+        self.assertEqual(
+            cp.effects(press),
+            [cc.ExecuteRepair(subject=cc.PLURAL_BATCH_SUBJECT, kind="concept-plural")],
+        )
+
+    def test_holding_or_dropping_the_batch_merges_nothing(self):
+        press = cp.parse_press(_payload("card:0:defer"), owner_id=OWNER, row=cv._repair_row_value(_batch()))
+        out = cp.effects(press)
+        self.assertEqual([e.effect for e in out], ["record"])
+        self.assertEqual(out[0].fields["kind"], "concept-plural")
+
+
+class BatchDoorTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"BORING_DOOR_URL": "http://door.test"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_press_posts_the_batch_marker_and_no_canonical(self):
+        seen = {}
+
+        def urlopen(req, timeout):
+            seen["url"], seen["body"] = req.full_url, json.loads(req.data)
+            seen["owner"] = {k.lower(): v for k, v in req.header_items()}.get("x-boring-owner-token")
+            return _Reply(
+                json.dumps(
+                    {
+                        "batch": "plural",
+                        "bundles": 192,
+                        "merged_bundles": 190,
+                        "rewritten_notes": 600,
+                        "reread_notes": 600,
+                        "owner_held": [],
+                    }
+                ).encode()
+            )
+
+        with mock.patch.object(card_effects.urllib.request, "urlopen", urlopen):
+            done = card_effects._live_execute_repair(cc.PLURAL_BATCH_SUBJECT, None, "concept-plural")
+        self.assertEqual(seen["url"], "http://door.test/repairs/concept-variants")
+        self.assertEqual(seen["body"], {"batch": "plural"})
+        self.assertEqual(
+            done,
+            cc.RepairDone(
+                subject=cc.PLURAL_BATCH_SUBJECT,
+                deleted_rows=0,
+                reread_notes=600,
+                rewritten_notes=600,
+                kind="concept-plural",
+                bundles=190,
+            ),
+        )
+
+    def test_a_refusal_comes_home_as_a_value(self):
+        def urlopen(req, timeout):
+            raise urllib.error.HTTPError(
+                req.full_url, 403, "no", {}, io.BytesIO(b'{"error": "owner token required"}')
+            )
+
+        with mock.patch.object(card_effects.urllib.request, "urlopen", urlopen):
+            out = card_effects._live_execute_repair(cc.PLURAL_BATCH_SUBJECT, None, "concept-plural")
+        self.assertIsInstance(out, cc.RepairUnanswered)
+        self.assertIn("403: owner token required", out.reason)
+
+
+class BatchReadTests(unittest.TestCase):
+    def _read(self, **over):
+        return card._nodes(_collabs(**over))["read_repairs"]({})
+
+    def test_the_batch_row_comes_first_then_the_rest_one_by_one(self):
+        out = self._read(
+            concept_repairs=lambda limit: _batch_payload([REST_GROUP, PLURAL_GROUP]),
+        )
+        self.assertEqual(
+            [(r.subject, r.kind) for r in out["repairs"]],
+            [(cc.PLURAL_BATCH_SUBJECT, "concept-plural"), ("build", "concept")],
+        )
+        batch = out["repairs"][0]
+        self.assertEqual((batch.rows, batch.notes), (192, 640))
+        self.assertEqual(batch.examples, ["handoffs → handoff", "tests, testes → test"])
+
+    def test_reading_the_card_merges_nothing(self):
+        def boom(*_a, **_k):
+            raise AssertionError("a card read must not POST a merge")
+
+        with mock.patch.object(card_effects.urllib.request, "urlopen", boom):
+            self._read(concept_repairs=lambda limit: _batch_payload([REST_GROUP]))
+
+    def test_a_plural_only_bundle_is_never_its_own_row(self):
+        out = self._read(concept_repairs=lambda limit: _batch_payload([PLURAL_GROUP]))
+        self.assertEqual([r.kind for r in out["repairs"]], ["concept-plural"])
+
+    def test_no_plural_bundle_left_means_no_batch_row(self):
+        payload = {"groups": [REST_GROUP], "total_groups": 1, "plural_batch": {**PLURAL_BATCH, "bundles": 0}}
+        out = self._read(concept_repairs=lambda limit: payload)
+        self.assertEqual([r.kind for r in out["repairs"]], ["concept"])
+
+    def test_a_held_batch_stays_off(self):
+        out = self._read(
+            concept_repairs=lambda limit: _batch_payload([]),
+            held_repairs=lambda: {cc.PLURAL_BATCH_SUBJECT},
+        )
+        self.assertEqual(out["repairs"], [])
 
 
 if __name__ == "__main__":

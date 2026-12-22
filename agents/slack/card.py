@@ -257,6 +257,31 @@ def _live_collaborators() -> Collaborators:
     )
 
 
+#: How many of the bundles that are NOT plural-only the lane lists one by one under the batch row.
+CONCEPT_LIST_LIMIT = 3
+
+
+def _plural_batch_rows(batch: dict[str, Any], held: set[str]) -> list[card_types.Repair]:
+    """The batch row (C-MERGE-BATCH1) the door's GET offers — none when no bundle differs only
+    by a plural any more, or when the owner held or dropped it within the week. Its names are
+    the door's own examples; the press names no bundle (the door picks them at press time)."""
+    bundles = batch.get("bundles") or 0
+    if bundles <= 0 or card_types.PLURAL_BATCH_SUBJECT in held:
+        return []
+    examples = batch.get("examples") or []
+    variants = [name for e in examples for name in (e["to"], *e["from"])]
+    return [
+        card_types.PluralBatchRepair(
+            subject=card_types.PLURAL_BATCH_SUBJECT,
+            variants=variants if len(variants) >= 2 else [card_types.PLURAL_BATCH_SUBJECT] * 2,
+            rows=bundles,
+            notes=batch.get("notes") or 0,
+            examples=[f"{', '.join(e['from'])} → {e['to']}" for e in examples],
+            kind="concept-plural",
+        )
+    ]
+
+
 def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
     """Every node either graph wires. The card graph and the advice graph are two wirings of
     the same reads and the same advise → resolve, so the 07:xx step picks exactly what the
@@ -275,14 +300,26 @@ def _nodes(collabs: Collaborators) -> dict[str, Callable[[CardState], dict]]:
         # One slot of the lane is kept for the biggest concept-name group (suffix variants of one
         # concept), so a full queue of judged claim subjects cannot starve it for good.
         concept_payload = collabs.concept_repairs(card_live.REPAIRS_SCAN_LIMIT)
-        concept_rows = [
-            card_types.Repair(**group, kind="concept")
-            for group in concept_payload["groups"]
-            if f"concept:{group['subject']}" not in held
-        ][:1]
+        concept_groups = concept_payload["groups"]
+        plural_batch = concept_payload.get("plural_batch")
+        if plural_batch is None:  # an engine from before the batch button: one bundle, as it was
+            concept_rows = [
+                card_types.Repair(**group, kind="concept")
+                for group in concept_groups
+                if f"concept:{group['subject']}" not in held
+            ][:1]
+        else:
+            # C-MERGE-BATCH1: the batch row first (one press for every plural-only bundle), then
+            # the other bundles one by one. A plural-only bundle is never its own row.
+            concept_rows = _plural_batch_rows(plural_batch, held)
+            concept_rows += [
+                card_types.Repair(**{k: v for k, v in group.items() if k != "plural_only"}, kind="concept")
+                for group in concept_groups
+                if not group.get("plural_only") and f"concept:{group['subject']}" not in held
+            ][:CONCEPT_LIST_LIMIT]
         repairs: list[card_types.Repair] = []
         for group in payload["groups"]:
-            if len(repairs) >= card_live.REPAIRS_LIMIT - len(concept_rows):
+            if len(repairs) >= card_live.REPAIRS_LIMIT - min(len(concept_rows), 1):
                 break
             # the group's name is its most-used spelling, which moves: hold/comment match by fold
             if group["subject"] in held or card_types.fold_subject(group["subject"]) in held_folded:

@@ -180,9 +180,48 @@ def _live_execute_concept_repair(subject: str) -> RepairDone | RepairFailed | Re
         return RepairUnanswered(subject=subject, reason=f"door answered without counts: {e}")
 
 
+def _live_execute_plural_batch(subject: str) -> RepairDone | RepairUnanswered:
+    """POST the door's one-press batch (C-MERGE-BATCH1). The body names no bundle: the door
+    works out which bundles differ only by a plural from its own store at press time, merges
+    each into its singular, and writes one owner-marked `concept_merged` event per bundle.
+    Never raised, like the other merges."""
+    req = urllib.request.Request(
+        f"{_door_url()}/repairs/concept-variants",
+        data=json.dumps({"batch": "plural"}).encode(),
+        headers={"content-type": "application/json", **owner_headers({"subject": subject, "judge": OWNER})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=CARD_REPAIR_TIMEOUT) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            error = json.loads(e.read().decode("utf-8")).get("error")
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            error = None
+        reason = f"door answered {e.code}" + (f": {error}" if isinstance(error, str) and error else "")
+        return RepairUnanswered(subject=subject, reason=reason)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        return RepairUnanswered(subject=subject, reason=f"door unreachable: {e}")
+    try:
+        return RepairDone(
+            subject=subject,
+            deleted_rows=0,
+            reread_notes=int(payload["reread_notes"]),
+            rewritten_notes=int(payload["rewritten_notes"]),
+            owner_held=payload.get("owner_held") or [],
+            kind="concept-plural",
+            bundles=int(payload["merged_bundles"]),
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        return RepairUnanswered(subject=subject, reason=f"door answered without counts: {e}")
+
+
 def _live_execute_repair(
     subject: str, row: card_types.RowRef | None = None, kind: str = "subject"
 ) -> RepairDone | RepairFailed | RepairUnanswered:
+    if kind == "concept-plural":
+        return _live_execute_plural_batch(subject)
     if kind == "concept":
         return _live_execute_concept_repair(subject)
     """POST the door's merge. The door commits DELETE+UPDATE before its sync, so a timeout
