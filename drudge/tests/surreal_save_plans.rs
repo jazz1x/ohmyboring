@@ -474,3 +474,35 @@ async fn a_seal_does_not_carry_the_pairs_of_slots_the_note_does_not_hold() {
     .unwrap();
     assert_eq!(c.seal_note(new, old).await.unwrap(), 3);
 }
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_refill_gives_an_older_store_the_source_path_indexes() {
+    let c = client("path_plans").await;
+    c.run(
+        "REMOVE INDEX IF EXISTS claim_source_path ON claim;
+         REMOVE INDEX IF EXISTS document_source_path ON document;",
+    )
+    .await
+    .expect("as an older store");
+    let store = Store::open(&env("BORING_TEST_DATABASE_URL"), DIM)
+        .await
+        .expect("open store");
+    c.fill_from(&store).await.expect("refill");
+    for (table, index) in [
+        ("claim", "claim_source_path"),
+        ("document", "document_source_path"),
+    ] {
+        let plan = c
+            .run(&format!(
+                "SELECT VALUE source_path FROM {table} WHERE source_path = '/k/a.md' EXPLAIN;"
+            ))
+            .await
+            .expect(table)[0]
+            .to_string();
+        assert!(
+            plan.contains(index) && !plan.contains("TableScan"),
+            "{table}: {plan}"
+        );
+    }
+}

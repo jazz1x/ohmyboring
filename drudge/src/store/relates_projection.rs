@@ -23,6 +23,8 @@ const WATERMARK_KEY: &str = "relates_projection_watermark";
 const SURREAL_WATERMARK_KEY: &str = "relates_projection_watermark_surreal";
 /// Set by a full Surreal pass, cleared by any pg pass: the ledger holds Surreal's rows.
 const SURREAL_FULL_KEY: &str = "relates_projection_full_surreal";
+const SURREAL_HANDOVER_KEY: &str = "relates_projection_handover_surreal";
+const SURREAL_WROTE_KEY: &str = "relates_projection_wrote_surreal";
 
 /// Same bound as `project_note`'s `semantic_related_docs(.., 0.40)` call.
 const SEMANTIC_MAX_DIST: f64 = 0.40;
@@ -33,9 +35,7 @@ const SEMANTIC_MAX_DIST: f64 = 0.40;
 /// twice gives the same output, so the overlap costs time, not correctness. (C-SURREALCUT2 B1.)
 const WATERMARK_OVERLAP_US: i64 = 360_000_000;
 
-/// More changed chunks than this and a Surreal run is a full pass: each changed chunk is one
-/// nearest-neighbour scan. A placeholder until the copy's distribution sets it. (C-SURREALCUT2 C.)
-const MAX_CHANGED_CHUNKS: usize = 500;
+pub const MAX_CHANGED_CHUNKS: usize = 20_000;
 
 /// A note's raw k-th bounds from the queries `project_note` ran (before dedupe and truncate).
 /// `None` = fewer than k came back, so any new neighbour inside the old range would land in.
@@ -123,6 +123,25 @@ impl FullReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Handover {
+    Given,
+    SurrealWrote,
+    NoPgRun,
+}
+
+impl Handover {
+    pub(super) fn line(self) -> &'static str {
+        match self {
+            Self::Given => "pg 원장을 넘김, 첫 동기화는 바뀐 노트만 봄",
+            Self::SurrealWrote => {
+                "넘기지 않음: pg 의 마지막 투영 뒤 Surreal 투영이 원장을 고침, 첫 동기화는 전체를 봄"
+            }
+            Self::NoPgRun => "넘기지 않음: pg 투영 기록이 없거나 원장이 빔, 첫 동기화는 전체를 봄",
+        }
+    }
+}
+
 /// Where an incremental run may start from, or why it may not.
 enum Resume {
     From(SystemTime),
@@ -177,8 +196,8 @@ impl Store {
             .db()
             .await?
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM sync_state WHERE key = $1);",
-                &[&SURREAL_FULL_KEY],
+                "SELECT EXISTS (SELECT 1 FROM sync_state WHERE key = ANY($1::text[]));",
+                &[&[SURREAL_FULL_KEY, SURREAL_HANDOVER_KEY].as_slice()],
             )
             .await
             .context("relates_projection surreal full marker")?
@@ -246,6 +265,69 @@ impl Store {
             .chain(fallback)
             .collect();
         Ok(ProjectionScope::Changed(dirty.into_iter().collect()))
+    }
+
+    pub(super) async fn withdraw_surreal_ledger(&self) -> Result<Option<SystemTime>> {
+        let db = self.db().await?;
+        db.execute(
+            "WITH gone AS (DELETE FROM sync_state WHERE key = ANY($1::text[]) RETURNING key, value)
+             INSERT INTO sync_state (key, value) SELECT $3, value FROM gone WHERE key = $2
+             ON CONFLICT (key) DO NOTHING;",
+            &[
+                &[SURREAL_FULL_KEY, SURREAL_HANDOVER_KEY].as_slice(),
+                &SURREAL_FULL_KEY,
+                &SURREAL_WROTE_KEY,
+            ],
+        )
+        .await
+        .context("withdraw the surreal ledger marker")?;
+        Ok(db
+            .query_opt(
+                "SELECT value FROM sync_state WHERE key = $1;",
+                &[&WATERMARK_KEY],
+            )
+            .await
+            .context("relates_projection watermark")?
+            .map(|r| r.get(0)))
+    }
+
+    pub(super) async fn hand_ledger_to_surreal(
+        &self,
+        pg_watermark: Option<SystemTime>,
+    ) -> Result<Handover> {
+        let db = self.db().await?;
+        let wrote: bool = db
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM sync_state WHERE key = $1);",
+                &[&SURREAL_WROTE_KEY],
+            )
+            .await
+            .context("relates_projection surreal writes")?
+            .get(0);
+        if wrote {
+            return Ok(Handover::SurrealWrote);
+        }
+        let Some(watermark) = pg_watermark else {
+            return Ok(Handover::NoPgRun);
+        };
+        let given = db
+            .execute(
+                "INSERT INTO sync_state (key, value)
+                 SELECT k, $1 FROM unnest($2::text[]) AS k
+                 WHERE EXISTS (SELECT 1 FROM relates_projection)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+                &[
+                    &watermark,
+                    &[SURREAL_WATERMARK_KEY, SURREAL_HANDOVER_KEY].as_slice(),
+                ],
+            )
+            .await
+            .context("hand the ledger to surreal")?;
+        Ok(if given == 0 {
+            Handover::NoPgRun
+        } else {
+            Handover::Given
+        })
     }
 
     /// Where the last run of the ledger under `watermark_key` ended, or why an incremental run
@@ -371,6 +453,14 @@ impl Store {
         )
         .await
         .context("upsert relates_projection_bound")?;
+        if matches!(self.vector_route, VectorRoute::Surreal(_)) {
+            tx.execute(
+                "INSERT INTO sync_state (key, value) VALUES ($1, now()) ON CONFLICT (key) DO NOTHING;",
+                &[&SURREAL_WROTE_KEY],
+            )
+            .await
+            .context("record a surreal ledger write")?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -452,7 +542,7 @@ impl Store {
         )
         .await
         .context("drop projection bounds of deleted notes (surreal)")?;
-        let mut keys = vec![SURREAL_WATERMARK_KEY];
+        let mut keys = vec![SURREAL_WATERMARK_KEY, SURREAL_WROTE_KEY];
         if matches!(scope, ProjectionScope::Full(_)) {
             keys.push(SURREAL_FULL_KEY);
         }
@@ -500,8 +590,8 @@ impl Store {
         self.db()
             .await?
             .execute(
-                "DELETE FROM sync_state WHERE key = $1;",
-                &[&SURREAL_FULL_KEY],
+                "DELETE FROM sync_state WHERE key = ANY($1::text[]);",
+                &[&[SURREAL_FULL_KEY, SURREAL_HANDOVER_KEY, SURREAL_WROTE_KEY].as_slice()],
             )
             .await
             .context("clear relates_projection surreal full marker")?;

@@ -1416,25 +1416,27 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
         "300 s before the watermark is still written"
     );
 
-    // 501 extra chunks on the written note: one over the cap (500) that keeps an incremental
-    // run cheaper than a full one.
     let p101 = serde_json::to_string(&side.path(101).to_string_lossy()).unwrap();
-    client
-        .write_retrying(
-            TxPlace::Doc,
-            &format!(
-                "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
-                 FOR $i IN 0..501 {{
-                     CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
-                         project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
-                         embedding: $e }};
-                 }};"
-            ),
-        )
-        .await
-        .expect("pad chunks");
+    let over = drudge::store::MAX_CHANGED_CHUNKS + 1;
+    for from in (0..over).step_by(1_000) {
+        let to = over.min(from + 1_000);
+        client
+            .write_retrying(
+                TxPlace::Doc,
+                &format!(
+                    "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
+                     FOR $i IN {from}..{to} {{
+                         CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
+                             project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
+                             embedding: $e }};
+                     }};"
+                ),
+            )
+            .await
+            .expect("pad chunks");
+    }
     let scope = side.store.projection_scope(false).await.expect("scope");
-    println!("E2 (i) 501 more chunks written: {scope:?}");
+    println!("E2 (i) {over} more chunks written: {scope:?}");
     assert_eq!(
         scope,
         drudge::store::ProjectionScope::Full(drudge::store::FullReason::TooManyChanged)
@@ -1552,4 +1554,123 @@ async fn mentions_do_not_dirty_a_note_that_replaced_the_same_notes() {
         dirty_q_when_p_and_q_point_at_two_notes("supersedes", "supersedes").await,
         "P and Q both replaced the same two notes"
     );
+}
+
+async fn scope_names(store: &Store, vault: &Path) -> Result<BTreeSet<String>, &'static str> {
+    let prefix = vault.to_string_lossy().into_owned();
+    match store.projection_scope(false).await.expect("scope") {
+        drudge::store::ProjectionScope::Changed(paths) => Ok(paths
+            .iter()
+            .filter(|p| p.starts_with(&prefix))
+            .map(|p| bare(p))
+            .collect()),
+        drudge::store::ProjectionScope::Full(reason) => Err(reason.label()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway SurrealDB"]
+async fn a_fill_hands_the_pg_ledger_to_surreal_only_when_it_is_pg_s() {
+    const REFUSED: Result<BTreeSet<String>, &str> = Err("no-surreal-full");
+    let Some(fx) = Fixture::new().await else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let pg = Side::open(&fx, false, "hand").await;
+    let (db, conn) = tokio_postgres::connect(&pg.dsn, NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(conn);
+    let config: drudge::config::SurrealConfig = serde_json::from_value(serde_json::json!({
+        "url": std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL"),
+        "namespace": format!("hand_{}", fx.nonce),
+        "database": format!("hand_{}", fx.nonce),
+    }))
+    .unwrap();
+    let client =
+        drudge::store::SurrealClient::new(config.settings(&|n| std::env::var(n).ok()).unwrap())
+            .unwrap();
+    let routed = Store::open(&pg.dsn, 1024)
+        .await
+        .unwrap()
+        .with_vector_route(drudge::store::VectorRoute::Surreal(client.clone()));
+    let refill = async || {
+        client.fill_from(&pg.store).await.expect("fill");
+        scope_names(&routed, pg.vault.path()).await
+    };
+
+    semantic_cluster(&pg);
+    pg.put(200, "pq", &[], false, 999, 0, 0);
+    pg.sync().await;
+    assert_eq!(refill().await, REFUSED, "pg never ran a projection");
+
+    pg.project(true).await;
+    db.batch_execute("UPDATE document SET ingested_at = ingested_at - interval '1 hour';")
+        .await
+        .expect("age");
+    pg.put(900, "px", &[], false, 7, 200, 225);
+    pg.sync().await;
+    let on_pg = scope_names(&pg.store, pg.vault.path()).await;
+    let expected = on_pg.clone().expect("pg is incremental");
+    assert!(
+        expected.contains("wiki-0900.md") && !expected.contains("wiki-0200.md"),
+        "the change since pg's run, not the whole vault: {expected:?}"
+    );
+    assert_eq!(refill().await, on_pg, "first run after the fill");
+
+    project_links(&routed, pg.vault.path(), 6, false)
+        .await
+        .expect("surreal run");
+    assert_eq!(refill().await, REFUSED, "a Surreal run wrote the ledger");
+    assert_eq!(refill().await, REFUSED, "a second refill forgets nothing");
+
+    pg.project(false).await;
+    assert!(
+        refill().await.is_ok(),
+        "a pg run makes the ledger pg's again"
+    );
+    drudge::vault::project_note(&routed, &pg.path(101), 6)
+        .await
+        .expect("remember's projection");
+    assert_eq!(refill().await, REFUSED, "one note projected on Surreal");
+
+    pg.project(false).await;
+    db.batch_execute(
+        "INSERT INTO sync_state (key, value) VALUES ('relates_projection_full_surreal', now());",
+    )
+    .await
+    .expect("a full Surreal pass from before the trace existed");
+    assert_eq!(
+        refill().await,
+        REFUSED,
+        "a full Surreal pass wrote the ledger"
+    );
+
+    pg.project(false).await;
+    assert!(refill().await.is_ok());
+    db.batch_execute("ALTER TABLE claim RENAME TO claim_away;")
+        .await
+        .expect("take claim away");
+    let died = client.fill_from(&pg.store).await;
+    db.batch_execute("ALTER TABLE claim_away RENAME TO claim;")
+        .await
+        .expect("claim back");
+    died.expect_err("the fill dies");
+    assert_eq!(
+        scope_names(&routed, pg.vault.path()).await,
+        REFUSED,
+        "a dead fill leaves no marker"
+    );
+
+    pg.project(false).await;
+    db.batch_execute("DELETE FROM sync_state WHERE key = 'relates_projection_watermark';")
+        .await
+        .expect("no watermark");
+    assert_eq!(refill().await, REFUSED, "pg has no watermark");
+
+    pg.project(true).await;
+    db.batch_execute("DELETE FROM relates_projection;")
+        .await
+        .expect("empty ledger");
+    assert_eq!(refill().await, REFUSED, "pg's ledger is empty");
 }

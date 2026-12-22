@@ -325,8 +325,13 @@ fn text_terms(query: &str) -> String {
 fn plain_indexes(table: &str) -> Vec<(String, &'static str)> {
     let mut on = match table {
         "node" => vec![],
+        "document" => vec![("source_path", "source_path")],
         "edge" => vec![("src", "src"), ("dst", "dst")],
-        "claim" => vec![("project", "project"), ("anchor", "anchor")],
+        "claim" => vec![
+            ("project", "project"),
+            ("anchor", "anchor"),
+            ("source_path", "source_path"),
+        ],
         _ => vec![
             ("source_path", "source_path"),
             ("updated", "doc_updated_us"),
@@ -1589,15 +1594,14 @@ fn with_doc_origin(mut row: Value, docs: &DocOrigins) -> Value {
 fn document_select(tail: &str) -> String {
     format!(
         "SELECT d.source_path, d.origin, d.project, d.kind, d.title, d.tags, d.sha, \
-                d.extracted_sha, {updated}, d.author FROM document d {tail}",
-        updated = epoch_us("d.updated_at")
+                d.extracted_sha, {updated}, d.author, {ingested} FROM document d {tail}",
+        updated = epoch_us("d.updated_at"),
+        ingested = epoch_us("d.ingested_at")
     )
 }
 
 /// `(key, SurrealQL record literal)` of one `document_select` row. The key is the `source_path`;
 /// a note without a title leaves the `title` field out (it is `option<string>` on both sides).
-/// `ingested_us` is the fill's own time, as any other write of the row stamps it: the first
-/// projection run after a fill sees every filled note as changed and goes full.
 fn document_literal(r: &Row) -> (String, String) {
     let path: String = r.get(0);
     let title = r
@@ -1606,7 +1610,7 @@ fn document_literal(r: &Row) -> (String, String) {
     let literal = format!(
         "{{cid: {p}, source_path: {p}, origin: {}, project: {}, kind: {}, {title} tags: {}, \
          sha: {}, extracted_sha: {}, updated_us: {}, author: {}, \
-         ingested_us: time::micros(time::now())}}",
+         ingested_us: {}}}",
         text(&r.get::<_, String>(1)),
         text(&r.get::<_, String>(2)),
         text(&r.get::<_, String>(3)),
@@ -1615,6 +1619,7 @@ fn document_literal(r: &Row) -> (String, String) {
         text(&r.get::<_, String>(7)),
         r.get::<_, i64>(8),
         text(&r.get::<_, String>(9)),
+        r.get::<_, i64>(10),
         p = text(&path),
     );
     (path, literal)
@@ -1883,6 +1888,7 @@ fn claim_ddl(dim: usize) -> String {
          DEFINE FIELD embedding ON claim TYPE array<float>;
          DEFINE INDEX claim_project ON claim FIELDS project;
          DEFINE INDEX claim_anchor ON claim FIELDS anchor;
+         DEFINE INDEX claim_source_path ON claim FIELDS source_path;
          DEFINE INDEX claim_embedding ON claim FIELDS embedding
              HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
     )
@@ -2298,7 +2304,7 @@ impl SurrealClient {
                     .await?;
             }
         }
-        if !matches!(table, "node" | "edge") {
+        if !matches!(table, "node" | "edge" | "document") {
             self.ensure_hnsw(table, dim).await?;
         }
         Ok(())
@@ -2894,6 +2900,7 @@ impl SurrealClient {
         let (claim_table_ddl, mut old_claims) = self
             .table_to_write_over("claim", &claim_ddl(dim), &have, dim)
             .await?;
+        let pg_watermark = store.withdraw_surreal_ledger().await?;
         self.begin_wipe(&marked_tables(), wipe).await?;
         self.run_retrying(&format!(
             "{node_ddl}{edge_ddl}{chunk_tables_ddl}{claim_table_ddl}"
@@ -2920,6 +2927,7 @@ impl SurrealClient {
             document_keys.extend(keys);
             self.upsert_rows("document", &literals).await?;
         }
+        self.ensure_table_indexes("document", dim).await?;
 
         let mut node_keys = Vec::new();
         let mut after = String::new();
@@ -3094,7 +3102,7 @@ impl SurrealClient {
         );
         self.run_retrying(FILL_DONE).await?;
 
-        Ok(tables(
+        let filled = tables(
             TableKeys {
                 documents: document_keys,
                 nodes: node_keys,
@@ -3105,7 +3113,12 @@ impl SurrealClient {
                 claim_stale: stale_entries(&pg_claim_stales(&*store.db().await?).await?),
             },
             self.surreal_keys().await?,
-        ))
+        );
+        if filled.iter().all(FillTable::same) {
+            let handover = store.hand_ledger_to_surreal(pg_watermark).await?;
+            println!("vector-fill: relates_to 원장 — {}", handover.line());
+        }
+        Ok(filled)
     }
 }
 

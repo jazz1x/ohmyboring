@@ -674,7 +674,11 @@ async fn a_write_overlapping_the_wipe_is_seen() {
             assert_eq!(rig.owner_edges().await, 1);
         } else {
             wrote.expect("a new row meets nothing");
-            assert_eq!(rig.paths().await, ["/w/a.md", "/w/b.md", "/w/z.md"]);
+            let rows = "SELECT VALUE source_path FROM document WITH NOINDEX;";
+            let kept = rig.surreal.run(rows).await.expect("documents").remove(0);
+            let mut kept: Vec<String> = serde_json::from_value(kept).unwrap();
+            kept.sort();
+            assert_eq!(kept, ["/w/a.md", "/w/b.md", "/w/z.md"]);
             assert!(rig.surreal.engine_marks().await.unwrap().any());
         }
         rig.done().await;
