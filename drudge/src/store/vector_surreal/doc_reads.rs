@@ -215,7 +215,7 @@ impl SurrealClient {
 
     /// One `count() ... GROUP ALL` statement per entry, in order. A table with no row has no group
     /// row: that is a count of zero (the same reading `claim_reads` and `log_copy` take).
-    async fn counts(&self, statements: &[String]) -> Result<Vec<usize>> {
+    pub(super) async fn counts(&self, statements: &[String]) -> Result<Vec<usize>> {
         let sql = statements.join("\n");
         let answers = self.rows::<Count>(&sql).await?;
         ensure!(

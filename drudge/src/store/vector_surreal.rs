@@ -66,6 +66,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const INDEX_BUILD_WAIT: Duration = Duration::from_mins(10);
 const INDEX_BUILD_POLL: Duration = Duration::from_millis(500);
 const KEY_SEP: char = '\u{1f}';
+/// Bounds of "narrow", from two tables of a copy of the real corpus (1,024d, ef=2000), p50 walk /
+/// row by row. Rows, on 71,533 chunks: 6,106 admitted 646 / 499 ms, 10,801 355 / 940 ms.
+const EXACT_MAX_ROWS: usize = 6_000;
+/// Share (one row in this many), on a 19,809-row project table standing in for a smaller corpus:
+/// 2,000 admitted (10.1%) 152 / 147 ms, 2,500 (12.6%) 28 / 202 ms, 3,200 (16.2%) 25 / 224 ms.
+const EXACT_MAX_SHARE: usize = 10;
+
+fn few_enough(admitted: usize, table_rows: usize) -> bool {
+    admitted <= EXACT_MAX_ROWS && admitted.saturating_mul(EXACT_MAX_SHARE) <= table_rows
+}
 /// Keys per Surreal answer when a whole table's keys are read (`table_keys`).
 const KEY_PAGE: usize = 20_000;
 /// Claims asked of the graph per claim wanted, and at least how many: the filters checked after the
@@ -419,6 +429,23 @@ impl SurrealClient {
     /// Query-time HNSW candidate list size, from `vector.surreal.ef`.
     fn ef(&self) -> usize {
         self.settings.ef.get()
+    }
+
+    /// Whether the rows `filter` (a `WHERE` clause) admits from `table` are few enough to compare
+    /// one by one. Both counts are read off an index: a bare `count()` reads the whole table
+    /// (1.8 s on 71,533 chunks against 14 ms).
+    async fn is_narrow(&self, table: &str, filter: &str) -> Result<bool> {
+        let count = |filter: &str| format!("SELECT count() AS n FROM {table}{filter} GROUP ALL;");
+        let admitted = self.counts(&[count(filter)]).await?;
+        // No table size can help a window over the row cap, so its second count is skipped.
+        if !admitted.iter().all(|n| few_enough(*n, usize::MAX)) {
+            return Ok(false);
+        }
+        let total = self.counts(&[count(" WHERE doc_updated_us >= 0")]).await?;
+        Ok(admitted
+            .iter()
+            .zip(&total)
+            .all(|(admitted, total)| few_enough(*admitted, *total)))
     }
 
     pub fn new(settings: SurrealSettings) -> Result<Self> {
@@ -1184,13 +1211,28 @@ impl VectorIndex for SurrealView<'_> {
         };
         // Every condition here is answered by an index (`chunk_project`, `*_updated`), so the server
         // turns them into an allow-list and walks the graph without reading a record per candidate.
-        let sql = format!(
-            "SELECT cid, vector::distance::knn() AS d FROM {table} \
-             WHERE embedding <|{},{ef}|> {v}{and} ORDER BY d ASC;",
-            k.max(1)
-        );
+        // A walk restricted to few rows visits far more of the graph than it admits, so a narrow
+        // window compares every admitted row instead. A project filter is not measured: it walks.
+        let exact = project.is_none()
+            && since_hours.is_some()
+            && self.client.is_narrow(&table, &only).await?;
+        let knn = |by: &str| {
+            format!(
+                "SELECT cid, vector::distance::knn() AS d FROM {table} \
+                 WHERE embedding <|{},{by}|> {v}{and} ORDER BY d ASC;",
+                k.max(1)
+            )
+        };
+        let walk = ef.to_string();
+        let sql = knn(if exact { "COSINE" } else { &walk });
         let mut near: Vec<NearChunk> = first_statement(&sql, self.client.rows(&sql).await?)?;
-        if near.len() < k {
+        // The comparison answers nothing, without an error, to a vector of the wrong length; the
+        // walk refuses it. So an empty comparison is asked again of the walk.
+        if exact && near.is_empty() {
+            let sql = knn(&walk);
+            near = first_statement(&sql, self.client.rows(&sql).await?)?;
+        }
+        if near.len() < k && !exact {
             // Fewer rows than asked: either the filter admits no more, or the graph did not reach
             // them. Only reading the admitted rows tells the two apart.
             let sql = format!(
@@ -1304,6 +1346,19 @@ mod recurrences;
 
 #[cfg(test)]
 mod claim_row_tests;
+
+#[cfg(test)]
+mod few_enough_tests {
+    use super::few_enough;
+
+    #[test]
+    fn a_window_is_compared_only_within_both_the_row_cap_and_the_share() {
+        assert!(few_enough(6_000, 1_000_000));
+        assert!(!few_enough(6_001, 1_000_000), "the row cap");
+        assert!(few_enough(100, 1_000));
+        assert!(!few_enough(101, 1_000), "one row in ten");
+    }
+}
 
 #[cfg(test)]
 mod text_terms_tests {
