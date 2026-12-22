@@ -816,34 +816,44 @@ async fn a_refill_leaves_no_old_chunk_behind() {
     rig.done().await;
 }
 
-/// C-SUR-NODEEDGE1: `REMOVE TABLE` of a full table frees every row in one in-memory transaction
-/// (node·edge added about 2 GiB on the owner's copy). A refill deletes the old rows of `node`,
-/// `edge` and `claim` one statement at a time first: a `DELETE` event fires once per row that way,
-/// and never when the table is removed whole.
+/// A record delete costs time for every table of the database, and `REMOVE TABLE` of a full table
+/// frees every row in memory. So a refill writes over `node`, `edge` and `claim`, and deletes only
+/// the rows pg lacks.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
-async fn a_refill_deletes_the_old_graph_and_claim_rows_before_removing_their_tables() {
-    let rig = Rig::new("rowwise").await;
+async fn a_refill_writes_over_graph_and_claim_rows_and_deletes_only_what_pg_lacks() {
+    let rig = Rig::new("overwrite").await;
     rig.passes(&["vector-fill"]);
     let tables = ["node", "edge", "claim"];
+    let count = |table: &'static str| {
+        let surreal = rig.surreal.clone();
+        async move {
+            surreal
+                .run(&format!("RETURN count(SELECT VALUE cid FROM {table});"))
+                .await
+                .unwrap()[0]
+                .as_u64()
+                .unwrap()
+        }
+    };
     let mut held = Vec::new();
     for table in tables {
-        let n = rig
-            .surreal
-            .run(&format!(
-                "DEFINE EVENT zz_gone ON TABLE {table} WHEN $event = 'DELETE'
-                   THEN (UPSERT type::record('zz_gone', '{table}') SET n = (n ?? 0) + 1);
-                 RETURN count(SELECT VALUE cid FROM {table});"
-            ))
-            .await
-            .unwrap()[1]
-            .as_u64()
-            .unwrap();
+        let n = count(table).await;
         assert!(n > 0, "{table} is empty before the refill");
         held.push(n);
+        rig.surreal
+            .run(&format!(
+                "LET $r = (SELECT * OMIT id FROM ONLY {table} LIMIT 1);
+                 UPSERT type::record('{table}', 'zz-extra')
+                   CONTENT object::extend($r, {{ cid: 'zz-extra' }});
+                 DEFINE EVENT zz_gone ON TABLE {table} WHEN $event = 'DELETE'
+                   THEN (UPSERT type::record('zz_gone', '{table}') SET n = (n ?? 0) + 1);"
+            ))
+            .await
+            .unwrap();
     }
     rig.passes(&["vector-fill", "--discard-surreal-writes"]);
-    for (table, n) in tables.iter().zip(held) {
+    for (table, n) in tables.into_iter().zip(held) {
         let gone = rig
             .surreal
             .run(&format!(
@@ -852,11 +862,8 @@ async fn a_refill_deletes_the_old_graph_and_claim_rows_before_removing_their_tab
             .await
             .unwrap()[0]
             .clone();
-        assert_eq!(
-            gone,
-            json!(n),
-            "{table}: rows deleted one by one before REMOVE TABLE"
-        );
+        assert_eq!(gone, json!(1), "{table}: only the row pg lacks is deleted");
+        assert_eq!(count(table).await, n, "{table}: rows after the refill");
     }
     rig.done().await;
 }
@@ -1262,7 +1269,7 @@ async fn a_fill_gives_up_on_a_lasting_conflict_and_at_once_on_any_other_error() 
     let rig = Rig::new("givesup").await;
     let store = Store::open(&rig.dsn, DIM).await.unwrap();
     for write in [
-        "REMOVE TABLE IF EXISTS node;",
+        "REMOVE TABLE IF EXISTS `node`;",
         "FOR $r IN",
         "UPSERT vector_meta:fill SET state = 'done'",
     ] {
