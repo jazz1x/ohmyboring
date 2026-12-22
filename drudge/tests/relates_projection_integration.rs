@@ -1416,25 +1416,27 @@ async fn surreal_watermark_overlap_and_full_fallbacks() {
         "300 s before the watermark is still written"
     );
 
-    // 501 extra chunks on the written note: one over the cap (500) that keeps an incremental
-    // run cheaper than a full one.
     let p101 = serde_json::to_string(&side.path(101).to_string_lossy()).unwrap();
-    client
-        .write_retrying(
-            TxPlace::Doc,
-            &format!(
-                "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
-                 FOR $i IN 0..501 {{
-                     CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
-                         project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
-                         embedding: $e }};
-                 }};"
-            ),
-        )
-        .await
-        .expect("pad chunks");
+    let over = drudge::store::MAX_CHANGED_CHUNKS + 1;
+    for from in (0..over).step_by(1_000) {
+        let to = over.min(from + 1_000);
+        client
+            .write_retrying(
+                TxPlace::Doc,
+                &format!(
+                    "LET $e = (SELECT VALUE embedding FROM chunk WHERE source_path = {p101} LIMIT 1)[0];
+                     FOR $i IN {from}..{to} {{
+                         CREATE chunk CONTENT {{ cid: 'too-many-' + <string>$i, source_path: {p101},
+                             project: '', doc_updated_us: 0, content: 'x', origin: 'personal',
+                             embedding: $e }};
+                     }};"
+                ),
+            )
+            .await
+            .expect("pad chunks");
+    }
     let scope = side.store.projection_scope(false).await.expect("scope");
-    println!("E2 (i) 501 more chunks written: {scope:?}");
+    println!("E2 (i) {over} more chunks written: {scope:?}");
     assert_eq!(
         scope,
         drudge::store::ProjectionScope::Full(drudge::store::FullReason::TooManyChanged)

@@ -35,9 +35,7 @@ const SEMANTIC_MAX_DIST: f64 = 0.40;
 /// twice gives the same output, so the overlap costs time, not correctness. (C-SURREALCUT2 B1.)
 const WATERMARK_OVERLAP_US: i64 = 360_000_000;
 
-/// More changed chunks than this and a Surreal run is a full pass: each changed chunk is one
-/// nearest-neighbour scan. A placeholder until the copy's distribution sets it. (C-SURREALCUT2 C.)
-const MAX_CHANGED_CHUNKS: usize = 500;
+pub const MAX_CHANGED_CHUNKS: usize = 20_000;
 
 /// A note's raw k-th bounds from the queries `project_note` ran (before dedupe and truncate).
 /// `None` = fewer than k came back, so any new neighbour inside the old range would land in.

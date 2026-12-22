@@ -49,7 +49,9 @@ pub use linked_reads::{
 };
 pub use log_copy_surreal::{LogCheck, LogCopy};
 pub use measure_reads::{ClosedClaims, HandedEdge, UptakeEdges};
-pub use relates_projection::{FullReason, ProjectionBound, ProjectionScope, ProjectionVia};
+pub use relates_projection::{
+    FullReason, MAX_CHANGED_CHUNKS, ProjectionBound, ProjectionScope, ProjectionVia,
+};
 pub use vector_route::VectorRoute;
 pub use vector_surreal::{
     ChangedDocs, ClaimRowDiff, ClaimWrite, EdgeChange, FillTable, GraphOp, KeySet, NoteChunk,

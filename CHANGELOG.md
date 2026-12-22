@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
-- **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다.
+- **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다. 증분을 포기하는 바뀐 청크 상한은 500 에서 20,000 으로 올렸다(약 5만 노트 실측의 손익분기 약 44,000 청크의 절반 아래).
 
 ### Added
 
