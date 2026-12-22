@@ -10,6 +10,9 @@
 //!   `cargo test --test surreal_filtered_search -- --ignored --test-threads=1`
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use drudge::config::SurrealConfig;
@@ -364,6 +367,105 @@ async fn claims_behind_the_widest_walk_are_still_found() {
         );
         assert_eq!(subjects(&p.surreal, 2, &ask).await, ["s80", "s81"]);
     }
+}
+
+/// A TCP relay in front of the test `SurrealDB` that keeps every byte the client sends, so a test
+/// can read which statement a search put on the wire.
+fn recording_relay() -> (String, Arc<Mutex<Vec<u8>>>) {
+    let upstream = std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL");
+    let upstream = upstream
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind relay");
+    let url = format!("http://{}", listener.local_addr().expect("relay address"));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&sent);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.expect("accept");
+            let mut server = TcpStream::connect(&upstream).expect("connect upstream");
+            let (mut answers, mut back) = (
+                server.try_clone().expect("clone server"),
+                client.try_clone().expect("clone client"),
+            );
+            std::thread::spawn(move || std::io::copy(&mut answers, &mut back));
+            let record = Arc::clone(&record);
+            std::thread::spawn(move || {
+                let mut buf = vec![0_u8; 65_536];
+                loop {
+                    let n = match client.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    record
+                        .lock()
+                        .expect("record lock")
+                        .extend_from_slice(&buf[..n]);
+                    if server.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (url, sent)
+}
+
+/// The hits of a "last 48 hours" search for two chunks, and everything it sent to the server.
+async fn recent_two_on_the_wire(namespace: &str) -> (Vec<String>, String) {
+    let (url, sent) = recording_relay();
+    let config: SurrealConfig = serde_json::from_value(
+        json!({"url": url, "namespace": namespace, "database": namespace, "ef": 2000}),
+    )
+    .unwrap();
+    let client = SurrealClient::new(config.settings(&|k| std::env::var(k).ok()).unwrap()).unwrap();
+    let dsn = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
+    let store = Store::open(&dsn, DIM)
+        .await
+        .expect("open store")
+        .with_vector_route(VectorRoute::Surreal(client));
+    let ids = chunk_ids(&store, 2, None, Some(48)).await;
+    let wire = String::from_utf8_lossy(&sent.lock().expect("record lock")).into_owned();
+    (ids, wire)
+}
+
+/// `recent` notes updated an hour ago, then `old` ones from 200 hours ago.
+fn aged(recent: usize, old: usize) -> Vec<Note> {
+    (0..recent + old)
+        .map(|i| Note {
+            path: format!("/v/a{i:02}.md"),
+            age_hours: if i < recent { 1 } else { 200 },
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// A window that admits a small share of the table is compared row by row (`<|k,COSINE|>`): on
+/// 71,533 real chunks a walk restricted to 2,192 of them took 1.0 s and the comparison 0.2 s.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_narrow_window_compares_every_admitted_chunk_instead_of_walking_the_graph() {
+    pair("ff_narrow", 2000, &aged(3, 21)).await;
+    let (ids, wire) = recent_two_on_the_wire("ff_narrow").await;
+    assert_eq!(ids, ["/v/a00.md#0", "/v/a01.md#0"]);
+    assert!(wire.contains("<|2,COSINE|>"), "no exact read on the wire");
+    assert!(!wire.contains("<|2,2000|>"), "the graph was walked");
+}
+
+/// A window that admits most of the table keeps the walk: on a 5,478-row table admitted whole the
+/// walk took 19 ms and the row-by-row comparison 425 ms.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_wide_window_still_walks_the_graph() {
+    pair("ff_wide", 2000, &aged(12, 2)).await;
+    let (ids, wire) = recent_two_on_the_wire("ff_wide").await;
+    assert_eq!(ids, ["/v/a00.md#0", "/v/a01.md#0"]);
+    assert!(wire.contains("<|2,2000|>"), "no graph walk on the wire");
+    assert!(
+        !wire.contains("COSINE|>"),
+        "the rows were compared one by one"
+    );
 }
 
 /// `ef` 3 lets the walk hold three rows at most, so a question for ten comes back short.
