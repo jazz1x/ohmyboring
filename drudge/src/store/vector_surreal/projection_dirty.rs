@@ -28,8 +28,9 @@ use crate::store::{ProjectionBound, SEMANTIC_EDGE_KINDS};
 const DOC_PREFIX: &str = "doc:";
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const BATCH: usize = 500;
-/// Source chunks per near request: each carries its 1024-float vector twice (~22 KB).
-const NEAR_BATCH: usize = 20;
+const NEAR_SCAN_NOTES: usize = 50;
+const NEAR_TIE: f64 = 1e-5;
+const DOT_LANES: usize = 16;
 
 /// The notes written since a moment, or the answer that there are too many to go by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +95,19 @@ fn lands_in_graph_bound(count: i64, changed_node: &str, bound: Option<&Projectio
 
 /// pg `near`: `dist <= COALESCE(b.sem_kth_dist, max_dist)`.
 fn lands_in_near_bound(d: f64, max_dist: f64, bound: Option<&ProjectionBound>) -> bool {
-    d <= bound.and_then(|b| b.sem_kth_dist).unwrap_or(max_dist)
+    d <= bound.and_then(|b| b.sem_kth_dist).unwrap_or(max_dist) + NEAR_TIE
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let ((a, a_tail), (b, b_tail)) = (a.as_chunks::<DOT_LANES>(), b.as_chunks::<DOT_LANES>());
+    let tail: f32 = a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum();
+    let mut lanes = [0.0_f32; DOT_LANES];
+    for (a, b) in a.iter().zip(b) {
+        for ((lane, x), y) in lanes.iter_mut().zip(a).zip(b) {
+            *lane += x * y;
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
 }
 
 impl SurrealClient {
@@ -202,10 +215,28 @@ impl SurrealClient {
         Ok(reached)
     }
 
+    async fn unit_chunks(&self, paths: &[String]) -> Result<Vec<SourceChunk>> {
+        let reads: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                format!(
+                    "SELECT source_path, embedding FROM chunk WHERE source_path = {};",
+                    text(p)
+                )
+            })
+            .collect();
+        let found: Vec<Vec<SourceChunk>> = self.rows_in_requests(&reads).await?;
+        let mut chunks: Vec<SourceChunk> = found.into_iter().flatten().collect();
+        for chunk in &mut chunks {
+            let norm = dot(&chunk.embedding, &chunk.embedding).sqrt();
+            chunk.embedding.iter_mut().for_each(|x| *x /= norm);
+        }
+        Ok(chunks)
+    }
+
     /// pg `near`: the notes B with a chunk within B's k-th semantic bound (`max_dist` when B has
-    /// none) of a chunk of a changed note. The candidates come from the same HNSW scan, over the
-    /// same global `chunk` table, as `semantic_related_docs_scored`, and the distance is the same
-    /// exact `1 - cosine`.
+    /// none) of a chunk of a changed note. Every chunk of every note is measured against every
+    /// changed chunk, as pg does; no index picks candidates.
     ///
     /// # Errors
     /// A query failed.
@@ -216,32 +247,28 @@ impl SurrealClient {
         max_dist: f64,
     ) -> Result<BTreeSet<String>> {
         let mut sources: Vec<SourceChunk> = Vec::new();
-        for batch in changed.chunks(BATCH) {
-            let sql = format!(
-                "SELECT source_path, embedding FROM chunk WHERE source_path IN {};",
-                texts(batch)
-            );
-            sources.extend(first_statement(
-                &sql,
-                self.rows::<SourceChunk>(&sql).await?,
-            )?);
+        for batch in changed.chunks(NEAR_SCAN_NOTES) {
+            sources.extend(self.unit_chunks(batch).await?);
         }
-        // No bound reaches past the farthest one: only candidates within it are measured.
-        let reach_dist = bounds
-            .values()
-            .filter_map(|b| b.sem_kth_dist)
-            .fold(max_dist, f64::max);
         let mut reached = BTreeSet::new();
-        for batch in sources.chunks(NEAR_BATCH) {
-            let asked: Vec<(&str, &[f32])> = batch
-                .iter()
-                .map(|s| (s.source_path.as_str(), s.embedding.as_slice()))
-                .collect();
-            for hits in self.neighbour_chunks(&asked, reach_dist).await? {
-                for hit in hits {
-                    if lands_in_near_bound(hit.d, max_dist, bounds.get(&hit.source_path)) {
-                        reached.insert(hit.source_path);
-                    }
+        if sources.is_empty() {
+            return Ok(reached);
+        }
+        for batch in self.all_doc_paths().await?.chunks(NEAR_SCAN_NOTES) {
+            for held in self.unit_chunks(batch).await? {
+                if reached.contains(&held.source_path) {
+                    continue;
+                }
+                let bound = bounds.get(&held.source_path);
+                let near = sources
+                    .iter()
+                    .filter(|s| s.source_path != held.source_path)
+                    .any(|s| {
+                        let d = 1.0 - f64::from(dot(&s.embedding, &held.embedding));
+                        lands_in_near_bound(d, max_dist, bound)
+                    });
+                if near {
+                    reached.insert(held.source_path);
                 }
             }
         }
