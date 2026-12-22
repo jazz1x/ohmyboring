@@ -133,6 +133,31 @@ class JsonMode(unittest.TestCase):
         self.assertEqual(payload["unreported"], {"sessions": 2, "prompts": 9})
         self.assertIn("측정 안 된 주입", err, "the human line must still be printed, on stderr")
 
+    def test_the_paged_read_asks_for_injection_unreported_too(self):
+        """C-VERDICT-UNREPORTED1: the fixture above hands rows in, so it never noticed that the read
+        itself never asked for `injection_unreported` — the unmeasured-injection count was 0 on a
+        live window. Here the rows come from the fake engine's per-name answers, as they do live.
+        """
+        unreported = {
+            "event": "injection_unreported",
+            "observed_at": IN_WINDOW,
+            "attributes": {"aged_sessions": 2, "aged_rows": 9},
+        }
+        by_name = {"injection_uptake": [_event("a", 0, 10)], "injection_unreported": [unreported]}
+        asked = []
+
+        def events_all(_base, name, _since_hours):
+            asked.append(name)
+            return by_name.get(name, [])
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(uv.engine_read, "events_all", side_effect=events_all):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = uv.main(["--json"])
+        self.assertEqual(code, 0)
+        self.assertIn("injection_unreported", asked)
+        self.assertEqual(json.loads(out.getvalue())["unreported"], {"sessions": 2, "prompts": 9})
+
     def test_an_unreachable_engine_is_not_an_empty_one(self):
         """Exit 2 and `reachable: false`, never a zero count.
 
