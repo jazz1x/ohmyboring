@@ -447,7 +447,7 @@ fn aged(recent: std::ops::Range<usize>, total: usize) -> Vec<Note> {
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_narrow_window_compares_every_admitted_chunk_instead_of_walking_the_graph() {
-    let p = pair("ff_narrow", 2000, &aged(3..6, 24)).await;
+    let p = pair("ff_narrow", 2000, &aged(3..6, 33)).await;
     let (ids, wire) = recent_two_on_the_wire("ff_narrow").await;
     assert_eq!(ids, ["/v/a03.md#0", "/v/a04.md#0"]);
     assert_eq!(ids, chunk_ids(&p.pg, 2, None, Some(48)).await);
@@ -468,6 +468,22 @@ async fn a_wide_window_still_walks_the_graph() {
         !wire.contains("COSINE|>"),
         "the rows were compared one by one"
     );
+}
+
+/// The row-by-row comparison answers nothing, without an error, to a vector of the wrong length. The
+/// search must refuse it as the walk does, whether the narrow window holds rows or none.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_question_of_the_wrong_length_is_refused_in_a_narrow_window() {
+    for (namespace, recent) in [("ff_dim_rows", 3..6), ("ff_dim_empty", 0..0)] {
+        let p = pair(namespace, 2000, &aged(recent, 33)).await;
+        let answer = p
+            .surreal
+            .vector_search_filtered(&[1.0, 0.0, 0.0], 2, None, Some(48))
+            .await;
+        let error = format!("{:#}", answer.expect_err(namespace));
+        assert!(error.contains("dimension"), "{namespace}: {error}");
+    }
 }
 
 /// `ef` 3 lets the walk hold three rows at most, so a question for ten comes back short.
