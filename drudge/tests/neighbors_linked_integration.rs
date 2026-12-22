@@ -40,8 +40,7 @@ fn pg_serial() -> MutexGuard<'static, ()> {
     PG_SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The same non-zero vector for every text: the vector top-1 is then whichever chunk the index
-/// returns first, the same for every question. Counts its calls.
+/// The same non-zero vector for every question. Counts its calls.
 struct FixedEmbed(AtomicUsize);
 
 impl Embed for FixedEmbed {
@@ -52,6 +51,27 @@ impl Embed for FixedEmbed {
         self.0.fetch_add(1, Ordering::SeqCst);
         let mut v = vec![0.0_f32; DIM];
         v[0] = 1.0;
+        std::future::ready(Ok(v))
+    }
+}
+
+/// Notes turn away from the question's vector by an angle their text decides, so no two different
+/// bodies tie and the vector top-1 is one note. With one vector for every note, the first of the
+/// tied chunks changed between two identical questions while Surreal's index was still settling.
+struct NoteEmbed;
+
+impl Embed for NoteEmbed {
+    fn embed(
+        &self,
+        text: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<f32>>> + Send {
+        let hash = text
+            .bytes()
+            .fold(7_u16, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+        let angle = 0.1 + f32::from(hash) / f32::from(u16::MAX);
+        let mut v = vec![0.0_f32; DIM];
+        v[0] = angle.cos();
+        v[1] = angle.sin();
         std::future::ready(Ok(v))
     }
 }
@@ -148,7 +168,7 @@ fn note(title: &str, tags: &[&str], claim_kind: Option<&str>, body: &str) -> Str
     )
 }
 
-async fn sync(store: &Store, embed: &FixedEmbed, dir: &str) {
+async fn sync(store: &Store, embed: &NoteEmbed, dir: &str) {
     for _ in 0..2 {
         run_with::<DefaultChunker, FrontmatterGraphExtractor, _>(
             store,
@@ -203,7 +223,7 @@ async fn scenario(store: &Store, raw: &Raw) {
     fs::write(&e, note("alone", &[], None, "e")).unwrap();
     fs::write(&f, note("older", &[], None, "f")).unwrap();
     fs::write(&g, note("newer", &[], None, "g")).unwrap();
-    let embed = FixedEmbed(AtomicUsize::new(0));
+    let embed = NoteEmbed;
     sync(store, &embed, &root).await;
     store
         .supersedes_in_tx(&[[a.clone(), f.clone()], [g.clone(), a.clone()]], None)
@@ -565,7 +585,7 @@ async fn many_numbers(store: &Store) {
     for i in (0..500).filter(|i| stored(*i)) {
         fs::write(path(i), note(&format!("n{i}"), &[], None, "body")).unwrap();
     }
-    let embed = FixedEmbed(AtomicUsize::new(0));
+    let embed = NoteEmbed;
     sync(store, &embed, &root).await;
     let wiki = Some(dir.path());
     for count in [0_u32, 1, 33, 118, 500] {
