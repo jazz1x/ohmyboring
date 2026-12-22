@@ -1675,6 +1675,19 @@ async fn a_fill_hands_the_pg_ledger_to_surreal_only_when_it_is_pg_s() {
     assert_eq!(refill().await, REFUSED, "pg's ledger is empty");
 }
 
+async fn add_second_chunk(db: &tokio_postgres::Client, note: u32, vector: &[f32]) {
+    let rows = db
+        .execute(
+            "INSERT INTO chunk (id, source_path, content, embedding, origin, project, kind, chunk_idx)
+             SELECT id || '-second', source_path, 'second', $2::text::vector, origin, project, kind, 1
+             FROM chunk WHERE source_path LIKE '%/' || $1;",
+            &[&format!("wiki-{note:04}.md"), &format!("{vector:?}")],
+        )
+        .await
+        .expect("second chunk");
+    assert_eq!(rows, 1);
+}
+
 #[tokio::test]
 #[ignore = "needs a throwaway SurrealDB"]
 async fn surreal_near_reaches_a_note_behind_a_dense_cluster() {
@@ -1706,20 +1719,27 @@ async fn surreal_near_reaches_a_note_behind_a_dense_cluster() {
         let lo = 300 + i as usize * 10;
         pg.put(110 + i, "p", &[], false, 7, lo, lo + 10);
     }
-    pg.put(198, "s", &[], false, 8, 200, 240);
+    pg.put(198, "s", &[], false, 8, 200, 340);
+    pg.put(197, "t", &[], false, 9, 0, 0);
+    pg.put(196, "u", &[], false, 12, 0, 0);
     pg.sync().await;
+    add_second_chunk(&db, 197, &signs(fx.nonce, 10)).await;
     pg.project(true).await;
     db.batch_execute("UPDATE document SET ingested_at = ingested_at - interval '1 hour';")
         .await
         .expect("age");
     pg.put(900, "q", &[], false, 7, 0, 0);
     pg.put(901, "r", &[], false, 8, 0, 0);
+    pg.put(902, "v", &[], false, 10, 0, 0);
+    pg.put(903, "w", &[], false, 11, 0, 0);
     pg.sync().await;
+    add_second_chunk(&db, 903, &signs(fx.nonce, 12)).await;
     let on_pg = scope_names(&pg.store, pg.vault.path())
         .await
         .expect("pg is incremental");
+    let reached = names(&[196, 197, 198, 199]);
     assert!(
-        on_pg.contains("wiki-0198.md") && on_pg.contains("wiki-0199.md"),
+        reached.is_subset(&on_pg),
         "pg marks one note for each new note: {on_pg:?}"
     );
     client.fill_from(&pg.store).await.expect("fill");
