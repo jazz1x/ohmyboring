@@ -1335,6 +1335,25 @@ fn graph_scenes() -> Vec<Case> {
                 c.concept = json!({"groups": [], "total_groups": 0});
             },
         ),
+        // C-MERGE-BATCH1: the batch row's recorded value (what the Python boring-card plugin reads
+        // back when the owner presses it) is the same bytes, and the rest bundles ride under it.
+        posts(
+            "a-door-that-offers-the-batch-posts-the-batch-row",
+            vec![
+                Expect::Posts(1),
+                Expect::Card("한꺼번에 합치기"),
+                Expect::Card("7묶음"),
+                Expect::HasEvent("card_row"),
+            ],
+            |c| {
+                c.split = json!({"groups": [], "total_groups": 0});
+                c.concept = json!({"groups": [
+                    {"subject": "rest-a", "variants": ["rest-a", "rest-as"], "rows": 4, "notes": 3, "plural_only": false},
+                    {"subject": "pl", "variants": ["pl", "pls"], "rows": 4, "notes": 3, "plural_only": true}],
+                    "total_groups": 2,
+                    "plural_batch": {"bundles": 7, "notes": 11, "examples": [{"to": "handoff", "from": ["handoffs"]}]}});
+            },
+        ),
         posts(
             "note-links-in-the-posted-card",
             vec![Expect::Card("obsidian://open?vault=")],

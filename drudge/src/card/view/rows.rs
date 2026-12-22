@@ -544,6 +544,22 @@ fn repair_judgment_block(r: &Repair, strings: &Strings) -> Option<J> {
 }
 
 fn repair_section_block(r: &Repair, strings: &Strings) -> J {
+    if r.kind == RepairKind::ConceptPlural {
+        let examples = r
+            .examples
+            .iter()
+            .map(|e| format!("`{e}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return section(&fill(
+            strings.repair_body_concept_plural,
+            &[
+                ("bundles", &r.rows.to_string()),
+                ("notes", &r.notes.to_string()),
+                ("examples", &examples),
+            ],
+        ));
+    }
     if r.kind == RepairKind::Concept {
         let variant = r.variants.get(1..).unwrap_or_default().join("`, `");
         return section(&fill(
@@ -586,20 +602,26 @@ fn repair_section_block(r: &Repair, strings: &Strings) -> J {
 
 /// A repair row: divider, tag, body, the agent's judgment when it has one, the buttons.
 pub fn repair_row(idx: usize, total: usize, r: &Repair, strings: &Strings) -> Vec<J> {
-    let label = if r.kind == RepairKind::Concept {
-        strings.repair_tag_label_concept
+    let tag = if r.kind == RepairKind::ConceptPlural {
+        // the batch has no name of its own to show
+        format!(
+            "{REPAIR_ICON} *{}* · {}/{total}",
+            strings.repair_tag_label_concept_plural,
+            idx + 1
+        )
     } else {
-        strings.repair_tag_label
-    };
-    let mut row = vec![
-        divider(),
-        context(&format!(
+        let label = if r.kind == RepairKind::Concept {
+            strings.repair_tag_label_concept
+        } else {
+            strings.repair_tag_label
+        };
+        format!(
             "{REPAIR_ICON} *{label}* · `{}` · {}/{total}",
             r.subject,
             idx + 1
-        )),
-        repair_section_block(r, strings),
-    ];
+        )
+    };
+    let mut row = vec![divider(), context(&tag), repair_section_block(r, strings)];
     row.extend(repair_judgment_block(r, strings));
     row.push(repair_actions_block(
         i64::try_from(idx).unwrap_or(i64::MAX),

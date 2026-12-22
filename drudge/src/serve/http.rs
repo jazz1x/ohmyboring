@@ -1422,6 +1422,16 @@ pub(crate) async fn handle_concept_variants(
         Ok(batch) => batch,
         Err(e) => return store_unreachable(&e),
     };
+    // `?plural=exclude`: only the bundles approved one by one (the card's view; a plain read is
+    // every bundle, as it always was)
+    let groups = if uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "plural=exclude"))
+    {
+        crate::concept_variants::without_plural_only(groups)
+    } else {
+        groups
+    };
     let mut page = json!(crate::concept_variants::page(groups, limit));
     page["plural_batch"] = json!(batch);
     Json(page).into_response()

@@ -169,7 +169,7 @@ class DoorTests(unittest.TestCase):
             card_live, "_door_json", return_value={"groups": [], "total_groups": 0}
         ) as read:
             card_live._live_concept_repairs(50)
-        read.assert_called_once_with("http://door.test/repairs/concept-variants?limit=50")
+        read.assert_called_once_with("http://door.test/repairs/concept-variants?limit=50&plural=exclude")
 
 
 def _collabs(**over) -> card.Collaborators:

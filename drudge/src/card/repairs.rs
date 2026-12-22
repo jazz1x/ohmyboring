@@ -12,7 +12,7 @@ use super::history::{attributes, to_int};
 use super::py::{Exc, Py};
 use super::pyd::{self, FieldError};
 use super::review::REVIEW_DEFER_WINDOW_HOURS;
-use super::types::{Repair, RepairJudgment, RepairKind};
+use super::types::{PLURAL_BATCH_SUBJECT, Repair, RepairJudgment, RepairKind};
 use crate::ingest::group_key;
 use crate::verdict_window::py_repr;
 use std::collections::{BTreeMap, HashSet};
@@ -29,6 +29,79 @@ const JUDGED_WINDOW_HOURS: i64 = 24 * 30;
 const VERDICTS: [&str; 3] = ["same_name", "generic", "unsure"];
 /// `card_types.REPAIR_JUDGE_PROMPT_VERSION`: a judgment asked under another version is not read.
 const PROMPT_VERSION: i64 = 2;
+
+/// `card.CONCEPT_LIST_LIMIT`: the bundles that are not plural-only, listed one by one under the
+/// batch row.
+const CONCEPT_LIST_LIMIT: usize = 3;
+
+/// `group` without `key` (`{k: v for k, v in group.items() if k != key}`); anything but a dict is
+/// left for `repair_of` to refuse as Python's `**` would.
+fn without_key(group: &Py, key: &str) -> Py {
+    match group {
+        Py::Dict(pairs) => Py::Dict(pairs.iter().filter(|(k, _)| k != key).cloned().collect()),
+        other => other.clone(),
+    }
+}
+
+/// `batch.get(name) or 0`, as a whole number.
+fn count_or_zero(batch: &Py, name: &str) -> Result<i64, Stop> {
+    match batch.get(name).map_err(Exc::crash)? {
+        None | Some(Py::None) => Ok(0),
+        Some(Py::Int(n)) => Ok(*n),
+        Some(Py::Bool(b)) => Ok(i64::from(*b)),
+        Some(other) => Err(Stop::Crashed(format!(
+            "unsupported: plural_batch {name} is a {}, not a whole number",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `card._plural_batch_rows`: the batch row the door's GET offers — none when no bundle differs
+/// only by a plural any more, or when the owner held or dropped it within the week.
+fn plural_batch_row(batch: &Py, held: &HashSet<String>) -> Result<Option<Repair>, Stop> {
+    let bundles = count_or_zero(batch, "bundles")?;
+    if bundles <= 0 || held.contains(PLURAL_BATCH_SUBJECT) {
+        return Ok(None);
+    }
+    let listed = match batch.get("examples").map_err(Exc::crash)? {
+        Some(v) if v.truthy() => v.iterate().map_err(Exc::crash)?,
+        _ => Vec::new(),
+    };
+    let text_of = |v: &Py| -> Result<String, Stop> {
+        v.as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Stop::Crashed(format!("unsupported: plural_batch name {}", v.repr())))
+    };
+    let mut variants = Vec::new();
+    let mut examples = Vec::new();
+    for example in &listed {
+        let to = text_of(example.item("to").map_err(Exc::crash)?)?;
+        let from = example
+            .item("from")
+            .and_then(Py::iterate)
+            .map_err(Exc::crash)?
+            .iter()
+            .map(text_of)
+            .collect::<Result<Vec<_>, _>>()?;
+        examples.push(format!("{} → {to}", from.join(", ")));
+        variants.push(to);
+        variants.extend(from);
+    }
+    if variants.len() < 2 {
+        variants = vec![PLURAL_BATCH_SUBJECT.to_owned(); 2];
+    }
+    Ok(Some(Repair {
+        subject: PLURAL_BATCH_SUBJECT.to_owned(),
+        variants,
+        rows: bundles,
+        notes: count_or_zero(batch, "notes")?,
+        change_rows: None,
+        change_notes: None,
+        judgment: None,
+        kind: RepairKind::ConceptPlural,
+        examples,
+    }))
+}
 
 /// What the lane hands the card.
 #[derive(Debug)]
@@ -202,6 +275,7 @@ fn sorted_spellings(variants: &Py) -> Result<Option<Vec<String>>, Exc> {
 
 /// `Repair(**group, judgment=…)` or `Repair(**group, kind="concept")`: pydantic reads the group's
 /// own keys and ignores the ones the model does not have.
+#[allow(clippy::too_many_lines)] // one pydantic model, field by field, as `card_types.Repair` reads it
 fn repair_of(
     group: &Py,
     judgment: Option<&RepairJudgment>,
@@ -308,6 +382,7 @@ fn repair_of(
         change_notes,
         judgment: judgment.cloned(),
         kind,
+        examples: Vec::new(),
     })
 }
 
@@ -380,29 +455,60 @@ pub async fn read(door: &Door) -> Result<Lane, Stop> {
     let judged = judged_map(&door.events("repair_judged", JUDGED_WINDOW_HOURS).await?)?;
     let concept = door
         .json(&format!(
-            "/repairs/concept-variants?limit={REPAIRS_SCAN_LIMIT}"
+            "/repairs/concept-variants?limit={REPAIRS_SCAN_LIMIT}&plural=exclude"
         ))
         .await?;
-    // every concept group is rebuilt before the first is kept: a broken one stops the run
-    let mut concept_rows = Vec::new();
-    for group in concept
+    let concept_groups = concept
         .item("groups")
         .and_then(Py::iterate)
+        .map_err(Exc::crash)?;
+    let plural_batch = concept
+        .get("plural_batch")
         .map_err(Exc::crash)?
-    {
-        let subject = group.item("subject").map_err(Exc::crash)?;
-        if !held.contains(&format!("concept:{}", subject.text())) {
-            concept_rows.push(repair_of(&group, None, RepairKind::Concept)?);
+        .filter(|b| !matches!(b, Py::None));
+    // every concept group is rebuilt before the first is kept: a broken one stops the run
+    let mut concept_rows = Vec::new();
+    if let Some(batch) = plural_batch {
+        // C-MERGE-BATCH1, as `card.py`: the batch row first (one press for every plural-only
+        // bundle), then three of the other bundles; a plural-only bundle is never a row of its own
+        concept_rows.extend(plural_batch_row(batch, &held)?);
+        let mut rest = Vec::new();
+        for group in &concept_groups {
+            if group
+                .get("plural_only")
+                .map_err(Exc::crash)?
+                .is_some_and(Py::truthy)
+            {
+                continue;
+            }
+            let subject = group.item("subject").map_err(Exc::crash)?;
+            if !held.contains(&format!("concept:{}", subject.text())) {
+                rest.push(repair_of(
+                    &without_key(group, "plural_only"),
+                    None,
+                    RepairKind::Concept,
+                )?);
+            }
         }
+        rest.truncate(CONCEPT_LIST_LIMIT);
+        concept_rows.extend(rest);
+    } else {
+        // an engine from before the batch button: one bundle, as it was
+        for group in &concept_groups {
+            let subject = group.item("subject").map_err(Exc::crash)?;
+            if !held.contains(&format!("concept:{}", subject.text())) {
+                concept_rows.push(repair_of(group, None, RepairKind::Concept)?);
+            }
+        }
+        concept_rows.truncate(1);
     }
-    concept_rows.truncate(1);
     let mut repairs: Vec<Repair> = Vec::new();
     for group in split
         .item("groups")
         .and_then(Py::iterate)
         .map_err(Exc::crash)?
     {
-        if repairs.len() >= REPAIRS_LIMIT - concept_rows.len() {
+        if repairs.len() >= REPAIRS_LIMIT - concept_rows.len().min(1) {
             break;
         }
         let subject = group.item("subject").map_err(Exc::crash)?;

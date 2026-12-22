@@ -79,11 +79,16 @@ pub fn variant_clusters(slugs: &[String]) -> Vec<Vec<String>> {
 /// bundles the owner's one batch button approves, with the singular as the surviving name.
 fn singular_index(members: &[String]) -> Option<usize> {
     let is_plural_of = |plural: &str, singular: &str| {
-        !crate::concept_name::NOT_PLURAL.contains(&plural)
-            && crate::concept_name::PLURAL_SUFFIXES
-                .iter()
-                .any(|suffix| plural.strip_suffix(suffix) == Some(singular))
+        crate::concept_name::PLURAL_SUFFIXES
+            .iter()
+            .any(|suffix| plural.strip_suffix(suffix) == Some(singular))
     };
+    if members
+        .iter()
+        .any(|m| crate::concept_name::NOT_PLURAL.contains(&m.as_str()))
+    {
+        return None;
+    }
     members.iter().position(|singular| {
         singular.chars().count() >= MIN_STEM
             && members
@@ -152,15 +157,19 @@ pub fn build_groups(
             }
         })
         .collect();
-    // The bundles the batch button takes come last, so a page cut at `limit` still lists the
-    // ones the owner approves one by one.
     groups.sort_by(|a, b| {
-        a.plural_only
-            .cmp(&b.plural_only)
-            .then_with(|| b.notes.cmp(&a.notes))
+        b.notes
+            .cmp(&a.notes)
             .then_with(|| a.canonical.cmp(&b.canonical))
     });
     groups
+}
+
+/// The groups the owner approves one by one: those the batch button does not take. The card asks
+/// for this view (`?plural=exclude`) so its 50-group scan is not spent on the batch's bundles.
+#[must_use]
+pub fn without_plural_only(groups: Vec<Group>) -> Vec<Group> {
+    groups.into_iter().filter(|g| !g.plural_only).collect()
 }
 
 impl Group {
@@ -1136,10 +1145,7 @@ mod tests {
 
     #[test]
     fn es_plurals_and_two_plurals_of_one_singular_are_plural_only() {
-        // `status` is on the NOT_PLURAL list as a plural of nothing, but `statuses` is its plural
-        for set in [&["class", "classes"][..], &["status", "statuses"]] {
-            assert!(group_of(set, &[]).plural_only, "{set:?}");
-        }
+        assert!(group_of(&["class", "classes"], &[]).plural_only);
         let both = group_of(&["handoff", "handoffs", "handoffes"], &[]);
         assert_eq!(
             both.plural_form().unwrap().members,
@@ -1151,6 +1157,9 @@ mod tests {
     fn not_plural_names_and_ing_ed_bundles_are_not_plural_only() {
         for set in [
             &["window", "windows"][..],
+            // a NOT_PLURAL word anywhere in the bundle, even as its singular side, keeps it out
+            &["windows", "windowses"],
+            &["status", "statuses"],
             &["build", "building"],
             &["deploy", "deployed"],
             &["test", "tests", "testing"],
@@ -1163,14 +1172,17 @@ mod tests {
     }
 
     #[test]
-    fn a_page_cut_short_still_lists_the_bundles_that_are_approved_one_by_one() {
+    fn the_order_of_groups_is_notes_first_and_the_rest_view_drops_the_batch_bundles() {
         let clusters = variant_clusters(&slugs(&["handoff", "handoffs", "build", "building"]));
         let groups = build_groups(
             &clusters,
             &HashMap::new(),
             &notes(&[("handoffs", &["a", "b", "c"])]),
         );
-        assert_eq!(page(groups, 1).groups[0].canonical, "build");
+        assert_eq!(groups[0].canonical, "handoffs", "the order is as it was");
+        let rest = without_plural_only(groups);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].canonical, "build");
     }
 
     #[test]

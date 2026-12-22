@@ -763,7 +763,18 @@ fn repair_of(py: &Py) -> Result<Repair, Refusal> {
     let kind = match string_or(py, "kind", "subject")?.as_str() {
         "subject" => RepairKind::Subject,
         "concept" => RepairKind::Concept,
-        other => return Err(format!("kind {other:?} is not subject or concept")),
+        "concept-plural" => RepairKind::ConceptPlural,
+        other => {
+            return Err(format!(
+                "kind {other:?} is not subject, concept or concept-plural"
+            ));
+        }
+    };
+    // only the batch row's dump carries `examples`
+    let examples = if kind == RepairKind::ConceptPlural {
+        strings_of(py, "examples")?
+    } else {
+        Vec::new()
     };
     let variants = strings_of(py, "variants")?;
     if variants.len() < 2 {
@@ -778,6 +789,7 @@ fn repair_of(py: &Py) -> Result<Repair, Refusal> {
         change_notes: opt_int(py, "change_notes")?,
         judgment,
         kind,
+        examples,
     })
 }
 

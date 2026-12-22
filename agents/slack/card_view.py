@@ -1642,13 +1642,14 @@ _LANE_ITEMS: dict[str, type[Proposal] | type[Repair] | type[ProposedVerdict]] = 
 def page_rows(lane: str, details: list[tuple[int, dict]]) -> list[PageRow] | Rejected:
     """The left-out rows' `detail` values (with their idx) back as page rows. A detail that
     does not rebuild is Rejected, never skipped — a lane page missing a row would hide it again."""
-    model = _LANE_ITEMS[lane]
     out: list[PageRow] = []
     for idx, detail in details:
         try:
-            out.append(
-                PageRow(idx, int(detail["pos"]), int(detail["total"]), model.model_validate(detail["item"]))
-            )
+            item = detail["item"]
+            model = _LANE_ITEMS[lane]
+            if lane == "repair" and isinstance(item, dict) and item.get("kind") == "concept-plural":
+                model = PluralBatchRepair  # the batch row keeps its `examples` through a [더보기]
+            out.append(PageRow(idx, int(detail["pos"]), int(detail["total"]), model.model_validate(item)))
         except (KeyError, TypeError, ValueError) as e:
             return Rejected(reason=f"{lane} row {idx} does not rebuild: {e}")
     return out

@@ -150,13 +150,20 @@ impl Proposal {
 pub enum RepairKind {
     Subject,
     Concept,
+    /// C-MERGE-BATCH1: the one row whose press merges every plural-only bundle.
+    ConceptPlural,
 }
+
+/// The batch row has no subject of its own; this is the key its hold and its events carry
+/// (`card_types.PLURAL_BATCH_SUBJECT`).
+pub const PLURAL_BATCH_SUBJECT: &str = "concept-plural-batch";
 
 impl RepairKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Subject => "subject",
             Self::Concept => "concept",
+            Self::ConceptPlural => "concept-plural",
         }
     }
 }
@@ -183,6 +190,9 @@ pub struct Repair {
     pub change_notes: Option<i64>,
     pub judgment: Option<RepairJudgment>,
     pub kind: RepairKind,
+    /// `PluralBatchRepair.examples`: a few "plural → singular" lines; empty (and not dumped) on
+    /// every other row.
+    pub examples: Vec<String>,
 }
 
 impl Repair {
@@ -201,7 +211,7 @@ impl Repair {
                 ("comment_ids", J::Arr(Vec::new())),
             ])
         });
-        J::obj([
+        let mut fields = vec![
             ("subject", J::str(&self.subject)),
             ("variants", strings(&self.variants)),
             ("rows", J::Int(self.rows)),
@@ -210,7 +220,11 @@ impl Repair {
             ("change_notes", self.change_notes.map_or(J::Null, J::Int)),
             ("judgment", judgment),
             ("kind", J::str(self.kind.name())),
-        ])
+        ];
+        if self.kind == RepairKind::ConceptPlural {
+            fields.push(("examples", strings(&self.examples)));
+        }
+        J::Obj(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     }
 }
 

@@ -302,10 +302,29 @@ async fn the_batch_press_merges_only_plural_only_bundles_into_the_singular() {
         .iter()
         .map(|g| g["plural_only"].as_bool().unwrap())
         .collect();
-    assert_eq!(
-        flags,
-        [false, false, false, true, true, true],
-        "the bundles the owner approves one by one come first: {read}"
+    assert_eq!(flags.iter().filter(|f| **f).count(), 3, "{read}");
+    // the card's view: only the bundles approved one by one, so its 50-group scan is not spent
+    // on the batch's
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/repairs/concept-variants?limit=2&plural=exclude",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rest: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rest["total_groups"], 3, "{rest}");
+    assert_eq!(rest["groups"].as_array().map(Vec::len), Some(2), "{rest}");
+    assert_eq!(rest["plural_batch"]["bundles"], 3, "{rest}");
+    assert!(
+        rest["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["plural_only"] == false),
+        "{rest}"
     );
     let unchanged =
         || -> Vec<Vec<u8>> { paths.iter().map(|p| std::fs::read(p).unwrap()).collect() };
