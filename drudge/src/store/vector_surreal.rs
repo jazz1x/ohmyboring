@@ -320,13 +320,18 @@ fn text_terms(query: &str) -> String {
         .join(" ")
 }
 
-/// The plain indexes of one chunk table, name and field. A project table holds one project, so only
-/// the global one needs an index on it.
-fn plain_chunk_indexes(table: &str) -> Vec<(String, &'static str)> {
-    let mut on = vec![
-        ("source_path", "source_path"),
-        ("updated", "doc_updated_us"),
-    ];
+/// The plain indexes of a table a fill writes over, name and field. A project table holds one
+/// project, so only the global chunk table needs an index on it.
+fn plain_indexes(table: &str) -> Vec<(String, &'static str)> {
+    let mut on = match table {
+        "node" => vec![],
+        "edge" => vec![("src", "src"), ("dst", "dst")],
+        "claim" => vec![("project", "project"), ("anchor", "anchor")],
+        _ => vec![
+            ("source_path", "source_path"),
+            ("updated", "doc_updated_us"),
+        ],
+    };
     if table == "chunk" {
         on.push(("project", "project"));
     }
@@ -345,7 +350,7 @@ fn plain_index_ddl(table: &str, name: &str, field: &str) -> String {
 fn chunk_ddl(table: &str, dim: usize) -> String {
     let t = quote_ident(table);
     let emb_idx = quote_ident(&format!("{table}_embedding"));
-    let plain: Vec<String> = plain_chunk_indexes(table)
+    let plain: Vec<String> = plain_indexes(table)
         .into_iter()
         .map(|(name, field)| format!("{};", plain_index_ddl(table, &name, field)))
         .collect();
@@ -1862,6 +1867,27 @@ const EDGE_DDL: &str = "DEFINE TABLE edge SCHEMAFULL;
          DEFINE INDEX edge_src ON edge FIELDS src;
          DEFINE INDEX edge_dst ON edge FIELDS dst;";
 
+fn claim_ddl(dim: usize) -> String {
+    format!(
+        "DEFINE TABLE claim SCHEMAFULL;
+         DEFINE FIELD cid ON claim TYPE string;
+         DEFINE FIELD subject ON claim TYPE string;
+         DEFINE FIELD predicate ON claim TYPE string;
+         DEFINE FIELD valid_from_us ON claim TYPE int;
+         DEFINE FIELD source_path ON claim TYPE string;
+         DEFINE FIELD origin ON claim TYPE string;
+         DEFINE FIELD project ON claim TYPE string;
+         DEFINE FIELD kind ON claim TYPE string;
+         DEFINE FIELD anchor ON claim TYPE option<string>;
+         DEFINE FIELD stale_us ON claim TYPE option<int>;
+         DEFINE FIELD embedding ON claim TYPE array<float>;
+         DEFINE INDEX claim_project ON claim FIELDS project;
+         DEFINE INDEX claim_anchor ON claim FIELDS anchor;
+         DEFINE INDEX claim_embedding ON claim FIELDS embedding
+             HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
+    )
+}
+
 const DOCUMENT_DDL: &str = "DEFINE TABLE document SCHEMAFULL;
          DEFINE FIELD cid ON document TYPE string;
          DEFINE FIELD source_path ON document TYPE string;
@@ -2259,10 +2285,10 @@ impl SurrealClient {
     }
 
     /// After the copy of a fill: the plain indexes the table lacks (a store filled before they
-    /// existed, or a dead one the fill removed) and the HNSW index.
-    async fn ensure_chunk_indexes(&self, table: &str, dim: usize) -> Result<()> {
+    /// existed, or a dead one the fill removed) and the HNSW index of a vector table.
+    async fn ensure_table_indexes(&self, table: &str, dim: usize) -> Result<()> {
         let have = self.index_defs(table).await?;
-        for (name, field) in plain_chunk_indexes(table) {
+        for (name, field) in plain_indexes(table) {
             if !have.iter().any(|(index, _)| *index == name) {
                 let define = plain_index_ddl(table, &name, field);
                 self.define_when_reclaimed(table, &format!("{define} CONCURRENTLY;"))
@@ -2272,7 +2298,9 @@ impl SurrealClient {
                     .await?;
             }
         }
-        self.ensure_hnsw(table, dim).await?;
+        if !matches!(table, "node" | "edge") {
+            self.ensure_hnsw(table, dim).await?;
+        }
         Ok(())
     }
 
@@ -2480,6 +2508,12 @@ impl SurrealClient {
             .await?;
         }
         Ok(())
+    }
+
+    /// The rows a written-over table held that the copy did not write: pg lacks them.
+    async fn delete_left(&self, table: &str, left: HashSet<String>) -> Result<()> {
+        self.delete_rows(table, &left.into_iter().collect::<Vec<_>>())
+            .await
     }
 
     /// `origin` and `project` of these notes from Surreal's own `document` rows (C0b1: pg no longer
@@ -2748,17 +2782,67 @@ impl SurrealClient {
         self.fill_with(store, Wipe::Anyway).await
     }
 
-    /// The statements that ready `chunk` and the project tables for the copy, and the `(table, key)`
-    /// rows they hold now. A table is written over, not removed: `REMOVE TABLE` deletes every key
-    /// and index entry in one in-memory transaction (40,000 chunks and 20,000 claims of 1,024
-    /// dimensions killed a 2 GiB server at the first or second refill). Only the table of a project
-    /// pg no longer has is removed.
+    /// The statements that ready one table for the copy, and the keys it holds now. A table is
+    /// written over, not removed or emptied: `REMOVE TABLE` deletes every key and index entry in one
+    /// in-memory transaction, and a record delete costs time for every table of the database.
+    async fn table_to_write_over(
+        &self,
+        table: &str,
+        define: &str,
+        have: &[String],
+        dim: usize,
+    ) -> Result<(String, HashSet<String>)> {
+        if !have.iter().any(|t| t == table) {
+            // Removed first, for the second time these run (`run_retrying`).
+            let ddl = format!("REMOVE TABLE IF EXISTS {};{define}", quote_ident(table));
+            return Ok((ddl, HashSet::new()));
+        }
+        let of_this_dim = format!(" HNSW DIMENSION {dim} ");
+        let t = quote_ident(table);
+        let mut ddl = Vec::new();
+        // Kept when ready: the plain indexes, one HNSW index of this dimension, the text index.
+        // The rest goes, a build a killed server left behind too (`index_state`).
+        let plain = plain_indexes(table);
+        let (mut vectors, mut text) = (false, table != "chunk");
+        for (index, def) in self.index_defs(table).await? {
+            let slot = if def.contains(&of_this_dim) {
+                &mut vectors
+            } else if def.contains(FULLTEXT) {
+                &mut text
+            } else {
+                let on = def.rsplit(" FIELDS ").next();
+                &mut !plain.iter().any(|(n, f)| *n == index && on == Some(*f))
+            };
+            if *slot || !self.is_ready(table, &index).await? {
+                let index = quote_ident(&index);
+                ddl.push(format!("REMOVE INDEX IF EXISTS {index} ON {t};"));
+            } else {
+                *slot = true;
+            }
+        }
+        // Without the indexes: defining one on a table with rows conflicts (`swap_table`), so
+        // the missing ones are built after the copy (`ensure_table_indexes`).
+        let schema = define
+            .split_once("DEFINE INDEX ")
+            .map_or(define, |(schema, _)| schema);
+        ddl.push(
+            schema
+                .replace("DEFINE TABLE ", "DEFINE TABLE OVERWRITE ")
+                .replace("DEFINE FIELD ", "DEFINE FIELD OVERWRITE "),
+        );
+        Ok((
+            ddl.concat(),
+            self.table_keys(&t).await?.into_iter().collect(),
+        ))
+    }
+
+    /// `table_to_write_over` for `chunk` and the project tables, with their rows as `(table, key)`.
+    /// The table of a project pg no longer has is removed.
     async fn chunk_tables_to_write_over(
         &self,
         projects: &Placed,
         dim: usize,
     ) -> Result<(String, HashSet<(String, String)>)> {
-        let of_this_dim = format!(" HNSW DIMENSION {dim} ");
         let mut wanted = vec!["chunk"];
         wanted.extend(projects.by_table.keys().map(ProjectTable::name));
         let have = self.table_names().await?;
@@ -2769,45 +2853,10 @@ impl SurrealClient {
             }
         }
         for table in wanted {
-            let define = chunk_ddl(table, dim);
-            if !have.iter().any(|t| t == table) {
-                // Removed first, for the second time these run (`run_retrying`).
-                ddl.push(format!("REMOVE TABLE IF EXISTS {};", quote_ident(table)));
-                ddl.push(define);
-                continue;
-            }
-            let t = quote_ident(table);
-            // Kept when ready: the plain indexes, one HNSW index of this dimension, the text index.
-            // The rest goes, a build a killed server left behind too (`index_state`).
-            let plain = plain_chunk_indexes(table);
-            let (mut vectors, mut text) = (false, table != "chunk");
-            for (index, def) in self.index_defs(table).await? {
-                let slot = if def.contains(&of_this_dim) {
-                    &mut vectors
-                } else if def.contains(FULLTEXT) {
-                    &mut text
-                } else {
-                    let on = def.rsplit(" FIELDS ").next();
-                    &mut !plain.iter().any(|(n, f)| *n == index && on == Some(*f))
-                };
-                if *slot || !self.is_ready(table, &index).await? {
-                    let index = quote_ident(&index);
-                    ddl.push(format!("REMOVE INDEX IF EXISTS {index} ON {t};"));
-                } else {
-                    *slot = true;
-                }
-            }
-            // Without the indexes: defining one on a table with rows conflicts (`swap_table`), so
-            // the missing ones are built after the copy (`ensure_chunk_indexes`).
-            let (schema, _) = define
-                .split_once("DEFINE INDEX ")
-                .ok_or_else(|| anyhow!("{table} 의 정의에 인덱스가 없음"))?;
-            ddl.push(
-                schema
-                    .replace("DEFINE TABLE ", "DEFINE TABLE OVERWRITE ")
-                    .replace("DEFINE FIELD ", "DEFINE FIELD OVERWRITE "),
-            );
-            let keys = self.table_keys(&t).await?;
+            let (of_table, keys) = self
+                .table_to_write_over(table, &chunk_ddl(table, dim), &have, dim)
+                .await?;
+            ddl.push(of_table);
             rows.extend(keys.into_iter().map(|key| (table.to_owned(), key)));
         }
         Ok((ddl.concat(), rows))
@@ -2835,41 +2884,19 @@ impl SurrealClient {
         let (chunk_tables_ddl, mut old_chunks) = self
             .chunk_tables_to_write_over(&project_tables, dim)
             .await?;
+        let have = self.table_names().await?;
+        let (node_ddl, mut old_nodes) = self
+            .table_to_write_over("node", NODE_DDL, &have, dim)
+            .await?;
+        let (edge_ddl, mut old_edges) = self
+            .table_to_write_over("edge", EDGE_DDL, &have, dim)
+            .await?;
+        let (claim_table_ddl, mut old_claims) = self
+            .table_to_write_over("claim", &claim_ddl(dim), &have, dim)
+            .await?;
         self.begin_wipe(&marked_tables(), wipe).await?;
-        // `REMOVE TABLE` below deletes a table's rows in one in-memory transaction: 91,953 claims
-        // of 1,024 dimensions took 3.1 GiB of server memory on top of what the server held, and
-        // killed a 5 GiB server (C-SUR-REFILL1); node and edge took about 2 GiB more
-        // (C-SUR-NODEEDGE1). Each is emptied in batches first; the key is `cid` in all three.
-        let existing = self.table_names().await?;
-        for table in ["node", "edge", "claim"] {
-            if existing.iter().any(|t| t == table) {
-                let old = self.table_keys(table).await?;
-                self.delete_rows(table, &old).await?;
-            }
-        }
         self.run_retrying(&format!(
-            "REMOVE TABLE IF EXISTS node;
-             {NODE_DDL}
-             REMOVE TABLE IF EXISTS edge;
-             {EDGE_DDL}
-             {chunk_tables_ddl}
-             REMOVE TABLE IF EXISTS claim;
-             DEFINE TABLE claim SCHEMAFULL;
-             DEFINE FIELD cid ON claim TYPE string;
-             DEFINE FIELD subject ON claim TYPE string;
-             DEFINE FIELD predicate ON claim TYPE string;
-             DEFINE FIELD valid_from_us ON claim TYPE int;
-             DEFINE FIELD source_path ON claim TYPE string;
-             DEFINE FIELD origin ON claim TYPE string;
-             DEFINE FIELD project ON claim TYPE string;
-             DEFINE FIELD kind ON claim TYPE string;
-             DEFINE FIELD anchor ON claim TYPE option<string>;
-             DEFINE FIELD stale_us ON claim TYPE option<int>;
-             DEFINE FIELD embedding ON claim TYPE array<float>;
-             DEFINE INDEX claim_project ON claim FIELDS project;
-             DEFINE INDEX claim_anchor ON claim FIELDS anchor;
-             DEFINE INDEX claim_embedding ON claim FIELDS embedding
-                 HNSW DIMENSION {dim} DIST COSINE TYPE F32 EFC 64 M 16;"
+            "{node_ddl}{edge_ddl}{chunk_tables_ddl}{claim_table_ddl}"
         ))
         .await
         .context("vector-fill: 표·인덱스 다시 만들기 실패")?;
@@ -2910,9 +2937,13 @@ impl SurrealClient {
             after = last.get(0);
             let (keys, literals): (Vec<String>, Vec<String>) =
                 rows.iter().map(node_literal).unzip();
+            for key in &keys {
+                old_nodes.remove(key);
+            }
             node_keys.extend(keys);
             self.upsert_rows("node", &literals).await?;
         }
+        self.delete_left("node", old_nodes).await?;
 
         let mut edge_keys = Vec::new();
         let mut after = (String::new(), String::new(), String::new());
@@ -2933,9 +2964,14 @@ impl SurrealClient {
             after = (last.get(0), last.get(1), last.get(2));
             let (keys, literals): (Vec<String>, Vec<String>) =
                 rows.iter().map(edge_literal).unzip();
+            for key in &keys {
+                old_edges.remove(key);
+            }
             edge_keys.extend(keys);
             self.upsert_rows("edge", &literals).await?;
         }
+        self.delete_left("edge", old_edges).await?;
+        self.ensure_table_indexes("edge", dim).await?;
 
         let mut chunk_keys = Vec::new();
         let mut after = String::new();
@@ -2979,9 +3015,9 @@ impl SurrealClient {
         for (table, key) in old_chunks {
             self.delete_rows(&table, &[key]).await?;
         }
-        self.ensure_chunk_indexes("chunk", dim).await?;
+        self.ensure_table_indexes("chunk", dim).await?;
         for table in project_tables.by_table.keys() {
-            self.ensure_chunk_indexes(table.name(), dim).await?;
+            self.ensure_table_indexes(table.name(), dim).await?;
         }
         self.ensure_text_index().await?;
 
@@ -3005,9 +3041,14 @@ impl SurrealClient {
             offset += i64::try_from(rows.len())?;
             let (keys, literals): (Vec<String>, Vec<String>) =
                 rows.iter().map(claim_literal).unzip();
+            for key in &keys {
+                old_claims.remove(key);
+            }
             claim_keys.extend(keys);
             self.upsert_rows("claim", &literals).await?;
         }
+        self.delete_left("claim", old_claims).await?;
+        self.ensure_table_indexes("claim", dim).await?;
 
         let mut claim_row_keys = Vec::new();
         let mut offset = 0_i64;
