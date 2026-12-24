@@ -94,7 +94,13 @@ make doctor     # stack, hooks/MCP, worker/queue and latest ingest in one view
   1. Stop the engine: `docker compose stop boring-drudge`. What an engine on `surreal` writes during a fill may be lost, and the fill does not always notice: changing a claim or a note that has not been copied yet is answered as a success, writes nothing, and the fill ends well.
   2. Fill: `docker compose run --rm boring-drudge drudge vector-fill`.
   3. Start the engine: `docker compose up -d boring-drudge`. From here on notes, chunks, claims and graph edges are written only to SurrealDB, not to pgvector.
-- **After the engine has run on `surreal` even once, the next `vector-fill` refuses**, also when nobody wrote a note: the sync at startup rewrites edges. That is expected, and nothing is emptied. To fill again anyway: stop the engine, run `make backup-surreal`, run step 2 with `--discard-surreal-writes` added, start the engine. Notes that have a file in the vault come back with the next sync; what was written only to SurrealDB (your `used`/`contested` verdicts, for one) stays only in that backup.
+- **After the engine has run on `surreal` even once, the next `vector-fill` refuses**, also when nobody wrote a note: the sync at startup rewrites edges. That is expected, and nothing is emptied. To fill again anyway: stop the engine, run `make backup-surreal`, run step 2 with `--discard-surreal-writes` added, start the engine. Notes that have a file in the vault come back with the next sync; what was written only to SurrealDB (your `used`/`contested` verdicts, for one) stays only in that backup unless you first copy it to pgvector with `carry-back --apply`.
+- **To go back to pgvector**, copy what only SurrealDB holds before the engine or a sync runs on pgvector:
+  1. `docker compose stop boring-drudge`, then `make backup-surreal`. Leave SurrealDB running.
+  2. Set `vector.backend` to `pgvector`.
+  3. `docker compose run --rm boring-drudge drudge carry-back` counts, per kind, what it would carry, what is already the same and what it leaves with the reason, and writes nothing. Then add `--apply` to write it in one transaction.
+  4. `docker compose up -d boring-drudge`.
+  If pgvector was already written again, `--apply` refuses; `--over-pg-writes` carries everything except the places pgvector rewrote. Of the things deleted in SurrealDB, only claims removed by a name merge are deleted in pgvector: a sync removes notes whose files are gone, and `code-sync` rebuilds the code index from disk.
 - **The fill is a copy; step 3 is the switch.** Up to step 2 pgvector is the original. From step 3 on SurrealDB is, and pgvector stays as it was at the fill.
 - The SurrealDB query candidate list `ef` defaults to **2000**.
 

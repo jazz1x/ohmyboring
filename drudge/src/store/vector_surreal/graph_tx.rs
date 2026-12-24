@@ -80,7 +80,7 @@ impl GraphOp {
 }
 
 /// `judge_rank_sql` of `store.rs` for a judge known here: owner 3, `agent:*` 2, inferred 1.
-fn judge_rank(judge: Option<&str>) -> u8 {
+pub(super) fn judge_rank(judge: Option<&str>) -> u8 {
     match judge {
         Some("owner") => 3,
         Some(j) if j.starts_with("agent:") => 2,
