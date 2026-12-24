@@ -105,11 +105,13 @@ async fn plans_and_equal_reads() {
         .as_str()
         .unwrap()
         .to_owned();
-    let sid = one(&c, "SELECT VALUE source_symbol_id FROM code_relation WHERE repository_id = 'plans' LIMIT 1;")
-        .await[0]
-        .as_str()
+    let sid = one(&c, "SELECT VALUE source_symbol_id FROM code_relation WHERE repository_id = 'plans';")
+        .await
+        .as_array()
         .unwrap()
-        .to_owned();
+        .iter()
+        .find_map(|v| v.as_str().map(str::to_owned))
+        .expect("a relation with a source symbol");
     let statements = [
         format!("DELETE code_relation WHERE repository_id = 'plans' AND file_id INSIDE ['{fid}']"),
         format!("DELETE (SELECT VALUE id FROM code_relation WHERE repository_id = 'plans' AND file_id = '{fid}')"),
