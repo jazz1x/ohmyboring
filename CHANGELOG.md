@@ -27,7 +27,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **SurrealDB 의 32개를 넘는 묶음 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32)** — recall 의 edge 읽기와 증분 투영의 chunk·edge·document 읽기를 32개씩으로 바꾸고, recurrences 는 키를 한 번 읽은 뒤 400개씩 키로 조회한다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
-- **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
+- **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를, claim 의 이전 값(`claim_priors`)을 위한 `claim_row` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
 - **그래프 평가가 엔진이 쓰는 저장소에서 ground 를 읽는다 (C-SUR-EVALREAD1)** — `data/eval/run_eval.py` 가 늘 pg 의 `document`·`edge` 를 읽어 `vector.backend=surreal` 에서는 「0 document rows」로 잴 수 없었다. 이제 `surreal` 이면 SurrealDB 에서 읽고(`BORING_SURREAL_PASSWORD` 필요), pgvector 의 읽기는 그대로다.
 

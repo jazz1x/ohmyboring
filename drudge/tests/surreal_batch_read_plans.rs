@@ -147,6 +147,7 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
             "changed chunks" if plan.contains("IndexCountScan") => "IndexCountScan",
             "changed chunks" | "chunk contents" => "chunk_source_path",
             "changed projects" | "documents by path" | "authors" => "document_source_path",
+            "claim priors" => "claim_row_slot",
             _ => continue,
         };
         if plan.contains("TableScan") || plan.contains("DynamicScan") || !plan.contains(index) {
@@ -523,5 +524,131 @@ async fn document_reads_answer_what_one_list_did() {
                 .expect("entity_about_pairs");
             assert_eq!(got, want, "about pairs {}", paths.len());
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal"]
+async fn recurrences_leave_out_sealed_claims() {
+    let dsn = env("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
+    let project = "sealed-recurrences";
+    let now = SystemTime::now();
+    for (i, subject, days) in [(0, "newer", 10), (400, "open", 30), (800, "sealed", 40)] {
+        let note = format!("/vault/wiki/{subject}.md");
+        let front = FrontMatter {
+            origin: "personal".to_owned(),
+            project: project.to_owned(),
+            kind: "note".to_owned(),
+            source_path: note.clone(),
+            ..Default::default()
+        };
+        pg.upsert_document(&front, "sha", now).await.unwrap();
+        pg.upsert_claim(
+            subject,
+            "observed",
+            &format!("a long enough value for the recurring claim {subject}"),
+            &note,
+            now - Duration::from_hours(24 * days),
+            &apart(i),
+            "risk",
+            "certain",
+        )
+        .await
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE claim SET superseded_at = now() WHERE subject = 'sealed'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let client = client_at("sealed_recurrences");
+    client.fill_from(&pg).await.expect("fill");
+    let routed = Store::open(&dsn, DIM)
+        .await
+        .unwrap()
+        .with_vector_route(VectorRoute::Surreal(client));
+    let a = pg.recurrences(60, Some(project), 1000).await.unwrap();
+    let b = routed.recurrences(60, Some(project), 1000).await.unwrap();
+    assert_eq!((a.len(), a[0].older.len()), (1, 1), "oracle");
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal"]
+async fn claim_priors_past_the_index_batch_equal_pg() {
+    let dsn = env("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
+    let now = SystemTime::now();
+    let sizes = [0_usize, 1, 32, 33, 64, 65];
+    let note = |age: &str, size: usize| format!("/vault/wiki/prior-{age}-{size}.md");
+    for size in sizes {
+        for (age, days) in [("oldest", 30), ("old", 20), ("new", 10)] {
+            let path = note(age, size);
+            let front = FrontMatter {
+                origin: "personal".to_owned(),
+                project: "priors".to_owned(),
+                kind: "note".to_owned(),
+                source_path: path.clone(),
+                ..Default::default()
+            };
+            pg.upsert_document(&front, "sha", now).await.unwrap();
+            for i in 0..size {
+                if age != "new" && i % 3 == 0 {
+                    continue;
+                }
+                let minutes = Duration::from_mins(u64::try_from(i).unwrap());
+                pg.upsert_claim(
+                    &format!("prior-{size}-{i:03}"),
+                    "state",
+                    &format!("the {age} value of claim {i:03}"),
+                    &path,
+                    now - Duration::from_hours(24 * days) - minutes,
+                    &unit(i),
+                    "fact",
+                    "certain",
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+    db.batch_execute(
+        "UPDATE claim SET superseded_at = valid_from + interval '1 day';
+         UPDATE claim SET superseded_at = NULL WHERE source_path LIKE '/vault/wiki/prior-new-%';",
+    )
+    .await
+    .unwrap();
+    let client = client_at("batch_claim_priors");
+    client.fill_from(&pg).await.expect("fill");
+    let routed = Store::open(&dsn, DIM)
+        .await
+        .unwrap()
+        .with_vector_route(VectorRoute::Surreal(client));
+    for size in sizes {
+        let path = note("new", size);
+        let a = pg.claim_priors(&path).await.unwrap();
+        let b = routed.claim_priors(&path).await.unwrap();
+        let priors = a
+            .iter()
+            .filter(|p| format!("{p:?}").contains("the old value"))
+            .count();
+        assert_eq!(
+            (a.len(), priors),
+            (size, size - size.div_ceil(3)),
+            "size={size}: oracle"
+        );
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "size={size}");
     }
 }

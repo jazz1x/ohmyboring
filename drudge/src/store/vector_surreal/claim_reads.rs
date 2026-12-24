@@ -408,14 +408,12 @@ impl SurrealClient {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let sealed_sql = format!(
-            "SELECT subject, predicate, value, source_path, valid_from_us, superseded_us
-               FROM claim_row WHERE superseded_us != NONE AND subject IN {}
-              ORDER BY valid_from_us DESC;",
-            texts(&subjects)
-        );
-        let sealed: Vec<PriorRow> =
-            first_statement(&sealed_sql, self.rows::<PriorRow>(&sealed_sql).await?)?;
+        let sealed: Vec<PriorRow> = self
+            .rows_in_requests::<PriorRow>(&sealed_reads(&subjects))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
         current
             .into_iter()
             .map(|c| {
@@ -668,6 +666,20 @@ fn stalled_sql(ask: &RegisterAsk<'_>, older_than_days: i64, now: i64) -> String 
         now - older_than_days.saturating_mul(DAY_US),
         now - STALE_HORIZON_DAYS * DAY_US,
     )
+}
+
+pub(super) fn sealed_reads(subjects: &[String]) -> Vec<String> {
+    index_batches(subjects)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT subject, predicate, value, source_path, valid_from_us, superseded_us
+                   FROM claim_row WHERE superseded_us != NONE AND subject IN {}
+                  ORDER BY valid_from_us DESC;",
+                texts(batch)
+            )
+        })
+        .collect()
 }
 
 fn declared_edge_reads(doc_ids: &[String]) -> Vec<String> {

@@ -502,7 +502,13 @@ async fn declared_claims_answer_what_the_old_concat_read_did() {
         (note(3).0, "claim:absent:p".to_owned()),
         (note(3).0, "claim:no-colon".to_owned()),
     ]);
+    seeds.push(Seed::new("orphan", "orphan", "p", "fact"));
+    edges.push((note(0).0, "claim:orphan:p".to_owned()));
     put(&client, &seeds).await;
+    client
+        .run("UPDATE type::record('claim_row', 'orphan') UNSET origin;")
+        .await
+        .expect("a claim of no note");
     for (src, dst) in &edges {
         claims_edge(&client, src, dst).await;
     }
