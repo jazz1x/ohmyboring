@@ -3400,7 +3400,10 @@ mod neighbour_race {
     async fn write_crowd(client: &SurrealClient, path: &str, chunks: u16, off: f32) {
         let ids: Vec<String> = (0..chunks).map(|i| format!("{path}#{i}")).collect();
         let embeddings: Vec<[f32; DIM]> = (0..chunks)
-            .map(|i| [1.0, off, 1e-4 * f32::from(i), 0.0])
+            .map(|i| {
+                let (row, column) = (f32::from(i / 16), f32::from(i % 16));
+                [1.0, off + 2e-3 * column, 2e-3 * row, 0.0]
+            })
             .collect();
         let chunks: Vec<NoteChunk<'_>> = ids
             .iter()
