@@ -135,11 +135,11 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
     let mut faults = BTreeMap::new();
     for (what, plan) in &plans {
         let index = match *what {
-            "edges by src" | "edge pairs by src" => "edge_src",
+            "edges by src" | "edge pairs by src" | "about pairs" => "edge_src",
             "edges by dst" | "edge pairs by dst" => "edge_dst",
             "changed chunks" if plan.contains("IndexCountScan") => "IndexCountScan",
-            "changed chunks" => "chunk_source_path",
-            "changed projects" => "document_source_path",
+            "changed chunks" | "chunk contents" => "chunk_source_path",
+            "changed projects" | "documents by path" | "authors" => "document_source_path",
             _ => continue,
         };
         if plan.contains("TableScan") || plan.contains("DynamicScan") || !plan.contains(index) {
@@ -335,5 +335,184 @@ async fn recurrences_past_a_page_equal_pg() {
         let b = routed.recurrences(60, Some(project), 1000).await.unwrap();
         assert_eq!(a.len(), size.saturating_sub(400), "size={size}: oracle");
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "size={size}");
+    }
+}
+
+const WIDE: [usize; 4] = [32, 33, 64, 65];
+
+async fn seed_wide(client: &SurrealClient) {
+    for i in 0..70 {
+        let p = json!(path(i));
+        let origin = if i == 7 { "hidden" } else { "personal" };
+        client
+            .run(&format!(
+                "UPSERT type::record('document', {p}) CONTENT {{cid: {p}, source_path: {p}, \
+                 origin: '{origin}', project: 'wide', kind: 'note', tags: ['t{i}'], sha: 's', \
+                 extracted_sha: '', updated_us: {}, author: '{}', ingested_us: {i}}};",
+                i / 3,
+                if i % 2 == 0 { "owner" } else { "agent" }
+            ))
+            .await
+            .expect("seed document");
+        for idx in [1, 0] {
+            let c = json!(format!("{}#{idx}", path(i)));
+            client
+                .run(&format!(
+                    "UPSERT type::record('chunk', {c}) CONTENT {{cid: {c}, source_path: {p}, \
+                     project: 'wide', doc_updated_us: 1, content: 'b{i}-{idx}', \
+                     origin: '{origin}', embedding: {}}};",
+                    json!(unit(i))
+                ))
+                .await
+                .expect("seed chunk");
+        }
+        for concept in ["concept:z", "concept:a"] {
+            put_edge(client, &doc(i), concept, "about").await;
+        }
+    }
+    for concept in ["a", "z"] {
+        client
+            .run(&format!(
+                "UPSERT type::record('node', 'concept:{concept}') CONTENT \
+                 {{cid: 'concept:{concept}', kind: 'concept', label: '{concept}'}};"
+            ))
+            .await
+            .expect("seed node");
+    }
+    for size in WIDE {
+        for i in 0..size {
+            let key = json!(format!("w{size}-{i}"));
+            client
+                .run(&format!(
+                    "UPSERT type::record('claim_row', {key}) CONTENT {{cid: {key}, \
+                     subject: 'w{size}', predicate: 'p{i}', value: 'v{i}', source_path: {}, \
+                     valid_from_us: {i}, kind: 'fact', confidence: 'certain', era: 'e'}};",
+                    json!(path(i.min(size - 2)))
+                ))
+                .await
+                .expect("seed claim");
+        }
+    }
+}
+
+async fn joined(client: &SurrealClient, paths: &[String]) -> HashMap<String, String> {
+    let mut chunks = rows(
+        client,
+        &format!(
+            "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
+            json!(paths)
+        ),
+    )
+    .await;
+    chunks.sort_by_key(|c| s(c, "cid"));
+    let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
+    for c in chunks {
+        bodies
+            .entry(s(&c, "source_path"))
+            .or_default()
+            .push(s(&c, "content"));
+    }
+    bodies
+        .into_iter()
+        .map(|(p, parts)| (p, parts.join("\n")))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal"]
+async fn document_reads_answer_what_one_list_did() {
+    let client = empty_copy("batch_read_documents").await;
+    seed_wide(&client).await;
+    let routed = Store::open(&env("BORING_TEST_DATABASE_URL"), DIM)
+        .await
+        .expect("open store")
+        .with_vector_route(VectorRoute::Surreal(client.clone()));
+    let hidden = vec!["hidden".to_owned()];
+    for size in WIDE {
+        let limit = i64::try_from(size).unwrap();
+        let listed = rows(
+            &client,
+            "SELECT source_path, updated_us FROM document WHERE origin != 'hidden' \
+             ORDER BY updated_us DESC, source_path ASC;",
+        )
+        .await;
+        let want: Vec<String> = listed
+            .iter()
+            .take(size)
+            .map(|d| s(d, "source_path"))
+            .collect();
+        let bodies = joined(&client, &want).await;
+        let got = client
+            .recent_docs(limit, &hidden, None, None)
+            .await
+            .expect("recent_docs");
+        assert_eq!(
+            got.iter().map(|d| &d.source_path).collect::<Vec<_>>(),
+            want.iter().collect::<Vec<_>>(),
+            "recent_docs {size}"
+        );
+        for d in got {
+            assert_eq!(d.content, bodies[&d.source_path], "recent_docs {size}");
+        }
+
+        let want: Vec<String> = (1..=size).map(path).collect();
+        let bodies = joined(&client, &want).await;
+        let got = client
+            .related_doc_content(&path(0), limit)
+            .await
+            .expect("related_doc_content");
+        assert_eq!(
+            got.iter().map(|d| &d.source_path).collect::<Vec<_>>(),
+            want.iter().collect::<Vec<_>>(),
+            "related {size}"
+        );
+        for d in got {
+            assert_eq!(d.content, bodies[&d.source_path], "related {size}");
+            assert_eq!(d.project, "wide", "related {size}");
+        }
+
+        let got = client
+            .claim_source_rows(&format!("w{size}"))
+            .await
+            .expect("claim_source_rows");
+        assert_eq!(got.len(), size, "claim_source_rows {size}");
+        let authors: HashMap<String, String> = rows(
+            &client,
+            &format!(
+                "SELECT source_path, author FROM document WHERE source_path IN {};",
+                json!(got.iter().map(|r| &r.source_path).collect::<Vec<_>>())
+            ),
+        )
+        .await
+        .iter()
+        .map(|a| (s(a, "source_path"), s(a, "author")))
+        .collect();
+        for (n, r) in got.iter().enumerate() {
+            assert_eq!(r.value, format!("v{}", size - 1 - n), "claim order {size}");
+            assert_eq!(r.author, authors[&r.source_path], "claim author {size}");
+        }
+
+        let once: Vec<String> = (0..size).map(path).collect();
+        let twice: Vec<String> = once.iter().chain(&once).cloned().collect();
+        let srcs: Vec<String> = once.iter().map(|p| format!("doc:{p}")).collect();
+        let want: Vec<(String, String)> = rows(
+            &client,
+            &format!(
+                "SELECT src, dst, cid FROM edge WHERE kind = 'about' AND src IN {} ORDER BY cid;",
+                json!(srcs)
+            ),
+        )
+        .await
+        .iter()
+        .map(|e| (bare(&s(e, "src")), s(e, "dst")))
+        .filter(|(p, _)| *p != path(7))
+        .collect();
+        for paths in [&once, &twice] {
+            let got = routed
+                .entity_about_pairs(paths, &hidden)
+                .await
+                .expect("entity_about_pairs");
+            assert_eq!(got, want, "about pairs {}", paths.len());
+        }
     }
 }

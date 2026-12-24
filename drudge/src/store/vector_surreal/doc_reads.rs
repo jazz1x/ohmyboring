@@ -18,14 +18,16 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
+use super::claim_reads::author_reads;
 use super::projection_dirty::{changed_chunk_reads, changed_project_reads, edge_pair_reads};
 use super::reads::en_us_order;
 use super::recurrences::recurrence_reads;
 use super::{
-    NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros,
-    records_by_cid, text, texts,
+    NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, index_batches,
+    micros_to_time, now_micros, records_by_cid, text, texts,
 };
 use crate::approved::EdgeRow;
+use crate::store::entity_reads::about_pair_reads;
 use crate::store::{
     Authorship, ConsumptionCounts, ContestedBy, GraphStats, Meta, RankFacts, RecentDoc,
     SemanticStats,
@@ -35,7 +37,6 @@ const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 86_400_000_000;
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
-const EDGE_IN_BATCH: usize = 32;
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
 const DOC_PREFIX: &str = "doc:";
 
@@ -148,17 +149,35 @@ fn by_count_then_name(a: &(String, i64), b: &(String, i64)) -> Ordering {
 }
 
 fn edge_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
-    let distinct: Vec<String> = values
+    index_batches(values)
         .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .cloned()
-        .collect();
-    distinct
-        .chunks(EDGE_IN_BATCH)
         .map(|batch| {
             format!(
                 "SELECT cid, src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra});",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn doc_row_reads(paths: &[String]) -> Vec<String> {
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn content_reads(paths: &[String]) -> Vec<String> {
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
                 texts(batch)
             )
         })
@@ -179,6 +198,10 @@ impl SurrealClient {
             ("edge pairs by dst", edge_pair_reads("dst", values, "true")),
             ("changed projects", changed_project_reads(values)),
             ("recurrences", recurrence_reads(values)),
+            ("documents by path", doc_row_reads(values)),
+            ("chunk contents", content_reads(values)),
+            ("authors", author_reads(values)),
+            ("about pairs", about_pair_reads(values, &[])),
         ];
         let mut plans = Vec::new();
         for (what, reads) in named {
@@ -201,14 +224,13 @@ impl SurrealClient {
     /// The `document` rows of `paths`, keyed by path (a path with no row is absent).
     async fn docs_by_path(&self, paths: &[String]) -> Result<HashMap<String, DocRow>> {
         let mut found = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
-                texts(batch)
-            );
-            for d in self.doc_rows(&sql).await? {
-                found.insert(d.source_path.clone(), d);
-            }
+        for d in self
+            .rows_in_requests::<DocRow>(&doc_row_reads(paths))
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            found.insert(d.source_path.clone(), d);
         }
         Ok(found)
     }
@@ -217,17 +239,16 @@ impl SurrealClient {
     /// a path with no chunk is absent.
     async fn contents(&self, paths: &[String]) -> Result<HashMap<String, String>> {
         let mut parts: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
-                texts(batch)
-            );
-            for c in first_statement(&sql, self.rows::<ChunkText>(&sql).await?)? {
-                parts
-                    .entry(c.source_path)
-                    .or_default()
-                    .push((index_of(&c.cid)?, c.content));
-            }
+        for c in self
+            .rows_in_requests::<ChunkText>(&content_reads(paths))
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            parts
+                .entry(c.source_path)
+                .or_default()
+                .push((index_of(&c.cid)?, c.content));
         }
         Ok(parts
             .into_iter()

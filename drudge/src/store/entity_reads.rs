@@ -12,7 +12,9 @@ use serde::Deserialize;
 
 use super::Store;
 use super::vector_route::VectorRoute;
-use super::vector_surreal::{SurrealClient, first_statement, floats, micros_to_time, text, texts};
+use super::vector_surreal::{
+    SurrealClient, first_statement, floats, index_batches, micros_to_time, text, texts,
+};
 
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
@@ -284,6 +286,8 @@ struct DocRow {
 
 #[derive(Deserialize)]
 struct PairRow {
+    #[serde(default)]
+    cid: String,
     src: String,
     dst: String,
 }
@@ -371,23 +375,20 @@ impl SurrealClient {
         paths: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<(String, String)>> {
-        let hidden = texts(exclude_origins);
+        let mut rows: Vec<PairRow> = self
+            .rows_in_requests::<PairRow>(&about_pair_reads(paths, exclude_origins))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        rows.sort_by(|a, b| a.cid.cmp(&b.cid));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let srcs: Vec<String> = batch.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
-            let sql = format!(
-                "SELECT src, dst FROM edge
-                 WHERE kind = 'about' AND string::starts_with(dst, 'concept:') AND src IN {}
-                   AND {EXISTING_DOC} AND !({EXISTING_ORIGIN} IN {hidden});",
-                texts(&srcs)
-            );
-            for e in first_statement(&sql, self.rows::<PairRow>(&sql).await?)? {
-                if let Some(path) = e.src.strip_prefix(DOC_PREFIX) {
-                    let pair = (path.to_owned(), e.dst);
-                    if seen.insert(pair.clone()) {
-                        out.push(pair);
-                    }
+        for e in rows {
+            if let Some(path) = e.src.strip_prefix(DOC_PREFIX) {
+                let pair = (path.to_owned(), e.dst);
+                if seen.insert(pair.clone()) {
+                    out.push(pair);
                 }
             }
         }
@@ -470,6 +471,22 @@ impl SurrealClient {
             .filter_map(|r| r.score.map(|s| (r.id, s)))
             .collect())
     }
+}
+
+pub(super) fn about_pair_reads(paths: &[String], exclude_origins: &[String]) -> Vec<String> {
+    let hidden = texts(exclude_origins);
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            let srcs: Vec<String> = batch.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
+            format!(
+                "SELECT cid, src, dst FROM edge
+                 WHERE kind = 'about' AND string::starts_with(dst, 'concept:') AND src IN {}
+                   AND {EXISTING_DOC} AND !({EXISTING_ORIGIN} IN {hidden});",
+                texts(&srcs)
+            )
+        })
+        .collect()
 }
 
 /// The record of an edge's source note — absent when the note is not in `document`.

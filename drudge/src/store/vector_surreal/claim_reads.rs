@@ -21,7 +21,8 @@ use super::claim_tx::{fact_slots_select, slot_filters, unseal_select};
 use super::reads::en_us_order;
 use super::{
     Count, INFORMATIVE_VALUE_CHARS, RegisterAsk, SurrealClient, TAUTOLOGICAL_PREDICATES,
-    first_statement, micros_to_time, now_micros, register_matching, register_where, text, texts,
+    first_statement, index_batches, micros_to_time, now_micros, register_matching, register_where,
+    text, texts,
 };
 use crate::claim_priors::{ClaimPrior, prior_of};
 use crate::claim_source::{ClaimRow, ListRow};
@@ -34,6 +35,18 @@ use crate::store::{
 };
 
 const DAY_US: i64 = 86_400_000_000;
+
+pub(super) fn author_reads(paths: &[String]) -> Vec<String> {
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, author FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
 
 /// One `claim_row` of a register-shaped read: `register_select`'s columns plus the note it came from.
 #[derive(Deserialize)]
@@ -324,15 +337,16 @@ impl SurrealClient {
     /// The author of each note, `unknown` for a note the copy does not hold (pg's `left join` +
     /// `coalesce`).
     async fn authors(&self, paths: &[String]) -> Result<HashMap<String, String>> {
-        let sql = format!(
-            "SELECT source_path, author FROM document WHERE source_path IN {};",
-            texts(paths)
-        );
-        let rows: Vec<Author> = first_statement(&sql, self.rows::<Author>(&sql).await?)?;
-        Ok(rows
+        let mut found = HashMap::new();
+        for a in self
+            .rows_in_requests::<Author>(&author_reads(paths))
+            .await?
             .into_iter()
-            .map(|a| (a.source_path, a.author))
-            .collect())
+            .flatten()
+        {
+            found.insert(a.source_path, a.author);
+        }
+        Ok(found)
     }
 
     /// `Store::claim_source_rows`: the current claims of one subject, newest first.
