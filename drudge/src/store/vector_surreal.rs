@@ -3184,7 +3184,6 @@ impl SurrealClient {
             "vector-fill: 검색 인덱스가 ready 가 아님 — 실패로 둠, 다시 돌리면 새로 지음. {}",
             faults.join(" | ")
         );
-        self.run_retrying(FILL_DONE).await?;
 
         let filled = tables(
             TableKeys {
@@ -3200,6 +3199,7 @@ impl SurrealClient {
             self.surreal_keys().await?,
         );
         if filled.iter().all(FillTable::same) {
+            self.run_retrying(FILL_DONE).await?;
             let handover = store.hand_ledger_to_surreal(pg_watermark).await?;
             println!("vector-fill: relates_to 원장 — {}", handover.line());
         }

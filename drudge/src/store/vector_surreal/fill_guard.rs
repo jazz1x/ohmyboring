@@ -14,12 +14,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::{
-    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, KEY_PAGE, ProjectTable,
+    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, FillTable, KEY_PAGE, ProjectTable,
     SurrealClient, first_statement, pg_chunk_keys, pg_claim_row_keys, pg_graph_keys, stale_entries,
 };
 use crate::store::Store;
@@ -341,10 +341,6 @@ impl SurrealClient {
         Ok(running > 0)
     }
 
-    /// Passes a filled store, and fills one nobody has written when pg holds no note.
-    ///
-    /// # Errors
-    /// The store was never filled or a fill did not finish, or a read failed.
     pub async fn require_filled(&self, store: &Store) -> Result<()> {
         self.define_database().await?;
         let state = if self.table_names().await?.iter().any(|t| t == "vector_meta") {
@@ -364,8 +360,13 @@ impl SurrealClient {
                     .await
                     .context("look for notes in pgvector")?
                     .get(0);
-                if !has_notes {
-                    return self.fill_with(store, Wipe::Unwritten).await.map(drop);
+                if !has_notes && !self.wipe_loss(store).await?.blocks() {
+                    let tables = self.fill_with(store, Wipe::Unwritten).await?;
+                    ensure!(
+                        tables.iter().all(FillTable::same),
+                        "backend=surreal 의 첫 빈 채우기가 pg 와 다름. vector-check 로 볼 것"
+                    );
+                    return Ok(());
                 }
                 "없음"
             }

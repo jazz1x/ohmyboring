@@ -234,7 +234,6 @@ impl Rig {
     }
 }
 
-/// `drudge serve` until it listens (`ok`) or exits, whichever comes first.
 fn start_engine(rig: &Rig) -> Said {
     start_engine_at(rig, &env("BORING_TEST_SURREAL_URL"))
 }
@@ -1682,7 +1681,6 @@ async fn merged_names(rig: &Rig) -> Vec<String> {
     names
 }
 
-/// A name merge approved before the cutover still holds for a note read after it.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn vector_fill_carries_a_name_merge_into_the_next_ingest() {

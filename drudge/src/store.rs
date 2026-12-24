@@ -3216,9 +3216,9 @@ impl Store {
     /// A changed note's document row and its whole chunk set (`embedded` = chunk text and vector,
     /// in order). On pgvector: the upsert-then-prune sequence on the caller's transaction. On
     /// `backend=surreal`: one Surreal transaction for the document and chunk rows (`doc_tx.rs`),
-    /// then a second one for the graph half (`graph_tx.rs`, C0b1 bundle 2). A failure between the
-    /// two leaves the new sha without the graph rows; each claim row is a third Surreal commit
-    /// (`upsert_claim_with_anchor_on`), and the caller's pg transaction holds no row of the note.
+    /// then a second one for the graph half (`graph_tx.rs`, C0b1 bundle 2); each claim row is a
+    /// third Surreal commit (`upsert_claim_with_anchor_on`), and the caller's pg transaction holds
+    /// no row of the note.
     ///
     /// # Errors
     /// The write failed, or a vector's length is not the configured dimension.
@@ -3412,10 +3412,6 @@ impl Store {
         Ok(())
     }
 
-    /// Logged queries newest first, from pg on both backends.
-    ///
-    /// # Errors
-    /// The query failed.
     pub async fn recent_queries(&self, limit: i64) -> Result<Vec<QueryLogRow>> {
         let rows = self.db().await?
                         .query(
@@ -3470,9 +3466,6 @@ impl Store {
     }
 
     /// Labels newest-first. The sampler reads these to skip pairs it has already judged.
-    ///
-    /// # Errors
-    /// The query failed.
     pub async fn recent_recall_labels(&self, limit: i64) -> Result<Vec<RecallLabelRow>> {
         let rows = self
             .db()
@@ -3790,9 +3783,6 @@ impl Store {
 
     /// Per-judge verdict counts, plus how often the two judges agreed on hits both of them
     /// labelled. `unsure` is counted, never folded into either side — an abstention is not a vote.
-    ///
-    /// # Errors
-    /// The query failed.
     pub async fn recall_label_stats(&self) -> Result<(Vec<RecallLabelStats>, i64, i64)> {
         let rows = self
             .db()
@@ -3933,10 +3923,6 @@ impl Store {
         Ok(())
     }
 
-    /// Events newest first, filtered.
-    ///
-    /// # Errors
-    /// The query failed.
     pub async fn recent_events(&self, filter: EventLogFilter<'_>) -> Result<Vec<EventLogRow>> {
         let rows = self
             .db()
@@ -5364,10 +5350,6 @@ impl Store {
         .await
     }
 
-    /// The anchor-check watermark.
-    ///
-    /// # Errors
-    /// The query failed.
     pub async fn anchor_check_watermark(&self) -> Result<Option<AnchorCheckWatermark>> {
         let row = self
             .db()

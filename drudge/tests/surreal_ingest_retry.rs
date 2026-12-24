@@ -1,10 +1,3 @@
-//! C-SUR-SAFE2: a note whose ingest fails after its chunks are written is ingested again by the next
-//! sync, on both backends.
-//!
-//! Needs a throwaway pgvector and a throwaway SurrealDB. Run:
-//!   BORING_TEST_DATABASE_URL=postgresql://boring:boring@127.0.0.1:<pg-port>/boring \
-//!   BORING_TEST_SURREAL_URL=http://127.0.0.1:<surreal-port> BORING_SURREAL_PASSWORD=root \
-//!   cargo test --test surreal_ingest_retry -- --ignored --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs;
@@ -62,7 +55,6 @@ enum Held {
 }
 
 impl Held {
-    /// (claim rows, claim vectors, edges out of the note)
     async fn of(&self, path: &str) -> [usize; 3] {
         match self {
             Self::Pg(db) => {

@@ -1114,11 +1114,14 @@ async fn main() -> Result<()> {
         None
     };
 
-    if matches!(cmd, Cmd::Serve)
+    if matches!(cmd, Cmd::Serve | Cmd::Sync)
         && let Some(store) = &store
         && let Some(client) = store.surreal_client()
     {
-        client.require_filled(store).await?;
+        client.require_filled(store).await.context(
+            "backend=surreal 의 시작 검사(SurrealDB 의 채움 표시 읽기)에서 멈춤. 아래가 연결 오류면 \
+             SurrealDB 를 띄운 뒤(docker compose --profile surreal up -d boring-surreal) 다시 띄움",
+        )?;
     }
 
     match cmd {
