@@ -26,8 +26,8 @@ use crate::store::{ProjectionBound, SEMANTIC_EDGE_KINDS};
 
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
 const DOC_PREFIX: &str = "doc:";
-/// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
-const BATCH: usize = 500;
+const BATCH: usize = 32;
+const PROJECT_BATCH: usize = 500;
 const NEAR_SCAN_NOTES: usize = 50;
 const NEAR_TIE: f64 = 1e-5;
 const DOT_LANES: usize = 16;
@@ -110,6 +110,48 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum::<f32>() + tail
 }
 
+pub(super) fn changed_chunk_reads(paths: &[String]) -> Vec<String> {
+    paths
+        .chunks(BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT count() AS n FROM chunk WHERE source_path IN {} GROUP ALL;",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+pub(super) fn edge_pair_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
+        .chunks(BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT src, dst FROM edge WHERE {field} IN {} AND ({extra});",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+pub(super) fn changed_project_reads(changed: &[String]) -> Vec<String> {
+    changed
+        .chunks(BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT VALUE project FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
 impl SurrealClient {
     /// Surreal's clock in microseconds: the clock `document.ingested_us` is stamped with.
     ///
@@ -135,11 +177,7 @@ impl SurrealClient {
         );
         let paths: Vec<String> = first_statement(&sql, self.rows::<String>(&sql).await?)?;
         let mut chunks = 0_usize;
-        for batch in paths.chunks(BATCH) {
-            let sql = format!(
-                "SELECT count() AS n FROM chunk WHERE source_path IN {} GROUP ALL;",
-                texts(batch)
-            );
+        for sql in changed_chunk_reads(&paths) {
             let counted: Vec<Count> = first_statement(&sql, self.rows::<Count>(&sql).await?)?;
             let n = counted.first().map_or(0, |c| c.n);
             chunks += usize::try_from(n).with_context(|| format!("chunk count {n} is negative"))?;
@@ -156,15 +194,12 @@ impl SurrealClient {
         values: &[String],
         extra: &str,
     ) -> Result<Vec<EdgePair>> {
-        let mut found = Vec::new();
-        for batch in values.chunks(BATCH) {
-            let sql = format!(
-                "SELECT src, dst FROM edge WHERE {field} IN {} AND ({extra});",
-                texts(batch)
-            );
-            found.extend(first_statement(&sql, self.rows::<EdgePair>(&sql).await?)?);
-        }
-        Ok(found)
+        Ok(self
+            .rows_in_requests::<EdgePair>(&edge_pair_reads(field, values, extra))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// pg `shared`: the notes B that share at least two non-project, non-topic nodes with a
@@ -282,17 +317,13 @@ impl SurrealClient {
     /// A query failed.
     pub async fn docs_in_projects_of(&self, changed: &[String]) -> Result<Vec<String>> {
         let mut projects = BTreeSet::new();
-        for batch in changed.chunks(BATCH) {
-            let sql = format!(
-                "SELECT VALUE project FROM document WHERE source_path IN {};",
-                texts(batch)
-            );
+        for sql in changed_project_reads(changed) {
             projects.extend(first_statement(&sql, self.rows::<String>(&sql).await?)?);
         }
         projects.remove("");
         let projects: Vec<String> = projects.into_iter().collect();
         let mut paths = Vec::new();
-        for batch in projects.chunks(BATCH) {
+        for batch in projects.chunks(PROJECT_BATCH) {
             let sql = format!(
                 "SELECT VALUE source_path FROM document WHERE project IN {};",
                 texts(batch)

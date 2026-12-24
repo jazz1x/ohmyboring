@@ -35,7 +35,7 @@
 //! record of every candidate for any other. The rest is checked on the rows that come back, and a
 //! walk that leaves fewer rows than asked is followed by an exact read (`nearest_claims`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -620,6 +620,21 @@ pub(super) fn texts(items: &[String]) -> String {
     format!("[{}]", inner.join(","))
 }
 
+const INDEX_IN_BATCH: usize = 32;
+
+pub(super) fn index_batches(values: &[String]) -> Vec<Vec<String>> {
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
+        .chunks(INDEX_IN_BATCH)
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
 /// The records of `table` with these `cid`s, as a `FROM` source: every table's record id is its
 /// `cid`, so this is a key lookup. `WHERE cid IN [...]` has no index and reads the whole table.
 /// A `cid` with no record gives no row.
@@ -1018,7 +1033,7 @@ impl SurrealClient {
     /// The answers of these statements, as `rows` gives them for one request, sent in as few
     /// requests as keep each under `REQUEST_BYTES` and `REQUEST_STATEMENTS` (each statement
     /// answers up to 2,000 rows, and the server holds a request's answers whole).
-    async fn rows_in_requests<T: DeserializeOwned>(
+    pub(super) async fn rows_in_requests<T: DeserializeOwned>(
         &self,
         statements: &[String],
     ) -> Result<Vec<Vec<T>>> {
@@ -1871,7 +1886,8 @@ const CLAIM_ROW_DDL: &str = "DEFINE TABLE claim_row SCHEMAFULL;
          DEFINE FIELD via ON claim_row TYPE option<string>;
          DEFINE FIELD embedding ON claim_row TYPE option<array<float>>;
          DEFINE INDEX claim_row_path ON claim_row FIELDS source_path;
-         DEFINE INDEX claim_row_slot ON claim_row FIELDS subject, predicate;";
+         DEFINE INDEX claim_row_slot ON claim_row FIELDS subject, predicate;
+         DEFINE INDEX claim_row_kind ON claim_row FIELDS kind;";
 
 /// What one register read asks for, in the terms of `Store::recent_register_rows`.
 pub struct RegisterAsk<'a> {
@@ -1907,26 +1923,33 @@ pub(super) fn register_where(ask: &RegisterAsk<'_>) -> String {
     conds.join(" AND ")
 }
 
-fn register_select(ask: &RegisterAsk<'_>) -> String {
+fn register_matching(ask: &RegisterAsk<'_>) -> String {
     format!(
-        "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project,
+        "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project,
                 source_path,
                 (IF string::len(value) < {informative} {{ 1 }} ELSE {{ 0 }})
                 + (IF string::matches(predicate, <regex> {taut}) {{ 1 }} ELSE {{ 0 }}) AS rank
-           FROM claim_row WHERE {conds}
-          ORDER BY rank ASC, valid_from_us DESC, subject ASC, predicate ASC LIMIT {k};",
+           FROM claim_row WHERE {conds}",
         informative = INFORMATIVE_VALUE_CHARS,
         taut = text(&format!("(?i){TAUTOLOGICAL_PREDICATES}")),
         conds = register_where(ask),
+    )
+}
+
+fn register_select(ask: &RegisterAsk<'_>) -> String {
+    format!(
+        "LET $matched = ({matching});
+         RETURN {{ total: array::len($matched), rows: (SELECT * FROM $matched
+             ORDER BY rank ASC, valid_from_us DESC, subject ASC, predicate ASC, cid ASC LIMIT {k}) }};",
+        matching = register_matching(ask),
         k = ask.k.max(0),
     )
 }
 
-fn register_count(ask: &RegisterAsk<'_>) -> String {
-    format!(
-        "SELECT count() AS n FROM claim_row WHERE {} GROUP ALL;",
-        register_where(ask)
-    )
+#[derive(Deserialize)]
+struct RegisterAnswer {
+    total: i64,
+    rows: Vec<RegisterHit>,
 }
 
 #[derive(Deserialize)]
@@ -2922,6 +2945,8 @@ impl SurrealClient {
     /// Returns `(written, deleted)`, always `(0, 0)`.
     pub async fn catch_up(&self, store: &Store) -> Result<(usize, usize)> {
         self.ensure_all_hnsw(store).await?;
+        self.ensure_field_index("claim_row", "claim_row_kind", "kind")
+            .await?;
         if self
             .table_names()
             .await?
@@ -2981,11 +3006,15 @@ impl SurrealClient {
     /// `backend=surreal` calls this; a Surreal failure is an error, never a pg fallback.
     pub async fn register_rows(&self, ask: &RegisterAsk<'_>) -> Result<RegisterRows> {
         let select = register_select(ask);
-        let count = register_count(ask);
-        let hits: Vec<RegisterHit> =
-            first_statement(&select, self.rows::<RegisterHit>(&select).await?)?;
-        let counted: Vec<Count> = first_statement(&count, self.rows::<Count>(&count).await?)?;
-        let rows = hits
+        let answered = self
+            .run(&select)
+            .await?
+            .pop()
+            .ok_or_else(|| anyhow!("surreal answered no statement to: {select}"))?;
+        let answer: RegisterAnswer = serde_json::from_value(answered)
+            .with_context(|| format!("register answer of: {select}"))?;
+        let rows = answer
+            .rows
             .into_iter()
             .map(|h| {
                 let micros = u64::try_from(h.valid_from_us).with_context(|| {
@@ -3005,7 +3034,7 @@ impl SurrealClient {
             .collect::<Result<Vec<_>>>()?;
         Ok(RegisterRows {
             rows,
-            total_matching: counted.first().map_or(0, |c| c.n),
+            total_matching: answer.total,
         })
     }
 
@@ -3517,8 +3546,8 @@ mod neighbour_race {
         let ids: Vec<String> = (0..chunks).map(|i| format!("{path}#{i}")).collect();
         let embeddings: Vec<[f32; DIM]> = (0..chunks)
             .map(|i| {
-                let (row, column) = (f32::from(i / 16), f32::from(i % 16));
-                [1.0, off + 2e-3 * column, 2e-3 * row, 0.0]
+                let [x, y, z] = [i % 7, i / 7 % 7, i / 49].map(f32::from);
+                [1.0, off + 0.02 * x, 0.02 * y, 0.02 * z]
             })
             .collect();
         let chunks: Vec<NoteChunk<'_>> = ids

@@ -332,4 +332,9 @@ async fn the_engine_catch_up_indexes_a_filled_store() {
         .expect("open pg");
     client.catch_up(&store).await.expect("catch_up");
     assert_planned_on_the_indexes(&client).await;
+    let claim = client
+        .run("INFO FOR INDEX claim_row_kind ON claim_row;")
+        .await
+        .expect("claim index info");
+    assert_eq!(claim[0]["building"]["status"], "ready", "{claim:?}");
 }

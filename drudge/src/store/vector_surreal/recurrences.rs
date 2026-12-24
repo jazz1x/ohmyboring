@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{SurrealView, texts};
+use super::{SurrealView, first_statement, records_by_cid, texts};
 
 use super::super::{
     ClaimRef, INFORMATIVE_VALUE_CHARS, RECURRENCE_MAX_DISTANCE, RECURRENCE_MIN_DAYS_APART,
@@ -42,47 +42,64 @@ struct EmbeddingRow {
     embedding: Vec<f32>,
 }
 
+fn kinds() -> String {
+    texts(&["risk".to_owned(), "blocked".to_owned()])
+}
+
+fn open_of_kinds() -> String {
+    format!(
+        "kind IN {} AND superseded_us = NONE AND origin != NONE",
+        kinds()
+    )
+}
+
+fn key_read() -> String {
+    format!("SELECT VALUE cid FROM claim_row WHERE {};", open_of_kinds())
+}
+
+fn claim_row_read(cids: &[String]) -> String {
+    format!(
+        "SELECT cid, source_path, subject, predicate, value, kind, valid_from_us, project \
+           FROM {} WHERE {};",
+        records_by_cid("claim_row", cids),
+        open_of_kinds()
+    )
+}
+
+fn claim_read(cids: &[String]) -> String {
+    format!(
+        "SELECT cid, embedding FROM {} WHERE kind IN {};",
+        records_by_cid("claim", cids),
+        kinds()
+    )
+}
+
+pub(super) fn recurrence_reads(cids: &[String]) -> Vec<String> {
+    std::iter::once(key_read())
+        .chain(
+            cids.chunks(PAGE)
+                .flat_map(|batch| [claim_row_read(batch), claim_read(batch)]),
+        )
+        .collect()
+}
+
 impl SurrealView<'_> {
-    async fn pages<T: DeserializeOwned>(&self, select: &str) -> Result<Vec<T>> {
-        let mut all = Vec::new();
-        loop {
-            let sql = format!(
-                "{select} ORDER BY cid ASC LIMIT {PAGE} START {};",
-                all.len()
-            );
-            let page: Vec<T> = self
-                .client
-                .rows(&sql)
-                .await?
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let n = page.len();
-            all.extend(page);
-            if n < PAGE {
-                return Ok(all);
-            }
-        }
+    async fn read<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        first_statement(sql, self.client.rows(sql).await?)
     }
 
     /// Open risk/blocked claims of an existing note, text and note project from the `claim_row`
     /// copy, embedding from the `claim` copy (pg: `superseded_at IS NULL`, both `document` joins,
     /// `embedding IS NOT NULL`). A claim only one copy holds is not a pair end.
     pub(super) async fn recurrence_candidates(&self) -> Result<Vec<Candidate>> {
-        let kinds = texts(&["risk".to_owned(), "blocked".to_owned()]);
-        let texts_of: Vec<TextRow> = self
-            .pages(
-                &format!(
-                    "SELECT cid, source_path, subject, predicate, value, kind, valid_from_us, project \
-                       FROM claim_row WHERE kind IN {kinds} AND superseded_us = NONE AND origin != NONE"
-                ),
-            )
-            .await?;
-        let embeddings: Vec<EmbeddingRow> = self
-            .pages(&format!(
-                "SELECT cid, embedding FROM claim WHERE kind IN {kinds}"
-            ))
-            .await?;
+        let mut cids: Vec<String> = self.read(&key_read()).await?;
+        cids.sort();
+        let mut texts_of: Vec<TextRow> = Vec::new();
+        let mut embeddings: Vec<EmbeddingRow> = Vec::new();
+        for batch in cids.chunks(PAGE) {
+            texts_of.extend(self.read::<TextRow>(&claim_row_read(batch)).await?);
+            embeddings.extend(self.read::<EmbeddingRow>(&claim_read(batch)).await?);
+        }
         let mut by_cid: HashMap<String, Vec<f32>> = embeddings
             .into_iter()
             .map(|e| (e.cid, e.embedding))
