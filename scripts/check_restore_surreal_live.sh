@@ -29,7 +29,8 @@ conn="--endpoint http://127.0.0.1:8000 --username root --password root --namespa
 q() { echo "$2" | docker exec -i "$NAME" /surreal sql $conn "$1" --json --hide-welcome; }
 
 q src "DEFINE TABLE document; CREATE document:a SET body = 'a'; CREATE document:b SET body = 'b'; DEFINE TABLE vector_meta; UPSERT vector_meta:fill SET state = 'done';" >/dev/null
-docker exec "$NAME" /surreal export $conn src - > "$work/good.surql"
+docker exec "$NAME" /surreal export --log warn $conn src - > "$work/good.surql"
+tail -n 8 "$work/good.surql"
 printf 'pg' > "$work/good.dump"
 
 broken() {
