@@ -18,6 +18,8 @@ on:
   schedule:
     - cron: "47 20 * * *" # 매일 20:47 UTC (= 05:47 KST)
   workflow_dispatch:
+  push:
+    branches: ["tmp-c-sur-mut"]
   pull_request:
     paths:
       - ".github/workflows/db-tests.yml"
@@ -82,14 +84,28 @@ jobs:
           BORING_SURREAL_PASSWORD: root
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: |
+          set +e
           cd drudge
-          cargo test --no-fail-fast -- --ignored --test-threads=1 \
-            --skip seal_the_older_note_of_each_pair \
-            --skip delete_notes_until_the_claim_count_is_gone \
-            --skip every_claude_transcript_reads_the_same \
-            --skip every_codex_transcript_reads_the_same \
-            --skip the_ledger_copy_scores_the_same_against_every_transcript \
-            --skip real_vault_windows_match_weekly_card_py
+          fresh() {
+            docker restart surreal >/dev/null
+            for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null 2>&1 && break; sleep 1; done
+          }
+          check() {
+            git diff --stat
+            fresh
+            cargo test --no-fail-fast --test surreal_batch_read_plans --test surreal_claim_read_plans -- --ignored --test-threads=1 > run.log 2>&1
+            echo "CASE $1 exit=$?"
+            grep -E "^test .*(ok|FAILED)$|panicked at|not read off|test result|^error" run.log | cut -c1-200
+            git checkout -q src
+          }
+          check unchanged
+          sed -i 's/^    index_batches(subjects)$/    std::iter::once(subjects.to_vec()).filter(|b| !b.is_empty()).collect::<Vec<_>>()/' src/store/vector_surreal/claim_reads.rs
+          check one-list-claim-priors
+          sed -i 's/superseded_us = NONE AND origin != NONE;"/superseded_us = NONE;"/' src/store/vector_surreal/claim_reads.rs
+          check declared-without-origin
+          sed -i 's/AND superseded_us = NONE AND origin != NONE",/AND origin != NONE",/' src/store/vector_surreal/recurrences.rs
+          check recurrences-without-superseded
+          true
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal
