@@ -156,5 +156,13 @@ else
 $out"
 fi
 
+q "INSERT INTO document VALUES (99, 'only in boring_prev')" boring_prev
+in_pg psql -U boring -d postgres -v ON_ERROR_STOP=1 -q -1 -c 'ALTER DATABASE boring RENAME TO boring_bad' -c 'ALTER DATABASE boring_prev RENAME TO boring'
+if [ "$(rows)" = 42 ] && [ "$(rows boring_bad)" = 41 ]; then
+    pass "the printed way back returns the database from before"
+else
+    fail "way back: documents=$(rows) set aside=$(rows boring_bad) databases='$(databases)'"
+fi
+
 [ "$fails" -eq 0 ] || { echo "restore-db live check: $fails failed."; exit 1; }
 echo "restore-db live check passed."
