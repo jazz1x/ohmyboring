@@ -316,10 +316,10 @@ fn missing_text(title: &str, body: &str) -> Vec<String> {
 
 fn missing_claims(claims: &[&serde_json::Map<String, Value>], rule: &Rule) -> Vec<String> {
     let mut missing = Vec::new();
-    if claims.len() < rule.min_claims {
+    let kinds: Vec<String> = claims.iter().map(|c| kind_of(c)).collect();
+    if kinds.iter().filter(|k| *k != "term").count() < rule.min_claims {
         missing.push(format!("claims:min:{}", rule.min_claims));
     }
-    let kinds: Vec<String> = claims.iter().map(|c| kind_of(c)).collect();
     for kind in rule.claim_kinds {
         if !kinds.iter().any(|k| k == kind) {
             missing.push(format!("claim-kind:{kind}"));
@@ -520,6 +520,24 @@ pub fn evidence_tokens(text: &str) -> Result<Vec<String>, Crash> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_term_does_not_count_toward_the_minimum_claims() {
+        let note = serde_json::json!({
+            "title": "standard note",
+            "body": "## Problem\nx\n## Decision\ny\n## Result\nz",
+            "claims": [
+                {"subject": "x", "predicate": "y", "value": "z", "kind": "decision"},
+                {"subject": "w", "predicate": "meaning", "value": "the meaning", "kind": "term"},
+            ],
+        });
+        let report = verify_note_resolution(&note, "", Some("standard"), 1).unwrap();
+        assert!(
+            report.missing.contains(&"claims:min:2".to_owned()),
+            "missing was {:?}",
+            report.missing
+        );
+    }
 
     #[test]
     fn the_token_pattern_compiles() {

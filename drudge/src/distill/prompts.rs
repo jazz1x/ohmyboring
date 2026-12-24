@@ -129,11 +129,18 @@ singular, never plural; no incident, PR, cycle or date number in the name (not c
 no broad one-word name (not devops, blocked, automation) — name the specific idea; \
 reuse an established concept name before coining a new one. [] if none.\n",
     "- claims: 3-5 durable facts/decisions/risks/next-steps as (subject, predicate, value, kind, confidence). [] only if none exist.\n",
-    "  kind: one of fact, decision, assumption, risk, blocked, goal, next.\n",
+    "  kind: one of fact, decision, assumption, risk, blocked, goal, next, term.\n",
     "  confidence: one of certain, likely, assumption, outdated.\n",
     "  Extract concrete decisions, status changes, version selections, open risks, and any explicit next action still pending.\n",
     "  Use kind='next' for concrete follow-up actions left undone at session end. Use kind='blocked' only when an active obstacle prevents progress.\n",
     "  Prefer project-scoped subjects.\n",
+    "  Use kind='term' ONLY for (a) a word whose meaning the owner ([user]) fixed in this session, or\n",
+    "  (b) a word only this team uses (an in-house nickname, product name or abbreviation) whose meaning\n",
+    "  the session states. Never a term: general technical vocabulary, a preference, a to-do, a question,\n",
+    "  a repository name or a version. A term claim has subject = the word itself (not the project),\n",
+    "  predicate = \"meaning\", value = the meaning as a full sentence, quoting the owner's words when the\n",
+    "  owner defined it. Most sessions have no term: zero is the normal answer. Term claims are extra:\n",
+    "  they do not count toward the 3-5 above or the minimum claims.\n",
     "  The value must READ AS A STATEMENT that stands on its own months later, not as a tag:\n",
     "  it says what was chosen, what broke, or what is left to do, and enough of why that the\n",
     "  next reader does not have to open the note. A value under ~25 characters is almost\n",
@@ -154,8 +161,13 @@ reuse an established concept name before coining a new one. [] if none.\n",
     "\n",
     r#"  {"subject":"omb","predicate":"register-endpoint","value":"add /next_actions so the card stops synthesising its own next steps","kind":"next","confidence":"certain"}"#,
     "\n",
+    r#"  {"subject":"night-train","predicate":"meaning","value":"the in-house nickname for the 2 a.m. settlement batch, in the owner's words: \"night-train means the 2 a.m. run\"","kind":"term","confidence":"certain"}"#,
+    "\n",
     "  Counter-examples, all rejected: value \"removed\", value \"completed\", value \"PASS\",\n",
     "  predicate \"incident\", predicate \"status\".\n",
+    "  Before answering, check the transcript once for a sentence that says what a nickname, product name,\n",
+    "  abbreviation or owner-coined word means. If there is one, you MUST add a kind='term' claim for that\n",
+    "  word, in addition to the other claims about it. If there is none, add no term claim.\n",
     "- Pure chit-chat with no real work → output only: {\"skip\": true}\n\n",
     "=== SESSION TRANSCRIPT ===\n",
 );
@@ -310,6 +322,21 @@ Example of the shape (a different note):
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_draft_prompt_asks_for_terms_and_bounds_what_a_term_is() {
+        let p = build_prompt("T", "personal", "repo", "ko", "evidence");
+        for wanted in [
+            "kind: one of fact, decision, assumption, risk, blocked, goal, next, term.",
+            "Use kind='term' ONLY for",
+            "Never a term: general technical vocabulary, a preference",
+            "predicate = \"meaning\"",
+            "do not count toward the 3-5",
+            "you MUST add a kind='term' claim",
+        ] {
+            assert!(p.contains(wanted), "missing {wanted:?}");
+        }
+    }
 
     #[test]
     fn the_draft_prompt_names_the_language_and_ends_with_the_transcript() {

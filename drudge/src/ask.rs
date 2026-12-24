@@ -1020,9 +1020,18 @@ pub async fn context_card(
     let facts = store
         .recent_claims(k, project, Some(&["fact".to_owned()]), exclude_origins)
         .await?;
-    let glossary = store
-        .recent_claims(k, project, Some(&["term".to_owned()]), exclude_origins)
+    let terms = ["term".to_owned()];
+    let mut glossary = store
+        .recent_claims(k, project, Some(&terms), exclude_origins)
         .await?;
+    let room = k - i64::try_from(glossary.len()).unwrap_or(k);
+    if room > 0 && project.is_some_and(|p| !p.is_empty()) {
+        glossary.extend(
+            store
+                .recent_claims(room, Some(""), Some(&terms), exclude_origins)
+                .await?,
+        );
+    }
 
     Ok(ContextCard {
         decisions: decisions.iter().map(ContextItem::from).collect(),

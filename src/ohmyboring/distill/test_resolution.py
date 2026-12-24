@@ -307,6 +307,20 @@ class ResolutionQualityTests(unittest.TestCase):
         self.assertFalse(report.ok)
         self.assertIn("claim-kind-invalid:verdict", report.missing)
 
+    def test_a_term_does_not_count_toward_the_minimum_claims(self):
+        note = {
+            "title": "standard note",
+            "body": "## Problem\nx\n## Decision\ny\n## Result\nz",
+            "claims": [
+                claim("x", "y", "z", "decision"),
+                claim("w", "meaning", "the meaning", "term"),
+            ],
+        }
+
+        report = verify_note_resolution(note, "", "standard")
+
+        self.assertIn("claims:min:2", report.missing)
+
     def test_headings_with_no_content_are_caught_not_passed(self):
         # TASK C1 repro: every required heading present, none has any prose beneath it. This
         # used to report ok=True (section substring-matched the bare heading text) and then died

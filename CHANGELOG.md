@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **자동 정리가 용어도 뽑고, 프로젝트 없는 공통 용어가 모든 프로젝트의 세션 카드에 보인다 (C-TERM-EXTRACT1)** — 오너 승인 2026-12-24. kind=term 인 현재 claim 이 93개(그중 12월 4개)뿐이었고, 원인은 증류 프롬프트의 kind 목록에 term 이 없던 것이다. 프롬프트(Rust·Python 같은 바이트)는 이 세션에서 오너가 뜻을 정한 말과 우리만 쓰는 말만 term 으로 뽑게 하고(subject=그 말, predicate=`meaning`), term 은 3-5개와 최소 claim 수에 세지 않는다. `context_card` 의 용어 칸은 그 프로젝트 용어를 먼저 놓고 남는 자리를 프로젝트 없는 용어로 채운다(pg·Surreal 같은 읽기). 다른 칸과 상한은 그대로다.
+
 - **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
 
 - **SurrealDB 에서 pgvector 로 돌아올 때 SurrealDB 에만 적힌 기록을 되가져오는 `drudge carry-back` 을 더했다 (C-SUR-CARRYBACK1)** — 기본은 종류별로 세기만 하는 미리 보기이고 `--apply` 가 한 트랜잭션으로 쓴다. 판정·사용·건넴·gap·supersedes 간선과 그 노드, 주제 별칭, claim 의 봉인 상태를 옮기고, 이름 합치기가 지운 claim 은 pg 에서도 지운다. pg 가 이미 다시 쓰였으면 거절한다(`--over-pg-writes` 는 다시 쓴 행과, pg 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 뺀다).

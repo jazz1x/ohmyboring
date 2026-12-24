@@ -109,22 +109,22 @@ EXPECTED = {
     "headers/en": "faef76c80a57a1578f4c92e1c7f660eb923cacb681af435643a1e579cb22cd93",
     "headers/ja": "02e3b14f14a77b7a03003c6d4e3fe22dbdfdbbe8f60754a183df2c1a8afc431b",
     "headers/ko": "90bc13be96210b7d043e0228a7ad4830ecc628101073eeb133606e080cef6b13",
-    "prompt/auto/compact": "3469f4543dd933e4423f44b808a19b7689c5aa7e9ea5eca813d73dd995f06e5a",
-    "prompt/auto/evidence": "6bc287c01b6c62f720824f2b0863ea8f2f6cc251ec6a532b603e27f146c7300a",
-    "prompt/auto/forensic": "50852cc85d7017ba2314e9bb6e11751ae3f2492c6fb68d8b57e1ac10b4e1f2a9",
-    "prompt/auto/standard": "bd780e50c0ffb3bbad46f2cdd98a54e5a9f50a169080fd3b442053a00f16f250",
-    "prompt/en/compact": "40a75c8707ce14177ce9c35baa01585043140a61e7ba238ec158e9bc2eafa18e",
-    "prompt/en/evidence": "469c49eb399472334fe7a1883ed465fbdca5988c03dfe8c63551c4abad89457f",
-    "prompt/en/forensic": "9426c96df6b6f84f8d12be83a710272eb7d2f79eb98c0dfecd43f0469dd511bf",
-    "prompt/en/standard": "bc30d90579de67b1852272716531d51839cde4595dd9cbc759cd03e67e69d948",
-    "prompt/ja/compact": "5438c88871b035800f797006997fa81422212836e3e68fa8c0c02b169af5a040",
-    "prompt/ja/evidence": "1052a5fc056b586da8b2fca3cc4b09e7e095f3b324021b6d655149d37ac98488",
-    "prompt/ja/forensic": "171f646c934ef84d9483705047974369e86af9dca35f607055673ffd4709aee4",
-    "prompt/ja/standard": "486c85841d031f27f15627f47e2489e77886b800e1d3ba0d4afbbc41de5c9c44",
-    "prompt/ko/compact": "8f2c63db4f58805f8a1b65f7a4cc5eb12add36b0041bdaeced03ae90b732d029",
-    "prompt/ko/evidence": "94e84cdfc7c61116c99b2f909964b2a8c6fb42b6d6c90ba05883e755afb62179",
-    "prompt/ko/forensic": "612631076baea63331b4254d5f39a2304c37f81b1130f3a0e1346ea47b3cb923",
-    "prompt/ko/standard": "247965bd27d4e2b89097dcb2383dec18a3a1093c94c43bd99c7c8e07cd131a10",
+    "prompt/auto/compact": "cc21ded7164987f0cfed708780bcfada740cda24a86c7ea4c304fd9df0167c9c",
+    "prompt/auto/evidence": "412c4d19e27cc08856a453d60036e4fa5f52fce3a7223a4731d9d9cc9a89a64f",
+    "prompt/auto/forensic": "22364be6c030046702f0bdb9fb248bfa18780029e93b51cb457ce84099a4cc83",
+    "prompt/auto/standard": "9301cfe9e79cbba7dc264b98714ebd33d63da3d9fc08d1193f582b223e8a096d",
+    "prompt/en/compact": "c1d7c61f4d68d22157572d166d431317eed033e5e27d7dcdd64598a295e41158",
+    "prompt/en/evidence": "b415b823c1e4399f6d39f8944bc9795cc815f08d93dbb0c67681f4ae2b1db752",
+    "prompt/en/forensic": "3b388415e6ed04ed0610774343052c5dd319e6c51ca1d74df7c3ced97e51f8f5",
+    "prompt/en/standard": "616d4f2a4170a8f3610885330cf4c9338f1c4a0ddcb61d3e204e89497096eaa1",
+    "prompt/ja/compact": "ccd66be1fdeb26591742abd2c2a4a3422ed233089ad4cd29225f774f23475a7b",
+    "prompt/ja/evidence": "a5e80c9d06ed1305884efe1730a5e0c1868918d6ed12f4d089edbf8ac44654b5",
+    "prompt/ja/forensic": "b9c55c6aba8de3e348865b11d60193afcc8bea74911fc16927ea1e0bf8687778",
+    "prompt/ja/standard": "e5a199bb491664a2dc72699bee376eb0795b34cd16c4de0c2dc1779363edbfc2",
+    "prompt/ko/compact": "8289f47fd2c6d63d550e051f578aef2b7536de2b237cfccfc9b4c27ac6f65875",
+    "prompt/ko/evidence": "c4fb0294440d099343ca1197b2c5037d56789b6dde84fb5e49f37b9bfa948b70",
+    "prompt/ko/forensic": "e43a48b1c7c91999f3c2128c5a57c66787e693d57dacf369d8b820373db209d7",
+    "prompt/ko/standard": "4c4dd0babbb33e5576146dd40ba32af3e27eba8c032589aefa5819312bd745c0",
     "polish": "9e1f514664d17dd1b4e6a6647ede991d8d580cdbda63766f2e6f0a5f04adb603",
     "polish-retry": "480ec59267cacde788a244728802cd4bcc6a9f395615844d76fe3ea5293609e6",
     "repair/auto/compact": "55f1626f3f1d9439cef9067ebf1e76ba3a1383fbfeb3a74e93dcb91b13ca738c",
@@ -172,6 +172,15 @@ class BuildPromptTests(unittest.TestCase):
         no_repo = build_prompt("t", "personal", "")
         self.assertNotIn("repo='", no_repo)
         self.assertIn("origin='personal'", no_repo)
+
+    def test_the_prompt_asks_for_terms_and_bounds_what_a_term_is(self):
+        prompt = build_prompt("t", "personal", "")
+        self.assertIn("kind: one of fact, decision, assumption, risk, blocked, goal, next, term.", prompt)
+        self.assertIn("Use kind='term' ONLY for", prompt)
+        self.assertIn("Never a term: general technical vocabulary, a preference", prompt)
+        self.assertIn('predicate = "meaning"', prompt)
+        self.assertIn("do not count toward the 3-5", prompt)
+        self.assertIn("you MUST add a kind='term' claim", prompt)
 
     def test_skip_contract_present(self):
         # The prompt must teach the {"skip": true} escape hatch that distill_and_remember honors.

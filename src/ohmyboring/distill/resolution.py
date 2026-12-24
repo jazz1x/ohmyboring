@@ -174,7 +174,8 @@ def _missing_text(title: str, body: str) -> list[str]:
 
 def _missing_claims(claims: list[dict[str, Any]], rule: dict[str, Any]) -> list[str]:
     missing: list[str] = []
-    if len(claims) < int(rule["min_claims"]):
+    counted = [c for c in claims if str(c.get("kind") or "fact").strip().lower() != "term"]
+    if len(counted) < int(rule["min_claims"]):
         missing.append(f"claims:min:{rule['min_claims']}")
     kinds = {str(c.get("kind") or "fact").strip().lower() for c in claims}
     missing += [f"claim-kind:{kind}" for kind in rule["claim_kinds"] if kind not in kinds]
