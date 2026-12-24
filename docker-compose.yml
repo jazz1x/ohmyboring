@@ -15,6 +15,7 @@ services:
     profiles: ["vector"]
     image: pgvector/pgvector:pg16
     container_name: boring-postgres
+    init: true
     restart: unless-stopped
     # Docker gives a container 64 MB of /dev/shm, and `REINDEX CONCURRENTLY claim` wants more:
     # the parallel build of the HNSW index over the claim embeddings asked for 61 MB in one
