@@ -234,6 +234,84 @@ impl Rig {
     }
 }
 
+/// `drudge serve` until it listens (`ok`) or exits, whichever comes first.
+fn start_engine(rig: &Rig) -> Said {
+    let log = std::env::temp_dir().join(format!("{}.serve.log", rig.name));
+    let err = std::fs::File::create(&log).unwrap();
+    let mut child = rig
+        .command(&env("BORING_TEST_SURREAL_URL"), &["serve"])
+        .env("BORING_HTTP_ADDR", "127.0.0.1:0")
+        .env("BORING_BRIEF_HOUR", "99")
+        .env("BORING_SYNC_DISABLED", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err))
+        .spawn()
+        .expect("spawn serve");
+    let mut ok = false;
+    for _ in 0..1200 {
+        ok = std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("[serve] listening on");
+        if ok || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    println!("--- drudge serve listening={ok}\n{text}");
+    Said { ok, text }
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn the_engine_does_not_start_on_a_store_never_filled_or_half_filled() {
+    let rig = Rig::new("unfilled").await;
+    let never = start_engine(&rig);
+    assert!(
+        !never.ok && never.text.contains("vector-fill"),
+        "never filled: {}",
+        never.text
+    );
+    rig.die_halfway().await;
+    let half = start_engine(&rig);
+    assert!(
+        !half.ok && half.text.contains("vector-fill"),
+        "half filled: {}",
+        half.text
+    );
+    rig.passes(&["vector-fill"]);
+    let filled = start_engine(&rig);
+    assert!(filled.ok, "control: {}", filled.text);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_new_install_with_nothing_to_copy_starts_and_starts_again() {
+    let rig = Rig::new("fresh").await;
+    rig.pg
+        .batch_execute(
+            "DELETE FROM claim; DELETE FROM document; DELETE FROM edge; DELETE FROM node;",
+        )
+        .await
+        .unwrap();
+    let first = start_engine(&rig);
+    assert!(first.ok, "{}", first.text);
+    rig.engine_writes_note("/w/new.md").await;
+    let again = start_engine(&rig);
+    assert!(again.ok, "after the engine wrote: {}", again.text);
+    let state = rig
+        .surreal
+        .run("SELECT VALUE state FROM vector_meta:fill;")
+        .await
+        .unwrap();
+    assert_eq!(state[0][0], "done", "the store says it is complete");
+    rig.done().await;
+}
+
 /// The data loss: a note written only into Surreal after the cutover, then `vector-fill`.
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
