@@ -364,7 +364,7 @@ impl SurrealClient {
                     .await
                     .context("look for notes in pgvector")?
                     .get(0);
-                if !has_notes && !self.wipe_loss(store).await?.blocks() {
+                if !has_notes {
                     return self.fill_with(store, Wipe::Unwritten).await.map(drop);
                 }
                 "없음"

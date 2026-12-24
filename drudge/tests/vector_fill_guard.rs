@@ -236,10 +236,14 @@ impl Rig {
 
 /// `drudge serve` until it listens (`ok`) or exits, whichever comes first.
 fn start_engine(rig: &Rig) -> Said {
+    start_engine_at(rig, &env("BORING_TEST_SURREAL_URL"))
+}
+
+fn start_engine_at(rig: &Rig, url: &str) -> Said {
     let log = std::env::temp_dir().join(format!("{}.serve.log", rig.name));
     let err = std::fs::File::create(&log).unwrap();
     let mut child = rig
-        .command(&env("BORING_TEST_SURREAL_URL"), &["serve"])
+        .command(url, &["serve"])
         .env("BORING_HTTP_ADDR", "127.0.0.1:0")
         .env("BORING_BRIEF_HOUR", "99")
         .env("BORING_SYNC_DISABLED", "1")
@@ -309,6 +313,131 @@ async fn a_new_install_with_nothing_to_copy_starts_and_starts_again() {
         .await
         .unwrap();
     assert_eq!(state[0][0], "done", "the store says it is complete");
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_store_holding_rows_pg_lacks_is_not_filled_over_at_startup() {
+    let rig = Rig::new("lastcopy").await;
+    rig.passes(&["vector-fill"]);
+    rig.pg
+        .batch_execute(
+            "DELETE FROM claim; DELETE FROM document; DELETE FROM edge; DELETE FROM node;",
+        )
+        .await
+        .unwrap();
+    rig.surreal.run("DELETE vector_meta:fill;").await.unwrap();
+
+    let said = start_engine(&rig);
+
+    assert_eq!(
+        rig.paths().await,
+        ["/w/a.md", "/w/b.md"],
+        "the start emptied the only copy"
+    );
+    assert!(!said.ok && said.text.contains("채움 표시"), "{}", said.text);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn sync_does_not_write_a_store_never_filled() {
+    let rig = Rig::new("nosync").await;
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::create_dir(vault.path().join("wiki")).unwrap();
+    let sync = || {
+        let out = rig
+            .command(&env("BORING_TEST_SURREAL_URL"), &["sync"])
+            .env("BORING_VAULT_DIR", vault.path())
+            .output()
+            .expect("run sync");
+        Said {
+            ok: out.status.success(),
+            text: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+
+    let never = sync();
+    assert!(
+        !never.ok && never.text.contains("채움 표시"),
+        "never filled: {}",
+        never.text
+    );
+    rig.passes(&["vector-fill"]);
+    let filled = sync();
+    assert!(filled.ok, "control: {}", filled.text);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn an_unreachable_surreal_is_named_as_the_startup_check() {
+    let rig = Rig::new("unreachable").await;
+    let said = start_engine_at(&rig, "http://127.0.0.1:1");
+    assert!(
+        !said.ok && said.text.contains("시작 검사") && said.text.contains("boring-surreal"),
+        "{}",
+        said.text
+    );
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_fill_that_does_not_match_pg_does_not_open_the_store() {
+    let rig = Rig::new("differs").await;
+    let mut fill = rig
+        .command(&env("BORING_TEST_SURREAL_URL"), &["vector-fill"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let started = "SELECT VALUE state FROM vector_meta:fill;";
+    while !matches!(rig.surreal.run(started).await, Ok(v) if v[0][0] == "running") {
+        assert!(fill.try_wait().unwrap().is_none(), "ended before the copy");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.pg
+        .batch_execute("BEGIN; LOCK TABLE claim IN ACCESS EXCLUSIVE MODE;")
+        .await
+        .unwrap();
+    let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'claim'::regclass
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    while rig
+        .pg
+        .query_one(waiting, &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(
+            fill.try_wait().unwrap().is_none(),
+            "the fill ended before the claims: nothing was tested"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.surreal
+        .run("DELETE type::record('document', '/w/a.md');")
+        .await
+        .expect("lose a copied row");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+    let out = fill.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && text.contains("DIFFERENT"),
+        "{text}"
+    );
+
+    let state = rig.surreal.run(started).await.unwrap();
+    assert_eq!(state[0][0], "running", "a mismatched copy is not complete");
+    let said = start_engine(&rig);
+    assert!(!said.ok, "{}", said.text);
     rig.done().await;
 }
 

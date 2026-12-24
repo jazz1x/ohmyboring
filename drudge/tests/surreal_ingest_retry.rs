@@ -168,3 +168,52 @@ async fn surreal_ingests_a_note_again_after_its_claim_step_failed() {
         .with_vector_route(VectorRoute::Surreal(client.clone()));
     scenario(&routed, &Held::Surreal(client)).await;
 }
+
+async fn changed_chunks(client: &SurrealClient) -> u64 {
+    let out = client
+        .run("SELECT VALUE dirty FROM vector_meta:chunk;")
+        .await
+        .expect("dirty");
+    out[0][0].as_u64().expect("a count")
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn surreal_a_note_that_keeps_failing_does_not_rewrite_its_chunks() {
+    let dsn = env("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let ns = format!("safe2dirty_{}", nanos());
+    let config: SurrealConfig = serde_json::from_value(json!({
+        "url": env("BORING_TEST_SURREAL_URL"), "namespace": ns, "database": ns,
+    }))
+    .unwrap();
+    let client = SurrealClient::new(config.settings(&|n| std::env::var(n).ok()).unwrap()).unwrap();
+    client.fill_from(&pg).await.expect("lay the tables down");
+    let routed = Store::open(&dsn, DIM)
+        .await
+        .unwrap()
+        .with_vector_route(VectorRoute::Surreal(client.clone()));
+    let dir = tempfile::tempdir().expect("vault dir");
+    let token = format!("safe2stuck{}", nanos());
+    let path = dir.path().join(format!("{token}.md"));
+    fs::write(&path, note(&token)).expect("write");
+    let dirs = [dir.path().to_string_lossy().into_owned()];
+
+    assert_eq!(sync(&routed, &dirs, Some(&token)).await.failed, 1);
+    let first = changed_chunks(&client).await;
+    assert_eq!(sync(&routed, &dirs, Some(&token)).await.failed, 1);
+    let again = changed_chunks(&client).await;
+    fs::write(&path, note(&token).replace("the body", "another body")).expect("edit");
+    assert_eq!(sync(&routed, &dirs, Some(&token)).await.failed, 1);
+    let edited = changed_chunks(&client).await;
+    routed
+        .delete_document(&path.to_string_lossy())
+        .await
+        .expect("cleanup");
+
+    assert_eq!(again, first, "the same chunk was written again");
+    assert!(
+        edited > again,
+        "control: an edited body is written: {edited}"
+    );
+}

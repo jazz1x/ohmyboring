@@ -1114,7 +1114,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    if matches!(cmd, Cmd::Serve | Cmd::Sync)
+    if matches!(cmd, Cmd::Serve)
         && let Some(store) = &store
         && let Some(client) = store.surreal_client()
     {
