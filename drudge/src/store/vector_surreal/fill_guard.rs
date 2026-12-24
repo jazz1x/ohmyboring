@@ -367,6 +367,10 @@ impl SurrealClient {
                 }
             }
         }
+        let merges = self.name_merges_only_here(&db).await?;
+        if merges > 0 {
+            only_surreal.push(("subject_alias", merges));
+        }
         Ok(WipeLoss {
             marks: self.engine_marks().await?,
             only_surreal,

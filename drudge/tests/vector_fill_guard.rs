@@ -1445,3 +1445,134 @@ async fn vector_check_after_the_cutover_judges_surreal_by_itself() {
     assert!(!empty.ok && empty.text.contains("못 잼"), "{}", empty.text);
     rig.done().await;
 }
+
+struct FlatEmbed;
+
+impl drudge::ingest::Embed for FlatEmbed {
+    fn embed(&self, _: &str) -> impl std::future::Future<Output = anyhow::Result<Vec<f32>>> + Send {
+        std::future::ready(Ok(EMB.to_vec()))
+    }
+}
+
+async fn merge_name(rig: &Rig, group_key: &str, representative: &str) {
+    rig.pg
+        .execute(
+            "INSERT INTO claim_subject_alias (group_key, representative) VALUES ($1, $2)",
+            &[&group_key, &representative],
+        )
+        .await
+        .expect("merge");
+}
+
+async fn merged_names(rig: &Rig) -> Vec<String> {
+    let out = rig
+        .surreal
+        .run("SELECT VALUE string::concat(group_key, '=', representative) FROM subject_alias;")
+        .await
+        .expect("aliases");
+    let mut names: Vec<String> = serde_json::from_value(out[0].clone()).unwrap();
+    names.sort();
+    names
+}
+
+/// A name merge approved before the cutover still holds for a note read after it.
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn vector_fill_carries_a_name_merge_into_the_next_ingest() {
+    let rig = Rig::new("alias").await;
+    merge_name(&rig, "claude-md", "claude.md").await;
+    rig.passes(&["vector-fill"]);
+
+    let vault = tempfile::tempdir().unwrap();
+    let path = vault.path().join("late.md");
+    let claim = |subject: &str| {
+        format!(
+            "  - subject: {subject}\n    predicate: axis\n    value: v\n    kind: fact\n    confidence: certain\n"
+        )
+    };
+    std::fs::write(
+        &path,
+        format!(
+            "---\norigin: personal\nproject: guard\nkind: note\nclaims:\n{}{}---\n\nread after the cutover\n",
+            claim("claude md"),
+            claim("other one"),
+        ),
+    )
+    .unwrap();
+    let stats = drudge::ingest::run_with::<
+        drudge::ingest::DefaultChunker,
+        drudge::ingest::FrontmatterGraphExtractor,
+        _,
+    >(
+        &rig.routed().await,
+        &FlatEmbed,
+        &drudge::config::BoringConfig::default(),
+        &[vault.path().to_string_lossy().into_owned()],
+    )
+    .await
+    .expect("sync");
+    assert_eq!(stats.failed, 0);
+
+    let out = rig
+        .surreal
+        .run(&format!(
+            "SELECT VALUE subject FROM claim_row WHERE source_path = '{}';",
+            path.display()
+        ))
+        .await
+        .unwrap();
+    let mut subjects: Vec<String> = serde_json::from_value(out[0].clone()).unwrap();
+    subjects.sort();
+    assert_eq!(subjects, ["claude.md", "other-one"]);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn vector_check_compares_the_name_merges() {
+    let rig = Rig::new("aliascheck").await;
+    merge_name(&rig, "claude-md", "claude.md").await;
+    rig.passes(&["vector-fill"]);
+    rig.passes(&["vector-check"]);
+
+    for damage in [
+        "UPDATE subject_alias SET representative = 'claude-md';",
+        "DELETE subject_alias;",
+    ] {
+        rig.surreal.run(damage).await.expect(damage);
+        let said = rig.fails(&["vector-check"]);
+        assert!(
+            said.text.contains("subject_alias") && said.text.contains("DIFFERENT"),
+            "{damage}: {}",
+            said.text
+        );
+        rig.passes(&["vector-fill"]);
+        assert_eq!(
+            merged_names(&rig).await,
+            ["claude-md=claude.md"],
+            "{damage}"
+        );
+        rig.passes(&["vector-check"]);
+    }
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn vector_fill_refuses_a_name_merge_only_surreal_holds() {
+    let rig = Rig::new("aliasonly").await;
+    rig.passes(&["vector-fill"]);
+    rig.surreal
+        .run(
+            "UPSERT type::record('subject_alias', 'a-b') SET group_key = 'a-b', representative = 'a.b';",
+        )
+        .await
+        .expect("merge on surreal");
+
+    let said = rig.fails(&["vector-fill"]);
+    assert!(said.text.contains("subject_alias 1"), "{}", said.text);
+    assert_eq!(merged_names(&rig).await, ["a-b=a.b"]);
+    rig.passes(&["vector-fill", "--discard-surreal-writes"]);
+    assert!(merged_names(&rig).await.is_empty(), "the override");
+    rig.done().await;
+}
