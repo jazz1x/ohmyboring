@@ -371,17 +371,9 @@ impl SurrealClient {
         paths: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<(String, String)>> {
-        let hidden = texts(exclude_origins);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let srcs: Vec<String> = batch.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
-            let sql = format!(
-                "SELECT src, dst FROM edge
-                 WHERE kind = 'about' AND string::starts_with(dst, 'concept:') AND src IN {}
-                   AND {EXISTING_DOC} AND !({EXISTING_ORIGIN} IN {hidden});",
-                texts(&srcs)
-            );
+        for sql in about_pair_reads(paths, exclude_origins) {
             for e in first_statement(&sql, self.rows::<PairRow>(&sql).await?)? {
                 if let Some(path) = e.src.strip_prefix(DOC_PREFIX) {
                     let pair = (path.to_owned(), e.dst);
@@ -470,6 +462,22 @@ impl SurrealClient {
             .filter_map(|r| r.score.map(|s| (r.id, s)))
             .collect())
     }
+}
+
+pub(super) fn about_pair_reads(paths: &[String], exclude_origins: &[String]) -> Vec<String> {
+    let hidden = texts(exclude_origins);
+    paths
+        .chunks(IN_BATCH)
+        .map(|batch| {
+            let srcs: Vec<String> = batch.iter().map(|p| format!("{DOC_PREFIX}{p}")).collect();
+            format!(
+                "SELECT src, dst FROM edge
+                 WHERE kind = 'about' AND string::starts_with(dst, 'concept:') AND src IN {}
+                   AND {EXISTING_DOC} AND !({EXISTING_ORIGIN} IN {hidden});",
+                texts(&srcs)
+            )
+        })
+        .collect()
 }
 
 /// The record of an edge's source note — absent when the note is not in `document`.

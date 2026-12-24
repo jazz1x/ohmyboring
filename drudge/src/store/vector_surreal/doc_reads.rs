@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
+use super::claim_reads::author_reads;
 use super::projection_dirty::{changed_chunk_reads, changed_project_reads, edge_pair_reads};
 use super::reads::en_us_order;
 use super::recurrences::recurrence_reads;
@@ -26,6 +27,7 @@ use super::{
     records_by_cid, text, texts,
 };
 use crate::approved::EdgeRow;
+use crate::store::entity_reads::about_pair_reads;
 use crate::store::{
     Authorship, ConsumptionCounts, ContestedBy, GraphStats, Meta, RankFacts, RecentDoc,
     SemanticStats,
@@ -165,6 +167,30 @@ fn edge_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
         .collect()
 }
 
+fn doc_row_reads(paths: &[String]) -> Vec<String> {
+    paths
+        .chunks(IN_BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn content_reads(paths: &[String]) -> Vec<String> {
+    paths
+        .chunks(IN_BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
 impl SurrealClient {
     #[doc(hidden)]
     pub async fn explain_batched_reads(
@@ -179,6 +205,10 @@ impl SurrealClient {
             ("edge pairs by dst", edge_pair_reads("dst", values, "true")),
             ("changed projects", changed_project_reads(values)),
             ("recurrences", recurrence_reads(values)),
+            ("documents by path", doc_row_reads(values)),
+            ("chunk contents", content_reads(values)),
+            ("authors", author_reads(values)),
+            ("about pairs", about_pair_reads(values, &[])),
         ];
         let mut plans = Vec::new();
         for (what, reads) in named {
@@ -201,11 +231,7 @@ impl SurrealClient {
     /// The `document` rows of `paths`, keyed by path (a path with no row is absent).
     async fn docs_by_path(&self, paths: &[String]) -> Result<HashMap<String, DocRow>> {
         let mut found = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
-                texts(batch)
-            );
+        for sql in doc_row_reads(paths) {
             for d in self.doc_rows(&sql).await? {
                 found.insert(d.source_path.clone(), d);
             }
@@ -217,11 +243,7 @@ impl SurrealClient {
     /// a path with no chunk is absent.
     async fn contents(&self, paths: &[String]) -> Result<HashMap<String, String>> {
         let mut parts: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
-                texts(batch)
-            );
+        for sql in content_reads(paths) {
             for c in first_statement(&sql, self.rows::<ChunkText>(&sql).await?)? {
                 parts
                     .entry(c.source_path)

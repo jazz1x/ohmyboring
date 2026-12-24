@@ -34,6 +34,13 @@ use crate::store::{
 
 const DAY_US: i64 = 86_400_000_000;
 
+pub(super) fn author_reads(paths: &[String]) -> Vec<String> {
+    vec![format!(
+        "SELECT source_path, author FROM document WHERE source_path IN {};",
+        texts(paths)
+    )]
+}
+
 /// One `claim_row` of a register-shaped read: `register_select`'s columns plus the note it came from.
 #[derive(Deserialize)]
 struct NoteClaim {
@@ -341,15 +348,13 @@ impl SurrealClient {
     /// The author of each note, `unknown` for a note the copy does not hold (pg's `left join` +
     /// `coalesce`).
     async fn authors(&self, paths: &[String]) -> Result<HashMap<String, String>> {
-        let sql = format!(
-            "SELECT source_path, author FROM document WHERE source_path IN {};",
-            texts(paths)
-        );
-        let rows: Vec<Author> = first_statement(&sql, self.rows::<Author>(&sql).await?)?;
-        Ok(rows
-            .into_iter()
-            .map(|a| (a.source_path, a.author))
-            .collect())
+        let mut found = HashMap::new();
+        for sql in author_reads(paths) {
+            for a in first_statement(&sql, self.rows::<Author>(&sql).await?)? {
+                found.insert(a.source_path, a.author);
+            }
+        }
+        Ok(found)
     }
 
     /// `Store::claim_source_rows`: the current claims of one subject, newest first.
