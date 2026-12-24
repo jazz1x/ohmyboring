@@ -1323,11 +1323,9 @@ async fn claim_reads_past_the_index_batch_equal_pg() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rc-{n}");
     let paths: Vec<String> = (0..33)

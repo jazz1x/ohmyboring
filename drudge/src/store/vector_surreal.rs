@@ -2945,23 +2945,38 @@ impl SurrealClient {
     /// Returns `(written, deleted)`, always `(0, 0)`.
     pub async fn catch_up(&self, store: &Store) -> Result<(usize, usize)> {
         self.ensure_all_hnsw(store).await?;
-        self.ensure_claim_kind_index().await?;
+        self.ensure_field_index("claim_row", "claim_row_kind", "kind")
+            .await?;
+        if self
+            .table_names()
+            .await?
+            .iter()
+            .any(|t| t == "code_relation")
+        {
+            self.ensure_code_tables().await?;
+        }
         Ok((0, 0))
     }
 
-    async fn ensure_claim_kind_index(&self) -> Result<()> {
-        if self.settle("claim_row", "FIELDS kind").await? {
+    pub(super) async fn ensure_field_index(
+        &self,
+        table: &str,
+        index: &str,
+        fields: &str,
+    ) -> Result<()> {
+        if self.settle(table, &format!("FIELDS {fields}")).await? {
             return Ok(());
         }
+        let (q_table, q_index) = (quote_ident(table), quote_ident(index));
         self.define_when_reclaimed(
-            "claim_row",
-            "DEFINE INDEX IF NOT EXISTS claim_row_kind ON claim_row FIELDS kind CONCURRENTLY;",
+            table,
+            &format!(
+                "DEFINE INDEX IF NOT EXISTS {q_index} ON {q_table} FIELDS {fields} CONCURRENTLY;"
+            ),
         )
         .await
-        .context("claim_row 의 kind 인덱스 정의 실패")?;
-        self.await_ready(&quote_ident("claim_row_kind"), &quote_ident("claim_row"))
-            .await
-            .map(drop)
+        .with_context(|| format!("{table} 의 {index} 인덱스 정의 실패"))?;
+        self.await_ready(&q_index, &q_table).await.map(drop)
     }
 
     /// `ensure_hnsw` on every vector table; each table that had none is logged with the time the
@@ -3531,8 +3546,8 @@ mod neighbour_race {
         let ids: Vec<String> = (0..chunks).map(|i| format!("{path}#{i}")).collect();
         let embeddings: Vec<[f32; DIM]> = (0..chunks)
             .map(|i| {
-                let (row, column) = (f32::from(i / 16), f32::from(i % 16));
-                [1.0, off + 2e-3 * column, 2e-3 * row, 0.0]
+                let [x, y, z] = [i % 7, i / 7 % 7, i / 49].map(f32::from);
+                [1.0, off + 0.02 * x, 0.02 * y, 0.02 * z]
             })
             .collect();
         let chunks: Vec<NoteChunk<'_>> = ids

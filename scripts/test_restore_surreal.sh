@@ -18,7 +18,9 @@ cat > "$work/bin/docker" <<'STUB'
 echo "$*" >> "$STUB_LOG"
 case "$*" in
   inspect*) [ "${STUB_ENV:-}" != unreadable ] || exit 1; printf 'PATH=/bin\n%s\n' "${STUB_ENV:-}" ;;
-  *" sql "*) cat >/dev/null; echo '[{"tables": {}}]' ;;
+  ps\ *) [ "${STUB_ENGINE:-}" != unreadable ] || exit 1; printf '%s' "${STUB_ENGINE:-}" ;;
+  *" sql "*) cat >/dev/null; printf '[{"tables": {%s}}]\n' "${STUB_TABLES:-}" ;;
+  *" export "*) echo "-- dump" ;;
   *" import "*) dd bs=1048576 count=1 of="$STUB_LOG.received" 2>/dev/null; exit "${STUB_IMPORT_RC:-0}" ;;
 esac
 STUB
@@ -122,6 +124,56 @@ sed 's/ || refuse "dump does not end like a finished export.*$/ || true/' "$ROOT
 restore "" "$work/scripts/mutant.sh"
 { [ "$rc" = 0 ] && uploaded && pass "mutation: without the ending check a cut dump goes in"; } || fail "ending mutation survived — rc=$rc $out"
 mv "$work/whole" "$work/d.surql"
+for engine in 4f2a unreadable; do
+    STUB_ENGINE=$engine; export STUB_ENGINE
+    restore ""
+    { [ "$rc" = 1 ] && ! uploaded && pass "engine $engine: refused before the upload"; } || fail "engine $engine — rc=$rc $out"
+    unset STUB_ENGINE
+done
+STUB_TABLES='"note": ""'; export STUB_TABLES
+restore ""
+case "$rc:$out" in
+    "1:"*"already has tables"*"data/surrealdata"*) ! uploaded && pass "a filled target: refused, with the way to empty it" || fail "filled target: uploaded" ;;
+    *) fail "filled target — rc=$rc $out" ;;
+esac
+unset STUB_TABLES
+STUB_IMPORT_RC=1; export STUB_IMPORT_RC
+restore ""
+case "$rc:$out" in
+    "1:"*"half-filled"*"data/surrealdata"*) pass "a failed import names the way to empty the target" ;;
+    *) fail "failed import guide — rc=$rc $out" ;;
+esac
+unset STUB_IMPORT_RC
+
+backups="$work/backups"
+backup() { # [PAIR]; runs backup-surreal against the stubs
+    PATH="$work/bin:$PATH" STUB_LOG="$work/calls" BORING_BACKUP_DIR="$backups" PAIR="${1:-}" \
+        sh "$ROOT/scripts/backup-surreal.sh" >"$work/backup.out" 2>&1
+}
+count() { ls "$backups"/ohmyboring_*."$1" 2>/dev/null | wc -l | tr -d ' '; }
+mkdir "$backups"
+printf 'pg' > "$backups/ohmyboring_20200101_000000.dump"
+day=1
+while [ "$day" -le 7 ]; do
+    echo x > "$backups/ohmyboring_2021010${day}_000000.surql"
+    day=$((day + 1))
+done
+{ backup && [ -f "$backups/ohmyboring_20200101_000000.dump" ] && pass "eight unpaired Surreal dumps leave the pg dump"; } \
+    || fail "unpaired dumps pushed the pg dump out — $(cat "$work/backup.out")"
+{ [ "$(count surql)" = 7 ] && pass "unpaired Surreal dumps are still capped"; } || fail "unpaired kept: $(count surql)"
+grep -q "make backup-db" "$work/backup.out" && grep -q "PAIR=" "$work/backup.out" && pass "an unpaired backup says how to make a pair" \
+    || fail "no pairing guide — $(cat "$work/backup.out")"
+rm -f "$backups"/*
+day=1
+while [ "$day" -le 8 ]; do
+    printf 'pg' > "$backups/ohmyboring_2022010${day}_000000.dump"
+    echo x > "$backups/ohmyboring_2022010${day}_000000.surql"
+    day=$((day + 1))
+done
+{ backup "$backups/ohmyboring_20220108_000000.dump" && [ "$(count dump)" = 7 ] && [ "$(count surql)" = 7 ] \
+    && [ ! -e "$backups/ohmyboring_20220101_000000.surql" ] && pass "the oldest pair is pruned together"; } \
+    || fail "pair retention — dumps $(count dump), surql $(count surql)"
+
 used="$(du -sk "$work" | cut -f1)"
 { [ "$used" -lt 4096 ] && pass "the test keeps under 4 MiB on disk"; } || fail "the test left ${used} KiB on disk"
 

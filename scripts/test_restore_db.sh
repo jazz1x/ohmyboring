@@ -36,7 +36,21 @@ case "\$*" in
   *) exit 0 ;;
 esac
 STUB
-  chmod +x "$STUB_BIN/docker"
+  cat > "$STUB_BIN/uv" <<'STUB'
+#!/bin/sh
+[ "${STUB_BACKEND:-pgvector}" != unreadable ] || exit 1
+echo "${STUB_BACKEND:-pgvector}"
+STUB
+  chmod +x "$STUB_BIN/docker" "$STUB_BIN/uv"
+}
+
+engine_started() { grep -q "start boring-drudge" "$STUB_LOG"; }
+
+restored_on() { # backend
+  setup
+  printf 'realish' > "$WORK/ok.dump"
+  RC=0; FILE="$WORK/ok.dump" STUB_PGRESTORE_L_RC=0; STUB_BACKEND="$1"; export STUB_BACKEND; run "y"
+  unset STUB_BACKEND
 }
 
 teardown() { rm -rf "$WORK"; }
@@ -85,6 +99,20 @@ val_line=$(grep -n "pg_restore -l" "$STUB_LOG" | head -1 | cut -d: -f1)
 drop_line=$(grep -n "dropdb" "$STUB_LOG" | head -1 | cut -d: -f1)
 { [ "$RC" = 0 ] && [ -n "$val_line" ] && [ -n "$drop_line" ] && [ "$val_line" -lt "$drop_line" ]; }
 check "validation runs before dropdb on confirm" $?
+teardown
+
+restored_on pgvector
+{ [ "$RC" = 0 ] && engine_started; }; check "pgvector: the engine is started again" $?
+teardown
+
+restored_on surreal
+{ [ "$RC" = 0 ] && ! engine_started && grep -q "make restore-surreal" "$WORK/out" && grep -q "docker compose up -d boring-drudge" "$WORK/out"; }
+check "surreal: the engine stays stopped and the next steps are named" $?
+teardown
+
+restored_on unreadable
+{ [ "$RC" = 0 ] && ! engine_started && grep -q "docker compose up -d boring-drudge" "$WORK/out"; }
+check "unknown backend: the engine stays stopped" $?
 teardown
 
 echo

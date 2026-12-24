@@ -784,7 +784,8 @@ async fn vector_fill_keeps_an_owner_verdict_written_on_a_half_copy() {
         assert!(
             said.contains("채우기가 끝나지 않은")
                 && said.contains("docker compose stop boring-drudge")
-                && said.contains("make backup-surreal"),
+                && said.contains("make backup-db")
+                && said.contains("make backup-surreal PAIR="),
             "the way out is named in order: {said}"
         );
     }

@@ -699,7 +699,7 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         anyhow::ensure!(
             check.sound(),
             "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
-             백업(make backup-surreal)부터 뜨고 고칠 것"
+             백업(make backup-db 뒤 make backup-surreal PAIR=<그 .dump>)부터 뜨고 고칠 것"
         );
         anyhow::ensure!(
             faults.is_empty(),

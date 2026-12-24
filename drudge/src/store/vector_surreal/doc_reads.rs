@@ -19,6 +19,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
 use super::claim_reads::author_reads;
+use super::claim_reads::sealed_reads;
 use super::projection_dirty::{changed_chunk_reads, changed_project_reads, edge_pair_reads};
 use super::reads::en_us_order;
 use super::recurrences::recurrence_reads;
@@ -198,6 +199,7 @@ impl SurrealClient {
             ("edge pairs by dst", edge_pair_reads("dst", values, "true")),
             ("changed projects", changed_project_reads(values)),
             ("recurrences", recurrence_reads(values)),
+            ("claim priors", sealed_reads(values)),
             ("documents by path", doc_row_reads(values)),
             ("chunk contents", content_reads(values)),
             ("authors", author_reads(values)),

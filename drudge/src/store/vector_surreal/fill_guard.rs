@@ -77,7 +77,7 @@ pub(super) fn marked_tables() -> String {
 
 /// The one safe way out of a copy that died or was raced while the engine wrote on it. No command
 /// just lifts the `running` mark: rows of pg may be missing, and nothing says which.
-pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-surreal \
+pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-db 뒤 make backup-surreal PAIR=<그 .dump> \
      ③ carry-back 으로 미리 보고 carry-back --apply (Surreal 에만 있는 것을 pg 로) \
      ④ vector-fill --discard-surreal-writes ⑤ 엔진을 띄움. ③이 안 가져왔다고 센 것은 ②의 백업에만 남음";
 
@@ -150,11 +150,11 @@ impl WipeLoss {
             format!("엔진이 끝나지 않은 사본 위에 씀. {WAY_OUT}")
         } else if self.marks.any() {
             "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). pg 로 돌아가려면 carry-back. 그래도 버릴 때만: 엔진을 멈추고 \
-             make backup-surreal 로 떠 둔 뒤 vector-fill --discard-surreal-writes"
+             make backup-db 뒤 make backup-surreal PAIR=<그 .dump> 로 떠 두고 vector-fill --discard-surreal-writes"
                 .to_owned()
         } else {
             "엔진이 쓴 흔적은 없음: 위 행은 채운 뒤 pg 에서 지워졌을 수 있음. pg 가 지운 것이 맞으면 \
-             vector-fill --discard-surreal-writes, pg 가 잃은 것이면 Surreal 이 마지막 사본이니 make backup-surreal 부터"
+             vector-fill --discard-surreal-writes, pg 가 잃은 것이면 Surreal 이 마지막 사본이니 make backup-db 와 make backup-surreal PAIR=<그 .dump> 부터"
                 .to_owned()
         }
     }
