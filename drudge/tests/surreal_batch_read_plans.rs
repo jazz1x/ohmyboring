@@ -562,14 +562,20 @@ async fn recurrences_leave_out_sealed_claims() {
         .await
         .unwrap();
     }
+    let client = client_at("sealed_recurrences");
+    client.fill_from(&pg).await.expect("fill");
     db.execute(
         "UPDATE claim SET superseded_at = now() WHERE subject = 'sealed'",
         &[],
     )
     .await
     .unwrap();
-    let client = client_at("sealed_recurrences");
-    client.fill_from(&pg).await.expect("fill");
+    client
+        .run("UPDATE claim_row SET superseded_us = 1 WHERE subject = 'sealed';")
+        .await
+        .expect("seal the claim_row copy and leave the vector row");
+    let still = rows(&client, "SELECT cid FROM claim WHERE subject = 'sealed';").await;
+    assert_eq!(still.len(), 1, "the vector row is still there");
     let routed = Store::open(&dsn, DIM)
         .await
         .unwrap()
