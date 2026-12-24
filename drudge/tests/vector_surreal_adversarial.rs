@@ -67,7 +67,7 @@ async fn fixture(namespace: &str, hostile_project_doc: bool) -> Fixture {
 
     // Throwaway DB, tests run one at a time: start empty so earlier runs cannot crowd the
     // 40-candidate window.
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let nanos = SystemTime::now()

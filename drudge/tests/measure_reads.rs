@@ -38,11 +38,9 @@ async fn pg_client() -> tokio_postgres::Client {
 const DAY: i64 = 1_796_860_800;
 
 async fn seed(db: &tokio_postgres::Client) {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let day = |off: i64| format!("to_timestamp({})", DAY + off);
     for (path, off) in [("/vault/wiki/a.md", 0), ("/vault/wiki/b.md", 1)] {
         // `.5` makes the seconds round rather than truncate

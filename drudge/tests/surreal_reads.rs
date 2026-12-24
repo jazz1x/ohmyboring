@@ -78,7 +78,7 @@ fn same<T: std::fmt::Debug>(read: &str, pg: &[T], surreal: &[T]) {
 
 #[tokio::test]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
-async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
+async fn the_log_reads_on_surreal_see_what_was_just_written() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
@@ -154,11 +154,10 @@ async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
     };
     pg.set_anchor_check_watermark(&mark).await.unwrap();
 
-    client.copy_logs(&pg).await.expect("copy pass");
     let routed = Store::open(&dsn, DIM)
         .await
         .unwrap()
-        .with_vector_route(VectorRoute::Surreal(client));
+        .with_vector_route(VectorRoute::Surreal(client.clone()));
 
     let filters = |f: fn(&mut EventLogFilter<'static>)| {
         let mut e = EventLogFilter {
@@ -213,12 +212,10 @@ async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
         ),
     ];
     variants.push(("recent_events before_id", paged));
-    let mut expected_events = Vec::new();
     for (name, f) in &variants {
         let a = pg.recent_events(clone_filter(f)).await.unwrap();
         let b = routed.recent_events(clone_filter(f)).await.unwrap();
         same(name, &a, &b);
-        expected_events.push((name, a.len()));
     }
     same(
         "recent_queries",
@@ -245,21 +242,34 @@ async fn the_four_log_reads_answer_from_surreal_and_equal_pg() {
         &[routed.anchor_check_watermark().await.unwrap()],
     );
 
-    // Control: pg loses every row. A read that still asks pg now answers empty.
-    db.batch_execute(
-        "TRUNCATE event_log, recall_label, sync_state, query_log RESTART IDENTITY CASCADE;",
-    )
-    .await
-    .unwrap();
-    for ((name, f), (_, had)) in variants.iter().zip(&expected_events) {
-        let got = routed.recent_events(clone_filter(f)).await.unwrap();
-        assert_eq!(got.len(), *had, "{name} after pg was emptied");
-    }
-    assert_eq!(routed.recent_queries(10).await.unwrap().len(), 3);
-    assert_eq!(routed.recent_recall_labels(10).await.unwrap().len(), 6);
-    assert_eq!(routed.recall_label_stats().await.unwrap().2, 2);
-    assert!(routed.anchor_check_watermark().await.unwrap().is_some());
-    println!("Z2R log reads after pg was emptied: still answered from Surreal");
+    client.copy_logs(&pg).await.expect("copy pass");
+    routed
+        .log_event(&json!({"component": "card", "event": "posted", "status": "ok"}))
+        .await
+        .unwrap();
+    routed
+        .log_query("/ask", "fourth", &[], &[], "snippet", None)
+        .await
+        .unwrap();
+    routed
+        .record_recall_label(ids[0], 1, "human", "relevant", "m", "n")
+        .await
+        .unwrap();
+    let moved = AnchorCheckWatermark {
+        valid_from: mark.valid_from + Duration::from_secs(1),
+        ..mark
+    };
+    routed.set_anchor_check_watermark(&moved).await.unwrap();
+
+    let events = routed.recent_events(filters(|_| {})).await.unwrap();
+    assert_eq!(events.len(), 6, "the event written after the copy pass");
+    assert_eq!(routed.recent_queries(10).await.unwrap().len(), 4);
+    assert_eq!(routed.recent_recall_labels(10).await.unwrap().len(), 7);
+    let (judges, _, _) = routed.recall_label_stats().await.unwrap();
+    let human = judges.iter().find(|s| s.judge == "human").unwrap();
+    assert_eq!(human.relevant, 3);
+    let held = routed.anchor_check_watermark().await.unwrap().unwrap();
+    assert_eq!(held.valid_from, moved.valid_from);
 }
 
 fn clone_filter<'a>(f: &EventLogFilter<'a>) -> EventLogFilter<'a> {
@@ -831,11 +841,9 @@ async fn claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rb-{n}");
     let other = format!("z2rb-other-{n}");

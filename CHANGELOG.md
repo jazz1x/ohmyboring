@@ -11,6 +11,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **SurrealDB 에서 `compact` 가 끝난다 (C-SUR-COMPACT1)** — `supersedes` 간선마다 봉인을 돌려(사실 claim 이 있는 옛 노트 4,039개, 한 번에 수십 초) 끝까지 며칠이 걸렸다. 이제 한 번 읽어 바꿀 것이 있는 간선만 돌린다(열린 행, 어긋난 슬롯, 벡터 표에서 빠진 행). 실크기 사본에서 12,821개 중 1개, 전체 159초, 두 번째 실행은 59초에 변화 0. 폐기 노트를 찾는 질의는 32개씩 나눠 색인을 탄다.
 
+- **`backend=surreal` 에서 이벤트·질의·라벨 로그와 anchor 워터마크를 쓰는 곳(pg)에서 읽는다 (C-SUR-SAFE1)** — 읽기만 SurrealDB 사본을 봤고 사본은 sync 끝에만 갱신돼 최대 4시간 낡았다(카드 단추, 중복 게시 방지, 지출 상한이 이 값을 쓴다). 사본 만들기는 그대로 둔다.
+
+- **`backend=surreal` 에서 중간에 실패한 ingest 를 다음 sync 가 다시 한다 (C-SUR-SAFE2)** — document 와 새 sha 가 claim·간선보다 먼저 확정돼, 그 뒤에 실패하면 「변화 없음」으로 보고 넘어가 claim 과 간선이 영구히 빠졌다. 이제 sha 를 빈 값으로 쓰고 추출이 끝난 뒤 확정한다.
+
+- **`vector-fill` 이 이름 합치기 기록을 옮기고 `vector-check` 가 견준다 (C-SUR-SAFE3)** — pg 의 `claim_subject_alias` 가 SurrealDB 의 `subject_alias` 로 넘어가지 않아, 전환 뒤 읽는 노트에서 합친 주제가 옛 철자로 다시 갈라졌다. SurrealDB 에만 있는 합치기 기록은 `vector-fill` 이 거절한다.
+
+- **채운 적 없거나 채우다 만 SurrealDB 위에서는 엔진이 뜨지 않는다 (C-SUR-SAFE4)** — `backend=surreal` 의 `serve`·`sync` 는 `vector_meta:fill` 이 `done` 이 아니면 푸는 명령을 적고 끝난다. pg 에 노트가 하나도 없고 SurrealDB 에도 쓴 것이 없는 새 설치는 빈 채우기를 스스로 하고 뜬다(전에는 뜨기는 해도 표가 없어 노트 쓰기가 실패했다). SurrealDB 에 닿지 않아도 이제 뜨지 않는다.
+
 - **Surreal 증분 투영이 pg 가 표시하는 「뜻이 가까운」 노트를 빠짐없이 표시한다 (C-SUR-NEARREACH1)** — 바뀐 청크마다 HNSW 가 가장 가까운 약 2,020개만 돌려줘서, 그보다 가까운 청크가 많은 노트는 다음 전체 투영까지 새 노트와 이어지지 않았다. 이제 pg 처럼 모든 노트의 청크를 바뀐 청크 전부와 견준다(색인으로 후보를 고르지 않고, 경계값 동률은 1e-5 여유로 포함). 실크기 사본에서 빠진 노트 161/231·176/1,498 → 0/231·0/1,498·0/4,491. 바뀐 노트가 하나라도 있으면 전체 청크를 한 번 읽어, 작은 증분은 약 10초에서 약 20초로 느려진다.
 
 - **SurrealDB 의 claim 읽기가 표 전체를 훑지 않는다 (C-SUR-CLAIMREADS1)** — 규칙 주입, recall 의 노트별 claim, 결정·위험·다음 할 일 목록과 정체 목록이 `claim_row` 를 색인으로 읽는다. `kind` 색인을 더했고 이미 채운 저장소에는 다음 sync 가 만든다. 목록의 개수는 따로 세지 않고 한 번의 읽기에서 낸다. 답은 그대로이며 실크기 시간은 안 쟀다.
@@ -396,7 +404,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 - **문의 /approved 가 since_hours 경계를 지킨다** — 사이클 7 결함: `/approved?since_hours=99999999999999` 가 `timedelta(hours=…)` OverflowError 로 500 텍스트를 냈다. 이제 하한 1·상한 8760(24×365), 경계 밖(0·-1·1.5·99999999999999·8761)은 400 JSON — 판정은 `approved.check_since_hours` 순수 함수. `since_hours=0` 도 400: 빈 창의 빈 목록은 "승인된 것 없음"처럼 읽혀 저장소가 말한 사실이 아니기 때문.
 - **`make heal` restarts only the service that is looping** — a container reporting `Up` while its log tail is mostly failures is restarted on its own, instead of bouncing the whole stack (and the engine, and every hook that fires while it is down) to cure a Slack socket. The loop itself is hermes' Slack adapter reconnecting on a client session it already closed; that bug is upstream, this is the remedy at hand.
 - **doctor 의 아침 카드 확인이 hermes 작업 기록을 읽는다** — #427 이 아침 카드는 hermes 크론 `morning-card`(문 `POST /run/morning-card`) 가 돌리고 launchd 잡은 09-28 에 지워져 `/tmp/com.ohmyboring.morning-card.log` 는 영원히 안 쓰이는데, doctor (a2e) 가 그 로그만 봐 09-29 08:05 부터 매일 ✗ 「morning card did not run」 오보를 냈을 것이다(새벽 점검 #426 이 그대로 소유자 DM). 이제 `~/.hermes/cron/jobs.json` 에서 이름으로 `morning-card` 를 찾아(하드코딩 금지) 출력 디렉터리의 최신 파일(파일 이름이 시각 — 회전이라 파일 수는 신호가 아니다)로 가리고, 옛 규칙 그대로 마지막 실행이 지난 08:05(08:00 실행 + 발송 여유) 보다 오래됐으면 「안 나감」·`ok … posted_ts=` 줄이면 ✓(「오늘은 이미 올림」 한 줄도 같은 모양)·`FAILED` 줄이면 ✗. 기록·작업·출력 디렉터리가 없거나 못 읽으면 ✓ 이 아니라 「모름」 경고 — 0 도 정상이 아니다. 시험 18개 + 변이 2개(최신 대신 과거 파일 읽기·작업 없음을 ✓ 로).
-- **pg 와 SurrealDB 를 대조하는 시험이 앞 시험이 지운 행 때문에 빨개지지 않는다 (C-SUR-FLAKE1)** — 시험 자료를 비울 때 `DELETE` 대신 `TRUNCATE` 를 써 pg HNSW 색인에 죽은 행이 남지 않게 했다.
+- **pg 와 SurrealDB 를 대조하는 시험이 앞 시험이 지운 행 때문에 빨개지지 않는다 (C-SUR-FLAKE1)** — 통합 시험이 자료를 비울 때 `DELETE` 대신 `TRUNCATE` 를 써 앞 시험이 지운 행이 pg HNSW 색인에 남지 않게 했다.
 
 ## [0.2.0] - 2026-09-21
 
