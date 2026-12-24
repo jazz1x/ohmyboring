@@ -14,6 +14,7 @@ use super::vector_surreal::{SurrealClient, first_statement, text, texts};
 
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
+const EDGE_IN_BATCH: usize = 32;
 const DOC_PREFIX: &str = "doc:";
 
 impl Store {
@@ -121,6 +122,16 @@ struct PairRow {
 /// The record of an edge's source note — absent when the note is not in `document`.
 const EXISTING_DOC: &str = "type::record('document', string::slice(src, 4)).cid != NONE";
 
+fn about_statements(ids: &[String]) -> impl Iterator<Item = String> + '_ {
+    ids.chunks(EDGE_IN_BATCH).map(|batch| {
+        format!(
+            "SELECT src, dst FROM edge
+             WHERE kind = 'about' AND dst IN {} AND {EXISTING_DOC};",
+            texts(batch)
+        )
+    })
+}
+
 impl SurrealClient {
     async fn concept_variant_nodes(&self) -> Result<Vec<(String, String)>> {
         let sql = "SELECT cid, label FROM node WHERE kind = 'concept';";
@@ -133,12 +144,7 @@ impl SurrealClient {
     async fn concept_variant_about(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for batch in ids.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT src, dst FROM edge
-                 WHERE kind = 'about' AND dst IN {} AND {EXISTING_DOC};",
-                texts(batch)
-            );
+        for sql in about_statements(ids) {
             for e in first_statement(&sql, self.rows::<PairRow>(&sql).await?)? {
                 if let Some(path) = e.src.strip_prefix(DOC_PREFIX) {
                     let pair = (e.dst, path.to_owned());
@@ -168,5 +174,25 @@ impl SurrealClient {
                 .map_or(0, |a| a.len() as u64);
         }
         Ok(blanked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_about_read_names_more_ids_than_the_server_takes_to_the_index() {
+        let ids: Vec<String> = (0..100).map(|i| format!("concept:c{i:03}")).collect();
+        let statements: Vec<String> = about_statements(&ids).collect();
+        for sql in &statements {
+            let named = sql.matches("concept:c").count();
+            assert!(named <= 32, "{named} ids in one IN list");
+        }
+        let all: usize = statements
+            .iter()
+            .map(|s| s.matches("concept:c").count())
+            .sum();
+        assert_eq!(all, ids.len());
     }
 }

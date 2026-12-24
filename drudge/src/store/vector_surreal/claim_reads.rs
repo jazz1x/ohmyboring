@@ -61,6 +61,14 @@ impl NoteClaim {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct EraCounts {
+    anchored: i64,
+    unanchored: i64,
+    pre_anchor: i64,
+    label_only: i64,
+}
+
 #[derive(Deserialize)]
 struct KindedSlot {
     subject: String,
@@ -521,28 +529,15 @@ impl SurrealClient {
 
     /// `Store::claim_era_counts`: current claims per era, and those that only label something.
     pub async fn claim_era_counts(&self) -> Result<ClaimEraCounts> {
-        let label_only = format!(
-            "string::len(value) < {INFORMATIVE_VALUE_CHARS} OR string::matches(predicate, <regex> {})",
-            text(&format!("(?i){TAUTOLOGICAL_PREDICATES}"))
-        );
-        let sql = format!(
-            "SELECT count() AS n FROM claim_row WHERE superseded_us = NONE AND era = 'anchored' GROUP ALL;
-             SELECT count() AS n FROM claim_row WHERE superseded_us = NONE AND era = 'unanchored' GROUP ALL;
-             SELECT count() AS n FROM claim_row WHERE superseded_us = NONE AND era = 'pre-anchor' GROUP ALL;
-             SELECT count() AS n FROM claim_row WHERE superseded_us = NONE AND ({label_only}) GROUP ALL;"
-        );
-        let counted = self.rows::<Count>(&sql).await?;
-        let n = |i: usize| -> Result<usize> {
-            let rows = counted
-                .get(i)
-                .with_context(|| format!("surreal reply has no statement {i} for: {sql}"))?;
-            Ok(usize::try_from(rows.first().map_or(0, |c| c.n)).unwrap_or(0))
-        };
+        let sql = era_counts_sql();
+        let rows: Vec<EraCounts> = first_statement(&sql, self.rows::<EraCounts>(&sql).await?)?;
+        let counted = rows.into_iter().next().unwrap_or_default();
+        let n = |v: i64| usize::try_from(v).unwrap_or(0);
         Ok(ClaimEraCounts {
-            anchored: n(0)?,
-            unanchored: n(1)?,
-            pre_anchor: n(2)?,
-            label_only: n(3)?,
+            anchored: n(counted.anchored),
+            unanchored: n(counted.unanchored),
+            pre_anchor: n(counted.pre_anchor),
+            label_only: n(counted.label_only),
         })
     }
 
@@ -652,6 +647,18 @@ pub(super) fn epoch_micros(t: SystemTime) -> Result<i64> {
     i64::try_from(since.as_micros()).context("micros overflow")
 }
 
+fn era_counts_sql() -> String {
+    let label_only = format!(
+        "string::len(value) < {INFORMATIVE_VALUE_CHARS} OR string::matches(predicate, <regex> {})",
+        text(&format!("(?i){TAUTOLOGICAL_PREDICATES}"))
+    );
+    format!(
+        "SELECT count(era = 'anchored') AS anchored, count(era = 'unanchored') AS unanchored,
+                count(era = 'pre-anchor') AS pre_anchor, count({label_only}) AS label_only
+         FROM claim_row WHERE superseded_us = NONE GROUP ALL;"
+    )
+}
+
 fn claim_row_of(r: SourceRow, authors: &HashMap<String, String>) -> Result<ClaimRow> {
     Ok(ClaimRow {
         valid_from: utc(r.valid_from_us, "claim_row valid_from_us")?.fixed_offset(),
@@ -662,4 +669,14 @@ fn claim_row_of(r: SourceRow, authors: &HashMap<String, String>) -> Result<Claim
         source_path: r.source_path,
         value: r.value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::era_counts_sql;
+
+    #[test]
+    fn the_era_counts_read_claim_row_once() {
+        assert_eq!(era_counts_sql().matches("FROM claim_row").count(), 1);
+    }
 }
