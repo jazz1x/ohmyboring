@@ -279,3 +279,38 @@ async fn kill_phase_two() {
         noindex(&c, BY_SOURCE).await
     );
 }
+
+async fn timed(c: &SurrealClient, label: &str, q: &str) {
+    let t = Instant::now();
+    let mut n = 0;
+    for _ in 0..10 {
+        n = len(c, q).await.unwrap();
+    }
+    println!("TIMING {label}: {n} rows, mean {:?}", t.elapsed() / 10);
+    println!("TIMING-PLAN {label}: {:?}", c.run(&format!("{q} EXPLAIN FULL;")).await);
+}
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn timing_on_a_large_repository() {
+    let c = client("probe_timing");
+    c.code_file_rows("r").await.unwrap();
+    drop_indexes(&c).await;
+    for b in 0..150 {
+        let (from, to) = (b * BATCH, (b + 1) * BATCH);
+        c.run(&format!(
+            "FOR $i IN {from}..{to} {{ UPSERT type::record('code_relation', string::concat('r', <string>$i)) \
+             SET repository_id = 'r', file_id = string::concat('f', <string>($i % 3000)), \
+             source_symbol_id = string::concat('s', <string>($i % 20000)), kind = 'calls', \
+             start_byte = $i, end_byte = $i + 1; }};"
+        ))
+        .await
+        .unwrap();
+    }
+    timed(&c, "file-before", BY_FILE).await;
+    timed(&c, "source-before", BY_SOURCE).await;
+    c.code_file_rows("r").await.unwrap();
+    timed(&c, "file-after", BY_FILE).await;
+    timed(&c, "source-after", BY_SOURCE).await;
+    timed(&c, "source-only-its-index", &BY_SOURCE.replace("FROM code_relation", "FROM code_relation WITH INDEX code_relation_source")).await;
+}

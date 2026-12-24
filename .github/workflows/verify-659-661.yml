@@ -36,6 +36,6 @@ jobs:
         run: |
           cd drudge
           probe() { cargo test --test zz_probe "$1" -- --ignored --exact --nocapture --test-threads=1 2>&1 | grep -vE "^\s*(Compiling|Downloaded|Downloading|Locking|Updating)" || true; }
-          probe plans_and_equal_reads
+          probe timing_on_a_large_repository
           true
           true
