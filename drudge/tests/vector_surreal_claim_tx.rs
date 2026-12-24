@@ -1341,6 +1341,18 @@ fn sweep_scenarios() -> Vec<SweepScenario> {
     ]
 }
 
+async fn run_setup(c: &SurrealClient, sql: &str) {
+    let mut answer = c.run(sql).await;
+    for _ in 0..50 {
+        if !matches!(&answer, Err(e) if format!("{e:#}").contains("Transaction conflict")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        answer = c.run(sql).await;
+    }
+    answer.expect("setup statement");
+}
+
 async fn open_in_pg(db: &tokio_postgres::Client) -> Vec<String> {
     let mut rows: Vec<String> = db
         .query(
@@ -1419,6 +1431,39 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
         ],
         true,
     ));
+    scenarios.push((
+        "only an open decision row",
+        "agent",
+        vec![("s8", "goal", "a", 2000, false, "decision")],
+        true,
+    ));
+    scenarios.push((
+        "a row of the same pair is missing from the vector table",
+        "agent",
+        vec![
+            ("s9", "goal", "c", 1000, false, "decision"),
+            ("s9", "goal", "a", 2000, true, "decision"),
+        ],
+        true,
+    ));
+    scenarios.push((
+        "a row of another spelling in the slot is missing from the vector table",
+        "agent",
+        vec![
+            ("s10-x", "goal", "c", 1000, false, "fact"),
+            ("S10 X", "goal", "a", 2000, true, "fact"),
+        ],
+        true,
+    ));
+    scenarios.push((
+        "no canon-spelled live row, the latest other spelling is sealed",
+        "agent",
+        vec![
+            ("S11 X", "goal", "c", 5000, true, "fact"),
+            ("S11 X", "goal", "a", 6000, true, "fact"),
+        ],
+        true,
+    ));
     let e = emb();
     for (n, (_, author, rows, _)) in scenarios.iter().enumerate() {
         let path = |note: &str| format!("/v/cmp1-{n}-{note}.md");
@@ -1465,16 +1510,18 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
             )
             .await
             .expect("pg seal state");
-            c.run(&format!(
-                "UPDATE claim_row SET superseded_us = {} WHERE subject = {} AND predicate = {} \
-                 AND source_path = {} AND valid_from_us = {vf};",
-                if *sealed { "1" } else { "NONE" },
-                json!(subject),
-                json!(predicate),
-                json!(path(note))
-            ))
-            .await
-            .expect("surreal seal state");
+            run_setup(
+                &c,
+                &format!(
+                    "UPDATE claim_row SET superseded_us = {} WHERE subject = {} AND predicate = {} \
+                     AND source_path = {} AND valid_from_us = {vf};",
+                    if *sealed { "1" } else { "NONE" },
+                    json!(subject),
+                    json!(predicate),
+                    json!(path(note))
+                ),
+            )
+            .await;
         }
         db.execute(
             "INSERT INTO edge (src, dst, kind) VALUES ($1, $2, 'supersedes')",
@@ -1484,7 +1531,8 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
         .expect("pg edge");
         supersedes(&c, &path("b"), &path("a")).await;
     }
-    c.run(
+    run_setup(
+        &c,
         "FOR $r IN (SELECT * FROM claim_row) { IF $r.superseded_us = NONE { \
          UPSERT type::record('claim', $r.cid) CONTENT {cid: $r.cid, subject: $r.subject, \
          predicate: $r.predicate, valid_from_us: $r.valid_from_us, source_path: $r.source_path, \
@@ -1492,11 +1540,13 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
          stale_us: $r.stale_us, embedding: $r.embedding}; } ELSE { \
          DELETE type::record('claim', $r.cid); }; };",
     )
-    .await
-    .expect("vector table in step with the rows");
-    c.run("DELETE claim WHERE source_path = '/v/cmp1-7-c.md';")
-        .await
-        .expect("drop one vector row");
+    .await;
+    run_setup(
+        &c,
+        "DELETE claim WHERE source_path INSIDE \
+         ['/v/cmp1-7-c.md', '/v/cmp1-9-c.md', '/v/cmp1-10-c.md'];",
+    )
+    .await;
 
     let due = scenarios.iter().filter(|s| s.3).count() as u64;
     let before = c.tx_count(TxPlace::Note).committed;
@@ -1532,9 +1582,11 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_slot_of_more_retired_notes_than_one_batch_reopens_only_the_live_row() {
     let c = client("cmp1_batches").await;
-    c.run("DELETE claim_row; DELETE claim; DELETE edge; DELETE document;")
-        .await
-        .expect("clear an earlier run");
+    run_setup(
+        &c,
+        "DELETE claim_row; DELETE claim; DELETE edge; DELETE document;",
+    )
+    .await;
     let older: Vec<String> = (0..80).map(|i| format!("/v/cmp1b-{i:02}.md")).collect();
     let (newer, live) = ("/v/cmp1b-new.md", "/v/cmp1b-live.md");
     for path in older.iter().map(String::as_str).chain([newer, live]) {
@@ -1549,9 +1601,7 @@ async fn a_slot_of_more_retired_notes_than_one_batch_reopens_only_the_live_row()
             .expect("older row");
         supersedes(&c, newer, path).await;
     }
-    c.run("UPDATE claim_row SET superseded_us = 1; DELETE claim;")
-        .await
-        .expect("seal every row");
+    run_setup(&c, "UPDATE claim_row SET superseded_us = 1; DELETE claim;").await;
 
     c.seal_note(newer, &older[0]).await.expect("seal");
 
