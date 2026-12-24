@@ -65,11 +65,9 @@ async fn entity_on_five_thousand_notes_both_routes() {
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
 
     let started = Instant::now();
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;

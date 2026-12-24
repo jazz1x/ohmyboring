@@ -885,7 +885,7 @@ impl Side {
         let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
         tokio::spawn(conn);
         db.batch_execute(
-            "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;
+            "TRUNCATE claim, edge, node, document CASCADE;
              DELETE FROM relates_projection; DELETE FROM relates_projection_bound;
              DELETE FROM sync_state WHERE key LIKE 'relates_projection%';",
         )

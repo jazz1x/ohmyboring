@@ -81,7 +81,7 @@ async fn pair(namespace: &str, ef: usize, notes: &[Note]) -> Pair {
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let now = SystemTime::now();
@@ -556,7 +556,10 @@ async fn a_refill_keeps_every_index_and_keys_every_claim_by_its_cid() {
                     "claim_source_path",
                 ],
             ),
-            ("claim_row", vec!["claim_row_path", "claim_row_slot"]),
+            (
+                "claim_row",
+                vec!["claim_row_kind", "claim_row_path", "claim_row_slot"],
+            ),
             ("document", vec!["document_source_path"]),
         ] {
             let info = p.client.run(&format!("INFO FOR TABLE {table};")).await;

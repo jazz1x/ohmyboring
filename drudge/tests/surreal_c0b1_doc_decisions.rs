@@ -64,11 +64,9 @@ async fn setup(namespace: &str) -> (Store, Store, SurrealClient, tokio_postgres:
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let client = client_at(&format!("{namespace}_{}", nanos()));
     client.fill_from(&pg).await.expect("fill of an empty pg");
     let routed = Store::open(&dsn, DIM)

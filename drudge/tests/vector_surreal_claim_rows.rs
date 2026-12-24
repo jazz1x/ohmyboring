@@ -91,7 +91,7 @@ async fn a_seal_written_only_to_pg_is_seen_by_the_compare_and_not_repaired_by_ca
     let store = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     client.fill_from(&store).await.expect("fill of an empty pg");

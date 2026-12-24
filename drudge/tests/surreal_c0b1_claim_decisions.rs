@@ -54,11 +54,9 @@ async fn setup(namespace: &str) -> (Store, SurrealClient, tokio_postgres::Client
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let ns = format!("{namespace}_{}", nanos());
     let config: SurrealConfig = serde_json::from_value(
         json!({"url": env("BORING_TEST_SURREAL_URL"), "namespace": ns, "database": ns}),

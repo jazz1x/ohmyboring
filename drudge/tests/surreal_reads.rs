@@ -462,7 +462,7 @@ async fn chunk_and_claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2r_hits_{}", nanos()));
@@ -652,7 +652,7 @@ async fn a_claim_written_only_into_surreal_is_read_back_without_pg() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2r_only_{}", nanos()));
@@ -724,7 +724,7 @@ async fn stalled_and_north_star_reads_see_a_claim_only_surreal_holds() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2rb_only_{}", nanos()));
@@ -841,11 +841,9 @@ async fn claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rb-{n}");
     let other = format!("z2rb-other-{n}");
@@ -1316,4 +1314,137 @@ async fn claim_reads_equal_pg_over_the_same_rows() {
         .unwrap();
     assert_eq!(a.len(), 2);
     same("claims_due_for_anchor_check_head", &a, &b);
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn claim_reads_past_the_index_batch_equal_pg() {
+    use drudge::frontmatter::Claim;
+    let dsn = env("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let db = pg_client().await;
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
+    let n = nanos();
+    let project = format!("z2rc-{n}");
+    let paths: Vec<String> = (0..33)
+        .map(|i| format!("/vault/wiki/z2rc-{n}-{i:02}.md"))
+        .collect();
+    let now = SystemTime::now();
+    for path in &paths {
+        pg.upsert_document(&front(path, &project, "personal"), "sha", now)
+            .await
+            .unwrap();
+    }
+    let emb = tilted(1, 0.9, 5);
+    for i in 0..33_u64 {
+        let note = usize::try_from(i).unwrap();
+        for (path, subject, predicate, kind) in [
+            (&paths[note], format!("w{i:02}-{n}"), "plan", "next"),
+            (&paths[note], format!("r{i:02}-{n}"), "when", "rule"),
+            (&paths[0], format!("m{i:02}-{n}"), "is", "fact"),
+        ] {
+            let value = format!("a long enough value for the claim {subject}");
+            pg.upsert_claim(
+                &subject,
+                predicate,
+                &value,
+                path,
+                now - Duration::from_hours(24 * 20 + i),
+                &emb,
+                kind,
+                "certain",
+            )
+            .await
+            .unwrap();
+            pg.upsert_claim_node(
+                path,
+                &project,
+                &subject,
+                predicate,
+                &Claim {
+                    subject: subject.clone(),
+                    predicate: predicate.to_owned(),
+                    value,
+                    kind: kind.to_owned(),
+                    confidence: "certain".to_owned(),
+                    said_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let client = client_at(&format!("z2rc_{n}"));
+    let tables = client.fill_from(&pg).await.expect("fill");
+    assert!(tables.iter().all(drudge::store::FillTable::same), "fill");
+    let routed = Store::open(&dsn, DIM)
+        .await
+        .unwrap()
+        .with_vector_route(VectorRoute::Surreal(client));
+
+    let flat = |m: std::collections::HashMap<String, drudge::store::RegisterRows>| {
+        let mut v: Vec<(String, i64, String)> = m
+            .into_iter()
+            .map(|(p, r)| (p, r.total_matching, format!("{:?}", r.rows)))
+            .collect();
+        v.sort();
+        v
+    };
+    let doubled: Vec<String> = paths.iter().chain(&paths).cloned().collect();
+    for asked in [
+        &paths[..0],
+        &paths[..1],
+        &paths[..32],
+        &paths[..],
+        &doubled[..],
+    ] {
+        let a = flat(pg.declared_claims(asked, 100, &[]).await.unwrap());
+        let b = flat(routed.declared_claims(asked, 100, &[]).await.unwrap());
+        assert_eq!(a.len(), asked.len().min(33), "declared_claims: oracle");
+        same(&format!("declared_claims of {} paths", asked.len()), &a, &b);
+    }
+
+    let a: Vec<String> = pg
+        .rule_rows()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    let b: Vec<String> = routed
+        .rule_rows()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    assert_eq!(a.len(), 33, "rule_rows: oracle");
+    same("rule_rows of 33", &a, &b);
+
+    let next = vec!["next".to_string()];
+    for k in [1_i64, 32, 33] {
+        let a = pg
+            .recent_register_rows(k, Some(&project), Some(&next), &[])
+            .await
+            .unwrap();
+        let b = routed
+            .recent_register_rows(k, Some(&project), Some(&next), &[])
+            .await
+            .unwrap();
+        assert_eq!((a.total_matching, b.total_matching), (33, 33), "k={k}");
+        same(&format!("recent_register_rows k={k}"), &a.rows, &b.rows);
+        let a = pg
+            .stalled_register_rows(k, Some(&project), Some(&next), &[], 14)
+            .await
+            .unwrap();
+        let b = routed
+            .stalled_register_rows(k, Some(&project), Some(&next), &[], 14)
+            .await
+            .unwrap();
+        assert_eq!(a.total_matching, b.total_matching, "stalled k={k}");
+        assert!(!a.rows.is_empty(), "stalled k={k}: oracle empty");
+        same(&format!("stalled_register_rows k={k}"), &a.rows, &b.rows);
+    }
 }
