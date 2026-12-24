@@ -1,7 +1,8 @@
 //! C0b2: on `backend=surreal` the code-index sync reads and writes Surreal, and pg is not touched.
 //! The store is given a pg DSN that nothing listens on: a sync that reached for pg would fail.
 //!
-//! Needs a throwaway SurrealDB only. Run:
+//! Needs a throwaway SurrealDB (and, for the engine catch_up test, a throwaway pgvector). Run:
+//!   BORING_TEST_DATABASE_URL=postgresql://boring:boring@127.0.0.1:<pg-port>/boring \
 //!   BORING_TEST_SURREAL_URL=http://127.0.0.1:<surreal-port> BORING_SURREAL_PASSWORD=root \
 //!   cargo test --test code_index_surreal -- --ignored --nocapture --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -213,4 +214,116 @@ async fn a_file_cut_off_mid_way_has_no_sha_vouching_for_it() {
         store.status(Some("c0b2-atomic")).await.unwrap().is_empty(),
         "the repository row is written last, so a failed sync does not advance it"
     );
+}
+
+fn surreal_client(name: &str) -> SurrealClient {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let namespace = format!("{name}_{nanos}");
+    let config: SurrealConfig = serde_json::from_value(json!({
+        "url": std::env::var("BORING_TEST_SURREAL_URL").expect("BORING_TEST_SURREAL_URL"),
+        "namespace": namespace,
+        "database": namespace,
+    }))
+    .unwrap();
+    SurrealClient::new(config.settings(&|k| std::env::var(k).ok()).unwrap()).unwrap()
+}
+
+const FILE_AND_SOURCE_INDEXES: [(&str, &str); 3] = [
+    ("code_relation", "code_relation_file"),
+    ("code_relation", "code_relation_source"),
+    ("code_symbol", "code_symbol_file"),
+];
+
+const PLANNED_READS: [(&str, &str); 3] = [
+    (
+        r#"SELECT VALUE id FROM code_relation WHERE repository_id = "plans" AND file_id = "f""#,
+        "code_relation_file",
+    ),
+    (
+        r#"SELECT VALUE id FROM code_symbol WHERE repository_id = "plans" AND file_id = "f""#,
+        "code_symbol_file",
+    ),
+    (
+        r#"SELECT kind, target_symbol_id, target_name, start_byte, end_byte FROM code_relation WHERE repository_id = "plans" AND source_symbol_id = "s""#,
+        "code_relation_source",
+    ),
+];
+
+async fn filled_without_the_indexes(client: &SurrealClient) {
+    let mut store = CodeIndexStore::connect(DEAD_PG)
+        .unwrap()
+        .with_surreal(Some(client.clone()));
+    let root = tempdir().unwrap();
+    for file in 0..40 {
+        fs::write(
+            root.path().join(format!("f{file}.rs")),
+            format!("pub fn a{file}() {{ b{file}() }}\npub fn b{file}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    sync_repository(&mut store, &source("plans", root.path()))
+        .await
+        .expect("fill");
+    for (table, index) in FILE_AND_SOURCE_INDEXES {
+        client
+            .run(&format!("REMOVE INDEX IF EXISTS {index} ON {table};"))
+            .await
+            .unwrap();
+    }
+}
+
+async fn assert_planned_on_the_indexes(client: &SurrealClient) {
+    let mut wrong = Vec::new();
+    for delete in [
+        r#"DELETE code_relation WHERE repository_id = "plans" AND file_id INSIDE ["f"]"#,
+        r#"DELETE code_file WHERE repository_id = "plans" AND cid INSIDE ["f"]"#,
+    ] {
+        let plan = client.run(&format!("{delete} EXPLAIN;")).await;
+        println!("{delete}\n  {plan:?}");
+    }
+    for (read, index) in PLANNED_READS {
+        let plan = client.run(&format!("{read} EXPLAIN;")).await.unwrap()[0].to_string();
+        println!("{read}\n  {plan}");
+        if plan.contains("TableScan") || !plan.contains(index) {
+            wrong.push(format!("{index}: {plan}"));
+        }
+    }
+    for (table, index) in FILE_AND_SOURCE_INDEXES {
+        let info = client
+            .run(&format!("INFO FOR INDEX {index} ON {table};"))
+            .await;
+        match info {
+            Ok(v) if v[0]["building"]["status"] == "ready" => {}
+            other => wrong.push(format!("{index} is not ready: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway surreal: see the run command in this file's header"]
+async fn the_next_code_sync_indexes_a_filled_store() {
+    let client = surreal_client("codeidx_sync");
+    filled_without_the_indexes(&client).await;
+    client
+        .code_file_rows("plans")
+        .await
+        .expect("code_file read");
+    assert_planned_on_the_indexes(&client).await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn the_engine_catch_up_indexes_a_filled_store() {
+    let client = surreal_client("codeidx_engine");
+    filled_without_the_indexes(&client).await;
+    let pg = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
+    let store = drudge::store::Store::open(&pg, 1024)
+        .await
+        .expect("open pg");
+    client.catch_up(&store).await.expect("catch_up");
+    assert_planned_on_the_indexes(&client).await;
 }
