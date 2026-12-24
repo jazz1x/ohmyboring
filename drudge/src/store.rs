@@ -54,9 +54,10 @@ pub use relates_projection::{
 };
 pub use vector_route::VectorRoute;
 pub use vector_surreal::{
-    ChangedDocs, ClaimRowDiff, ClaimWrite, EdgeChange, FillTable, GraphOp, KeySet, NoteChunk,
-    NoteWrite, ProjectTable, ProjectTableError, RegisterAsk, SURREAL_GRAPH_FAILED, SplitStanding,
-    SurrealClient, Swap, TX_RETRIES, TxCount, TxPlace, WAY_OUT, Wipe,
+    CarryAsk, CarryBack, ChangedDocs, ClaimRowDiff, ClaimWrite, EdgeChange, FillTable, GraphOp,
+    KeySet, NoteChunk, NoteWrite, ProjectTable, ProjectTableError, RegisterAsk,
+    SURREAL_GRAPH_FAILED, SplitStanding, SurrealClient, Swap, TX_RETRIES, Tally, TxCount, TxPlace,
+    WAY_OUT, Wipe,
 };
 
 /// Ingest input (one chunk).
@@ -3216,9 +3217,9 @@ impl Store {
     /// A changed note's document row and its whole chunk set (`embedded` = chunk text and vector,
     /// in order). On pgvector: the upsert-then-prune sequence on the caller's transaction. On
     /// `backend=surreal`: one Surreal transaction for the document and chunk rows (`doc_tx.rs`),
-    /// then a second one for the graph half (`graph_tx.rs`, C0b1 bundle 2). A failure between the
-    /// two leaves the new sha without the graph rows; each claim row is a third Surreal commit
-    /// (`upsert_claim_with_anchor_on`), and the caller's pg transaction holds no row of the note.
+    /// then a second one for the graph half (`graph_tx.rs`, C0b1 bundle 2); each claim row is a
+    /// third Surreal commit (`upsert_claim_with_anchor_on`), and the caller's pg transaction holds
+    /// no row of the note.
     ///
     /// # Errors
     /// The write failed, or a vector's length is not the configured dimension.
@@ -3412,7 +3413,7 @@ impl Store {
         Ok(())
     }
 
-    async fn recent_queries_pg(&self, limit: i64) -> Result<Vec<QueryLogRow>> {
+    pub async fn recent_queries(&self, limit: i64) -> Result<Vec<QueryLogRow>> {
         let rows = self.db().await?
                         .query(
                 "SELECT id, created_at, endpoint, query, hit_paths, hit_dists, hit_dist_kinds, sources, answer_snippet, latency_ms
@@ -3466,7 +3467,7 @@ impl Store {
     }
 
     /// Labels newest-first. The sampler reads these to skip pairs it has already judged.
-    async fn recent_recall_labels_pg(&self, limit: i64) -> Result<Vec<RecallLabelRow>> {
+    pub async fn recent_recall_labels(&self, limit: i64) -> Result<Vec<RecallLabelRow>> {
         let rows = self
             .db()
             .await?
@@ -3783,7 +3784,7 @@ impl Store {
 
     /// Per-judge verdict counts, plus how often the two judges agreed on hits both of them
     /// labelled. `unsure` is counted, never folded into either side — an abstention is not a vote.
-    async fn recall_label_stats_pg(&self) -> Result<(Vec<RecallLabelStats>, i64, i64)> {
+    pub async fn recall_label_stats(&self) -> Result<(Vec<RecallLabelStats>, i64, i64)> {
         let rows = self
             .db()
             .await?
@@ -3923,7 +3924,7 @@ impl Store {
         Ok(())
     }
 
-    async fn recent_events_pg(&self, filter: EventLogFilter<'_>) -> Result<Vec<EventLogRow>> {
+    pub async fn recent_events(&self, filter: EventLogFilter<'_>) -> Result<Vec<EventLogRow>> {
         let rows = self
             .db()
             .await?
@@ -4441,29 +4442,31 @@ impl Store {
                 .await
                 .context("list supersedes edges")?,
         };
-        let mut total = 0_usize;
-        for (src, dst) in edges {
-            let (Some(newer), Some(older)) = (
-                src.strip_prefix("doc:").map(str::to_owned),
-                dst.strip_prefix("doc:").map(str::to_owned),
-            ) else {
-                continue;
-            };
-            // One transaction per edge: a failure at edge N keeps the seals of edges before it.
-            total += match &self.vector_route {
-                VectorRoute::Pgvector => {
+        let pairs: Vec<(String, String)> = edges
+            .iter()
+            .filter_map(|(src, dst)| {
+                Some((
+                    src.strip_prefix("doc:")?.to_owned(),
+                    dst.strip_prefix("doc:")?.to_owned(),
+                ))
+            })
+            .collect();
+        // One transaction per edge: a failure at edge N keeps the seals of edges before it.
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                let mut total = 0_usize;
+                for (newer, older) in pairs {
                     let mut conn = self.db().await?;
                     let tx = conn.transaction().await.context("begin seal transaction")?;
-                    let sealed = Self::seal_superseded_claims(&tx, &newer, &older).await?;
+                    total += Self::seal_superseded_claims(&tx, &newer, &older).await?;
                     tx.commit().await.context("commit seal transaction")?;
-                    sealed
                 }
-                // backend=surreal: the seal runs on Surreal's rows, in one transaction with the
-                // guards of every slot the note holds (`SurrealClient::seal_note`).
-                VectorRoute::Surreal(client) => client.seal_note(&newer, &older).await?,
-            };
+                Ok(total)
+            }
+            // backend=surreal: the seal runs on Surreal's rows, in one transaction with the
+            // guards of every slot the note holds (`SurrealClient::seal_note`).
+            VectorRoute::Surreal(client) => client.seal_edges(&pairs).await,
         }
-        Ok(total)
     }
 
     /// A pooled connection for a caller that opens its own request transaction
@@ -5348,7 +5351,7 @@ impl Store {
         .await
     }
 
-    async fn anchor_check_watermark_pg(&self) -> Result<Option<AnchorCheckWatermark>> {
+    pub async fn anchor_check_watermark(&self) -> Result<Option<AnchorCheckWatermark>> {
         let row = self
             .db()
             .await?

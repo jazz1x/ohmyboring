@@ -111,7 +111,6 @@ async fn the_walk_reads_every_row_once_on_both_backends_when_time_and_id_disagre
         let (pg_store, dsn) = fresh_store(&admin_dsn, &name).await;
         seed(&dsn, skew).await;
         let client = surreal_at(&unique("nodb1walk"));
-        client.copy_logs(&pg_store).await.expect("copy pass");
         let on_surreal = Store::open(&dsn, 1024)
             .await
             .unwrap()

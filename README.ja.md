@@ -94,7 +94,15 @@ make doctor     # スタック・フック/MCP・ワーカー/キュー・最新
   1. エンジンを止めます: `docker compose stop boring-drudge`。埋めている間に `surreal` で動くエンジンが書いたものは失われることがあり、充填が必ず気づくとは限りません。まだコピーされていない claim やノートを直すと、成功と答えながら何も書かれず、充填も成功で終わります。
   2. 埋めます: `docker compose run --rm boring-drudge drudge vector-fill`。
   3. エンジンを起動します: `docker compose up -d boring-drudge`。以後、ノート・チャンク・claim・グラフのエッジは SurrealDB にだけ書かれ、pgvector には書かれません。
-- **エンジンが一度でも `surreal` で動くと、次の `vector-fill` は拒否します。** 誰もノートを書いていなくても同じです。起動時の sync がエッジを書き直すためです。これは正常で、何も消しません。それでも埋め直すには、エンジンを止め、`make backup-surreal` で控えを取り、手順 2 に `--discard-surreal-writes` を付けて実行し、エンジンを起動します。vault にファイルがあるノートは次の sync で戻りますが、SurrealDB にだけ書いたもの（`used`・`contested` の判定など）はその控えにしか残りません。
+- **エンジンが一度でも `surreal` で動くと、次の `vector-fill` は拒否します。** 誰もノートを書いていなくても同じです。起動時の sync がエッジを書き直すためです。これは正常で、何も消しません。それでも埋め直すには、エンジンを止め、`make backup-db` のあと `make backup-surreal PAIR=<出力された .dump>` で控えを取り、手順 2 に `--discard-surreal-writes` を付けて実行し、エンジンを起動します。vault にファイルがあるノートは次の sync で戻りますが、SurrealDB にだけ書いたもの（`used`・`contested` の判定など）は、先に `carry-back --apply` で pgvector へ移さないと、その控えにしか残りません。
+- **pgvector に戻るには**、エンジンや sync が pgvector で動く前に、SurrealDB にだけあるものを移します。
+  1. `docker compose stop boring-drudge` のあと `make backup-db`、続けて `make backup-surreal PAIR=<出力された .dump>`。SurrealDB は起動したままにします。
+  2. `vector.backend` を `pgvector` にします。
+  3. `docker compose run --rm boring-drudge drudge carry-back` は、種類ごとに移すもの・すでに同じもの・移さないものと理由を数え、何も書きません。確認してから `--apply` を付けて一つのトランザクションで書きます。
+  4. `docker compose up -d boring-drudge`。
+  **`carry-back` が終わるまでエンジンを止めておく必要があります。** 書き込みの直前に SurrealDB を読み直しますが、その読み取りが通り過ぎた場所に書かれたものは移されず、それでも「書き込み済み」で終わることがあります。
+  pgvector がすでに書き直されている場合、`--apply` は拒否します。`--over-pg-writes` は pgvector が書き直した行と、pgvector が読み直した、または削除したノートから出た claim と派生エッジを除いて移します。判定・使用・受け渡し・gap・supersedes の記録は、そのノートの分も移します。読み直したかどうか判別できないノートは pgvector の内容を残し、出力にノートのパスを出します。SurrealDB で削除したもののうち pgvector でも削除するのは、名前の統合で消した claim だけです。ファイルを消したノートの pgvector の行は sync が削除せずに残し、コード索引は `code-sync` がディスクから作り直します。
+- **バックアップは対で取ります**: `make backup-db` のあと `make backup-surreal PAIR=<その .dump>`。対の `.dump` がない `.surql` は復元できません。両方を復元するには `docker compose stop boring-drudge`、`make restore-db FILE=<.dump>`（`vector.backend` が `surreal` ならエンジンは止めたままになります）、空の SurrealDB に `make restore-surreal FILE=<.surql> TARGET=boring-surreal`、`docker compose up -d boring-drudge` の順です。SurrealDB を空にするには `docker compose --profile surreal stop boring-surreal && mv data/surrealdata data/surrealdata.old && mkdir data/surrealdata && docker compose --profile surreal up -d boring-surreal`。
 - **充填はコピーで、切り替わるのは手順 3 です。** 手順 2 までは pgvector が原本です。手順 3 からは SurrealDB が原本になり、pgvector は埋めた時点のまま残ります。
 - SurrealDB の検索候補数 `ef` の既定値は **2000** です。
 

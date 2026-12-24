@@ -78,6 +78,18 @@ enum Cmd {
         #[arg(long)]
         discard_surreal_writes: bool,
     },
+    #[command(
+        about = "Going back from SurrealDB to pgvector: copy what only SurrealDB holds into pg. A preview unless --apply. Run it with the engine stopped, before the first sync on pgvector"
+    )]
+    CarryBack {
+        #[arg(long, help = "Write to pg, in one transaction")]
+        apply: bool,
+        #[arg(
+            long,
+            help = "pg was already written after the last SurrealDB write (a sync or the engine ran): carry, except rows pg rewrote and claims and derived edges of notes pg reread or removed; verdict, handover, gap and supersedes records are still carried"
+        )]
+        over_pg_writes: bool,
+    },
     /// Read-only (the doctor line): on backend=surreal, compare pgvector and SurrealDB per table
     /// by row count and key-set hash and fail when they differ. Once the engine has written
     /// SurrealDB directly pgvector stands still, so SurrealDB is checked against itself instead.
@@ -687,7 +699,7 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         anyhow::ensure!(
             check.sound(),
             "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
-             백업(make backup-surreal)부터 뜨고 고칠 것"
+             백업(make backup-db 뒤 make backup-surreal PAIR=<그 .dump>)부터 뜨고 고칠 것"
         );
         anyhow::ensure!(
             faults.is_empty(),
@@ -1114,6 +1126,16 @@ async fn main() -> Result<()> {
         None
     };
 
+    if matches!(cmd, Cmd::Serve | Cmd::Sync)
+        && let Some(store) = &store
+        && let Some(client) = store.surreal_client()
+    {
+        client.require_filled(store).await.context(
+            "backend=surreal 의 시작 검사(SurrealDB 의 채움 표시 읽기)에서 멈춤. 아래가 연결 오류면 \
+             SurrealDB 를 띄운 뒤(docker compose --profile surreal up -d boring-surreal) 다시 띄움",
+        )?;
+    }
+
     match cmd {
         Cmd::Selftest => {
             let store = store.as_ref().context(VEC_OFF)?;
@@ -1308,8 +1330,32 @@ async fn main() -> Result<()> {
             }
             anyhow::ensure!(
                 tables.iter().all(store::FillTable::same),
-                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름"
+                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름. 저장소는 아직 닫혀 있음(backend=surreal 의 \
+                 엔진이 뜨지 않음). vector-fill 을 다시 돌리고, 거듭 다르면 설정의 vector.backend 를 pgvector 로 둘 것"
             );
+        }
+        Cmd::CarryBack {
+            apply,
+            over_pg_writes,
+        } => {
+            let store = store.as_ref().context(VEC_OFF)?;
+            let settings = cfg.vector.surreal.settings(&config::env_set)?;
+            let done = store::SurrealClient::new(settings)?
+                .carry_back(
+                    store,
+                    store::CarryAsk {
+                        apply,
+                        over_pg_writes,
+                    },
+                )
+                .await?;
+            for line in done.lines() {
+                println!("{line}");
+            }
+            if let Some(why) = &done.refused {
+                anyhow::ensure!(!apply, "carry-back 거절: {why}. 아무것도 안 씀");
+                println!("carry-back: --apply 는 거절됨 — {why}");
+            }
         }
         Cmd::VectorCheck => match cfg.vector.effective().backend {
             config::VectorBackend::Surreal => {

@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
+
+- **SurrealDB 에서 pgvector 로 돌아올 때 SurrealDB 에만 적힌 기록을 되가져오는 `drudge carry-back` 을 더했다 (C-SUR-CARRYBACK1)** — 기본은 종류별로 세기만 하는 미리 보기이고 `--apply` 가 한 트랜잭션으로 쓴다. 판정·사용·건넴·gap·supersedes 간선과 그 노드, 주제 별칭, claim 의 봉인 상태를 옮기고, 이름 합치기가 지운 claim 은 pg 에서도 지운다. pg 가 이미 다시 쓰였으면 거절한다(`--over-pg-writes` 는 다시 쓴 행과, pg 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 뺀다).
+
+- **SurrealDB 에서 `compact` 가 끝난다 (C-SUR-COMPACT1)** — `supersedes` 간선마다 봉인을 돌려(사실 claim 이 있는 옛 노트 4,039개, 한 번에 수십 초) 끝까지 며칠이 걸렸다. 이제 한 번 읽어 바꿀 것이 있는 간선만 돌린다(열린 행, 어긋난 슬롯, 벡터 표에서 빠진 행). 실크기 사본에서 12,821개 중 1개, 전체 159초, 두 번째 실행은 59초에 변화 0. 폐기 노트를 찾는 질의는 32개씩 나눠 색인을 탄다.
+
+- **`backend=surreal` 에서 이벤트·질의·라벨 로그와 anchor 워터마크를 쓰는 곳(pg)에서 읽는다 (C-SUR-SAFE1)** — 읽기만 SurrealDB 사본을 봤고 사본은 sync 끝에만 갱신돼 최대 4시간 낡았다(카드 단추, 중복 게시 방지, 지출 상한이 이 값을 쓴다). 사본 만들기는 그대로 둔다.
+
+- **`backend=surreal` 에서 중간에 실패한 ingest 를 다음 sync 가 다시 한다 (C-SUR-SAFE2)** — document 와 새 sha 가 claim·간선보다 먼저 확정돼, 그 뒤에 실패하면 「변화 없음」으로 보고 넘어가 claim 과 간선이 영구히 빠졌다. 이제 sha 를 빈 값으로 쓰고 추출이 끝난 뒤 확정한다.
+
+- **`vector-fill` 이 이름 합치기 기록을 옮기고 `vector-check` 가 견준다 (C-SUR-SAFE3)** — pg 의 `claim_subject_alias` 가 SurrealDB 의 `subject_alias` 로 넘어가지 않아, 전환 뒤 읽는 노트에서 합친 주제가 옛 철자로 다시 갈라졌다. SurrealDB 에만 있는 합치기 기록은 `vector-fill` 이 거절한다.
+
+- **채운 적 없거나 채우다 만 SurrealDB 위에서는 엔진이 뜨지 않는다 (C-SUR-SAFE4)** — `backend=surreal` 의 `serve`·`sync` 는 `vector_meta:fill` 이 `done` 이 아니면 푸는 명령을 적고 끝난다. pg 에 노트가 하나도 없고 SurrealDB 에도 쓴 것이 없는 새 설치는 빈 채우기를 스스로 하고 뜬다(전에는 뜨기는 해도 표가 없어 노트 쓰기가 실패했다). SurrealDB 에 닿지 않아도 이제 뜨지 않는다.
+
 - **Surreal 증분 투영이 pg 가 표시하는 「뜻이 가까운」 노트를 빠짐없이 표시한다 (C-SUR-NEARREACH1)** — 바뀐 청크마다 HNSW 가 가장 가까운 약 2,020개만 돌려줘서, 그보다 가까운 청크가 많은 노트는 다음 전체 투영까지 새 노트와 이어지지 않았다. 이제 pg 처럼 모든 노트의 청크를 바뀐 청크 전부와 견준다(색인으로 후보를 고르지 않고, 경계값 동률은 1e-5 여유로 포함). 실크기 사본에서 빠진 노트 161/231·176/1,498 → 0/231·0/1,498·0/4,491. 바뀐 노트가 하나라도 있으면 전체 청크를 한 번 읽어, 작은 증분은 약 10초에서 약 20초로 느려진다.
 
 - **SurrealDB 의 claim 읽기가 표 전체를 훑지 않는다 (C-SUR-CLAIMREADS1)** — 규칙 주입, recall 의 노트별 claim, 결정·위험·다음 할 일 목록과 정체 목록이 `claim_row` 를 색인으로 읽는다. `kind` 색인을 더했고 이미 채운 저장소에는 다음 sync 가 만든다. 목록의 개수는 따로 세지 않고 한 번의 읽기에서 낸다. 답은 그대로이며 실크기 시간은 안 쟀다.
@@ -14,6 +28,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 - **SurrealDB 의 32개를 넘는 묶음 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32)** — recall 의 edge 읽기와 증분 투영의 chunk·edge·document 읽기를 32개씩으로 바꾸고, recurrences 는 키를 한 번 읽은 뒤 400개씩 키로 조회한다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
 - **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
+- **그래프 평가가 엔진이 쓰는 저장소에서 ground 를 읽는다 (C-SUR-EVALREAD1)** — `data/eval/run_eval.py` 가 늘 pg 의 `document`·`edge` 를 읽어 `vector.backend=surreal` 에서는 「0 document rows」로 잴 수 없었다. 이제 `surreal` 이면 SurrealDB 에서 읽고(`BORING_SURREAL_PASSWORD` 필요), pgvector 의 읽기는 그대로다.
+
+- **안내대로 뜬 백업이 되살아나고, `surreal` 복원 중에 엔진이 뜨지 않는다 (C-SUR-RESTOREGUIDE1)** — README 와 `vector-fill`·`vector-check` 안내가 `make backup-db` 뒤 `make backup-surreal PAIR=` 를 말한다. 짝 없는 `.surql` 은 pg 덤프를 보존 개수에서 밀어내지 않는다. `vector.backend=surreal`(또는 못 읽음)이면 `restore-db` 가 엔진을 멈춘 채 두고, `restore-surreal` 은 엔진이 떠 있으면 거절하며 SurrealDB 를 비우는 명령을 알려 준다.
 
 - **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다. 증분을 포기하는 바뀐 청크 상한은 500 에서 20,000 으로 올렸다(약 5만 노트 실측의 손익분기 약 44,000 청크의 절반 아래).
 

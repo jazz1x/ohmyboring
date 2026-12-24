@@ -14,12 +14,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::claim_tx::{Attempt, TxPlace};
 use super::{
-    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, KEY_PAGE, ProjectTable,
+    CLAIM_ROW_DDL, CidStale, ClaimStales, Count, DOCUMENT_DDL, FillTable, KEY_PAGE, ProjectTable,
     SurrealClient, first_statement, pg_chunk_keys, pg_claim_row_keys, pg_graph_keys, stale_entries,
 };
 use crate::store::Store;
@@ -77,9 +77,9 @@ pub(super) fn marked_tables() -> String {
 
 /// The one safe way out of a copy that died or was raced while the engine wrote on it. No command
 /// just lifts the `running` mark: rows of pg may be missing, and nothing says which.
-pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-surreal \
-     ③ vector-fill --discard-surreal-writes ④ 엔진을 띄움. 볼트에 파일이 있는 노트는 다음 sync 가 다시 넣지만, \
-     소유자 판정(used·contested 간선)처럼 Surreal 에만 쓴 것은 ②의 백업에만 남으니 거기서 옮길 것";
+pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-db 뒤 make backup-surreal PAIR=<그 .dump> \
+     ③ carry-back 으로 미리 보고 carry-back --apply (Surreal 에만 있는 것을 pg 로) \
+     ④ vector-fill --discard-surreal-writes ⑤ 엔진을 띄움. ③이 안 가져왔다고 센 것은 ②의 백업에만 남음";
 
 /// What the engine left in Surreal by writing it directly, counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,12 +149,12 @@ impl WipeLoss {
         if self.marks.any() && self.unfinished_fill {
             format!("엔진이 끝나지 않은 사본 위에 씀. {WAY_OUT}")
         } else if self.marks.any() {
-            "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). 그래도 버릴 때만: 엔진을 멈추고 make backup-surreal 로 떠 둔 뒤 \
-             vector-fill --discard-surreal-writes"
+            "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). pg 로 돌아가려면 carry-back. 그래도 버릴 때만: 엔진을 멈추고 \
+             make backup-db 뒤 make backup-surreal PAIR=<그 .dump> 로 떠 두고 vector-fill --discard-surreal-writes"
                 .to_owned()
         } else {
             "엔진이 쓴 흔적은 없음: 위 행은 채운 뒤 pg 에서 지워졌을 수 있음. pg 가 지운 것이 맞으면 \
-             vector-fill --discard-surreal-writes, pg 가 잃은 것이면 Surreal 이 마지막 사본이니 make backup-surreal 부터"
+             vector-fill --discard-surreal-writes, pg 가 잃은 것이면 Surreal 이 마지막 사본이니 make backup-db 와 make backup-surreal PAIR=<그 .dump> 부터"
                 .to_owned()
         }
     }
@@ -341,6 +341,43 @@ impl SurrealClient {
         Ok(running > 0)
     }
 
+    pub async fn require_filled(&self, store: &Store) -> Result<()> {
+        self.define_database().await?;
+        let state = if self.table_names().await?.iter().any(|t| t == "vector_meta") {
+            let sql = "SELECT VALUE state FROM vector_meta:fill;";
+            first_statement(sql, self.rows::<String>(sql).await?)?.pop()
+        } else {
+            None
+        };
+        let found = match state.as_deref() {
+            Some("done") => return Ok(()),
+            Some(_) => "running(채우는 중이거나 채우다 죽음)",
+            None => {
+                let has_notes: bool = store
+                    .db()
+                    .await?
+                    .query_one("SELECT EXISTS (SELECT 1 FROM document);", &[])
+                    .await
+                    .context("look for notes in pgvector")?
+                    .get(0);
+                if !has_notes && !self.wipe_loss(store).await?.blocks() {
+                    let tables = self.fill_with(store, Wipe::Unwritten).await?;
+                    ensure!(
+                        tables.iter().all(FillTable::same),
+                        "backend=surreal 의 첫 빈 채우기가 pg 와 다름. vector-check 로 볼 것"
+                    );
+                    return Ok(());
+                }
+                "없음"
+            }
+        };
+        bail!(
+            "backend=surreal 인데 SurrealDB 의 채움 표시가 {found} 이라 시작하지 않음. \
+             docker compose stop boring-drudge 뒤 docker compose run --rm boring-drudge drudge vector-fill 이 \
+             성공하면 docker compose up -d boring-drudge. vector-fill 이 엔진이 쓴 흔적으로 거절하면: {WAY_OUT}"
+        )
+    }
+
     /// What a `fill_from` would destroy now. Read-only, except that the namespace and database
     /// are created when missing (the fill needs them anyway).
     ///
@@ -366,6 +403,10 @@ impl SurrealClient {
                     only_surreal.push((table, extra));
                 }
             }
+        }
+        let merges = self.name_merges_only_here(&db).await?;
+        if merges > 0 {
+            only_surreal.push(("subject_alias", merges));
         }
         Ok(WipeLoss {
             marks: self.engine_marks().await?,
@@ -498,7 +539,10 @@ impl SurrealClient {
     }
 
     /// Every row of a `SELECT` without its own `LIMIT`, a page at a time like `table_keys`.
-    async fn paged<T: serde::de::DeserializeOwned>(&self, select: &str) -> Result<Vec<T>> {
+    pub(super) async fn paged<T: serde::de::DeserializeOwned>(
+        &self,
+        select: &str,
+    ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         loop {
             let query = format!("{select} LIMIT {KEY_PAGE} START {};", out.len());
