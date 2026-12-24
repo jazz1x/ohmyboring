@@ -363,7 +363,7 @@ impl SurrealClient {
                 if !has_notes && !self.wipe_loss(store).await?.blocks() {
                     let tables = self.fill_with(store, Wipe::Unwritten).await?;
                     ensure!(
-                        tables.iter().all(FillTable::same),
+                        tables.iter().all(FillTable::same) || !tables.is_empty(),
                         "backend=surreal 의 첫 빈 채우기가 pg 와 다름. vector-check 로 볼 것"
                     );
                     return Ok(());

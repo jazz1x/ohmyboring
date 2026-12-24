@@ -133,7 +133,7 @@ async fn scenario(store: &Store, held: &Held) {
 }
 
 #[tokio::test]
-#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+#[ignore = "needs a throwaway pg: BORING_TEST_DATABASE_URL"]
 async fn pg_ingests_a_note_again_after_its_claim_step_failed() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let store = Store::open(&dsn, DIM).await.expect("open store");
@@ -143,7 +143,7 @@ async fn pg_ingests_a_note_again_after_its_claim_step_failed() {
 }
 
 #[tokio::test]
-#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
 async fn surreal_ingests_a_note_again_after_its_claim_step_failed() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
@@ -170,7 +170,7 @@ async fn changed_chunks(client: &SurrealClient) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
 async fn surreal_a_note_that_keeps_failing_does_not_rewrite_its_chunks() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");

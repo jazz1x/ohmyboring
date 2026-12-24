@@ -11,7 +11,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -239,9 +240,13 @@ fn start_engine(rig: &Rig) -> Said {
 }
 
 fn start_engine_at(rig: &Rig, url: &str) -> Said {
+    watch_engine(spawn_engine(rig, url))
+}
+
+fn spawn_engine(rig: &Rig, url: &str) -> (Child, PathBuf) {
     let log = std::env::temp_dir().join(format!("{}.serve.log", rig.name));
     let err = std::fs::File::create(&log).unwrap();
-    let mut child = rig
+    let child = rig
         .command(url, &["serve"])
         .env("BORING_HTTP_ADDR", "127.0.0.1:0")
         .env("BORING_BRIEF_HOUR", "99")
@@ -250,6 +255,10 @@ fn start_engine_at(rig: &Rig, url: &str) -> Said {
         .stderr(Stdio::from(err))
         .spawn()
         .expect("spawn serve");
+    (child, log)
+}
+
+fn watch_engine((mut child, log): (Child, PathBuf)) -> Said {
     let mut ok = false;
     for _ in 0..1200 {
         ok = std::fs::read_to_string(&log)
@@ -392,9 +401,39 @@ async fn a_fill_that_does_not_match_pg_does_not_open_the_store() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    let started = "SELECT VALUE state FROM vector_meta:fill;";
-    while !matches!(rig.surreal.run(started).await, Ok(v) if v[0][0] == "running") {
-        assert!(fill.try_wait().unwrap().is_none(), "ended before the copy");
+    pause_fill_at_claims(&rig, &mut fill).await;
+    rig.surreal
+        .run("DELETE type::record('document', '/w/a.md');")
+        .await
+        .expect("lose a copied row");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+    let out = fill.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && text.contains("DIFFERENT"),
+        "{text}"
+    );
+    assert!(
+        text.contains("저장소는 아직 닫혀") && text.contains("vector.backend 를 pgvector"),
+        "{text}"
+    );
+
+    let state = rig.surreal.run(FILL_STATE).await.unwrap();
+    assert_eq!(state[0][0], "running", "a mismatched copy is not complete");
+    let said = start_engine(&rig);
+    assert!(!said.ok, "{}", said.text);
+    rig.done().await;
+}
+
+const FILL_STATE: &str = "SELECT VALUE state FROM vector_meta:fill;";
+
+async fn pause_fill_at_claims(rig: &Rig, child: &mut Child) {
+    while !matches!(rig.surreal.run(FILL_STATE).await, Ok(v) if v[0][0] == "running") {
+        assert!(child.try_wait().unwrap().is_none(), "ended before the copy");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     rig.pg
@@ -412,31 +451,36 @@ async fn a_fill_that_does_not_match_pg_does_not_open_the_store() {
         == 0
     {
         assert!(
-            fill.try_wait().unwrap().is_none(),
+            child.try_wait().unwrap().is_none(),
             "the fill ended before the claims: nothing was tested"
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    rig.surreal
-        .run("DELETE type::record('document', '/w/a.md');")
-        .await
-        .expect("lose a copied row");
-    rig.pg.batch_execute("COMMIT;").await.unwrap();
-    let out = fill.wait_with_output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !out.status.success() && text.contains("DIFFERENT"),
-        "{text}"
-    );
+}
 
-    let state = rig.surreal.run(started).await.unwrap();
-    assert_eq!(state[0][0], "running", "a mismatched copy is not complete");
-    let said = start_engine(&rig);
-    assert!(!said.ok, "{}", said.text);
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn a_first_empty_fill_that_does_not_match_pg_does_not_start_the_engine() {
+    let rig = Rig::new("firstdiffers").await;
+    rig.pg
+        .batch_execute("DELETE FROM claim; DELETE FROM document;")
+        .await
+        .unwrap();
+    let (mut child, log) = spawn_engine(&rig, &env("BORING_TEST_SURREAL_URL"));
+    pause_fill_at_claims(&rig, &mut child).await;
+    rig.surreal
+        .run("DELETE node;")
+        .await
+        .expect("lose copied rows");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+
+    let said = watch_engine((child, log));
+
+    assert!(
+        !said.ok && said.text.contains("첫 빈 채우기가 pg 와 다름"),
+        "{}",
+        said.text
+    );
     rig.done().await;
 }
 
