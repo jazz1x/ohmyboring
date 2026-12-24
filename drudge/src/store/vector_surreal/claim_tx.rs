@@ -203,7 +203,7 @@ const SLOTS_PER_READ: usize = 24;
 /// They stand where `[subject, predicate] INSIDE $slots` stood: that form is a table scan on
 /// v3.3.5 (`pre_decode_filter: no (unsupported predicate)`, 166,802 rows with their embeddings,
 /// 9.3 seconds); these are read off the `claim_row_slot` index.
-fn slot_filters<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+pub(super) fn slot_filters<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     let set: std::collections::BTreeSet<(&str, &str)> = pairs.into_iter().collect();
     if set.is_empty() {
         return vec!["false".to_owned()];
@@ -517,7 +517,7 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
          LET $slots = array::distinct(SELECT VALUE [subject, predicate] FROM claim_row WHERE source_path = {o});
          {SLOTS_UNCHANGED}
          {BUMP_GUARDS}
-         LET $fslots = array::distinct(SELECT VALUE [subject, predicate] FROM claim_row WHERE source_path = {o} AND kind = 'fact');
+         LET $fslots = array::distinct({fact_slots});
          IF array::len(array::complement($fslots, {facts})) > 0 OR array::len(array::complement({facts}, $fslots)) > 0 {{ THROW {stale}; }};
          {spelled_check}
          LET $slots = {members_lit};
@@ -533,11 +533,24 @@ fn note_sql(newer: &str, older: &str, plan: &NotePlan) -> String {
          {open}
          {bump}
          RETURN array::len($sealed);",
+        fact_slots = fact_slots_select(&o),
         retired = retired_lets(&slot_filters(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         unseal = unseal_groups(&groups),
         open = open_rows_to_claim(&slot_filters(members.iter().map(|(s, p)| (s.as_str(), p.as_str())))),
         bump = claim_dirty_bump("array::len($sealed)"),
         stale = text(SPLIT_STALE),
+    )
+}
+
+pub(super) fn fact_slots_select(note: &str) -> String {
+    format!(
+        "SELECT VALUE [subject, predicate] FROM claim_row WITH INDEX claim_row_path WHERE source_path = {note} AND kind = 'fact'"
+    )
+}
+
+pub(super) fn unseal_select(filter: &str, stamps: &str) -> String {
+    format!(
+        "SELECT VALUE id FROM claim_row WITH INDEX claim_row_slot WHERE ({filter}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = array::max({stamps})"
     )
 }
 
@@ -558,7 +571,7 @@ fn unseal_groups(groups: &[SlotGroup]) -> String {
                 union_of(fs, |f| format!("SELECT VALUE valid_from_us FROM claim_row WHERE ({f}) AND !(source_path INSIDE $retired) ORDER BY valid_from_us DESC LIMIT 1"))
             };
             let unseal = |fs: &[String], lv: &str| {
-                union_of(fs, |f| format!("SELECT VALUE id FROM claim_row WHERE ({f}) AND kind = 'fact' AND superseded_us != NONE AND valid_from_us = array::max({lv})"))
+                union_of(fs, |f| unseal_select(f, lv))
             };
             let (lc, lo) = (newest(&c), newest(&o));
             let (uc, uo) = (unseal(&c, &format!("$lc{i}")), unseal(&o, &format!("$lo{i}")));

@@ -17,10 +17,12 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use super::claim_tx::{fact_slots_select, slot_filters, unseal_select};
 use super::reads::en_us_order;
 use super::{
     Count, INFORMATIVE_VALUE_CHARS, RegisterAsk, SurrealClient, TAUTOLOGICAL_PREDICATES,
-    first_statement, index_batches, micros_to_time, now_micros, register_where, text, texts,
+    first_statement, index_batches, micros_to_time, now_micros, register_matching, register_where,
+    text, texts,
 };
 use crate::claim_priors::{ClaimPrior, prior_of};
 use crate::claim_source::{ClaimRow, ListRow};
@@ -28,7 +30,7 @@ use crate::frontmatter::Claim;
 use crate::rules::RuleRow;
 use crate::split_subjects::{SAMPLE_LIMIT, SAMPLE_VALUE_CHARS, Sample};
 use crate::store::{
-    AnchorCheckRow, AnchorCheckWatermark, ClaimEraCounts, RegisterRow, RegisterRows,
+    AnchorCheckRow, AnchorCheckWatermark, CLAIM_BATCH, ClaimEraCounts, RegisterRow, RegisterRows,
     STALE_HORIZON_DAYS, UnpinnedAnchorRow,
 };
 
@@ -71,6 +73,13 @@ impl NoteClaim {
             self.project,
         ))
     }
+}
+
+#[derive(Deserialize)]
+struct HeldClaim {
+    cid: String,
+    #[serde(flatten)]
+    claim: NoteClaim,
 }
 
 #[derive(Default, Deserialize)]
@@ -190,21 +199,7 @@ impl SurrealClient {
         predicates: &[String],
         exclude_origins: &[String],
     ) -> Result<Vec<Claim>> {
-        let ask = RegisterAsk {
-            k: 0,
-            project: None,
-            kinds: None,
-            exclude_origins,
-        };
-        let sql = format!(
-            "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
-               FROM claim_row
-              WHERE {} AND kind = 'decision' AND subject = {} AND predicate IN {}
-              ORDER BY predicate ASC, valid_from_us DESC;",
-            register_where(&ask),
-            text(subject),
-            texts(predicates),
-        );
+        let sql = north_star_sql(subject, predicates, exclude_origins);
         let rows: Vec<NoteClaim> = first_statement(&sql, self.rows::<NoteClaim>(&sql).await?)?;
         let mut seen = HashSet::new();
         Ok(rows
@@ -229,16 +224,7 @@ impl SurrealClient {
         ask: &RegisterAsk<'_>,
         older_than_days: i64,
     ) -> Result<RegisterRows> {
-        let now = now_micros()?;
-        let sql = format!(
-            "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
-               FROM claim_row
-              WHERE {} AND valid_from_us < {} AND valid_from_us >= {}
-              ORDER BY valid_from_us ASC, source_path ASC, subject ASC, predicate ASC;",
-            register_where(ask),
-            now - older_than_days.saturating_mul(DAY_US),
-            now - STALE_HORIZON_DAYS * DAY_US,
-        );
+        let sql = stalled_sql(ask, older_than_days, now_micros()?);
         let window: Vec<NoteClaim> = first_statement(&sql, self.rows::<NoteClaim>(&sql).await?)?;
         let mut notes = HashSet::new();
         let oldest: Vec<NoteClaim> = window
@@ -266,24 +252,22 @@ impl SurrealClient {
         per_doc: i64,
     ) -> Result<HashMap<String, RegisterRows>> {
         let doc_ids: Vec<String> = asked.iter().map(|(id, _)| id.clone()).collect();
-        let edge_sql = format!(
-            "SELECT src, dst FROM edge WHERE kind = 'claims' AND src IN {};",
-            texts(&doc_ids)
-        );
-        let edges: Vec<EdgeEnd> =
-            first_statement(&edge_sql, self.rows::<EdgeEnd>(&edge_sql).await?)?;
+        let edges: Vec<EdgeEnd> = self
+            .rows_in_requests::<EdgeEnd>(&declared_edge_reads(&doc_ids))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
         let dsts: HashSet<String> = edges.iter().map(|e| e.dst.clone()).collect();
         let dst_list: Vec<String> = dsts.into_iter().collect();
-        // `origin != NONE` is pg's inner join on the note the claim was read from
-        let claim_sql = format!(
-            "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
-               FROM claim_row
-              WHERE superseded_us = NONE AND origin != NONE
-                AND string::concat('claim:', subject, ':', predicate) IN {};",
-            texts(&dst_list),
-        );
-        let claims: Vec<NoteClaim> =
-            first_statement(&claim_sql, self.rows::<NoteClaim>(&claim_sql).await?)?;
+        let mut held: Vec<HeldClaim> = self
+            .rows_in_requests::<HeldClaim>(&declared_claim_reads(&dst_list))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        held.sort_by(|a, b| a.cid.cmp(&b.cid));
+        let claims: Vec<NoteClaim> = held.into_iter().map(|h| h.claim).collect();
         let mut by_node: HashMap<String, Vec<&NoteClaim>> = HashMap::new();
         for c in &claims {
             by_node
@@ -460,10 +444,8 @@ impl SurrealClient {
 
     /// `Store::rule_rows`: current `rule` claims by subject, newest first inside a subject.
     pub async fn rule_rows(&self) -> Result<Vec<RuleRow>> {
-        let sql = "SELECT subject, predicate, value, source_path, valid_from_us FROM claim_row
-                    WHERE kind = 'rule' AND superseded_us = NONE
-                    ORDER BY valid_from_us DESC, predicate ASC, source_path ASC;";
-        let mut rows: Vec<RuleClaim> = first_statement(sql, self.rows::<RuleClaim>(sql).await?)?;
+        let mut rows: Vec<RuleClaim> =
+            first_statement(RULE_SQL, self.rows::<RuleClaim>(RULE_SQL).await?)?;
         // stable: the newest-first order survives inside a subject
         rows.sort_by(|a, b| en_us_order(&a.subject, &b.subject));
         Ok(rows
@@ -650,6 +632,126 @@ impl SurrealClient {
                 })
             })
             .collect()
+    }
+}
+
+const RULE_SQL: &str =
+    "SELECT cid, subject, predicate, value, source_path, valid_from_us FROM claim_row
+                    WHERE kind = 'rule' AND superseded_us = NONE
+                    ORDER BY valid_from_us DESC, predicate ASC, source_path ASC, cid ASC;";
+
+fn north_star_sql(subject: &str, predicates: &[String], exclude_origins: &[String]) -> String {
+    let ask = RegisterAsk {
+        k: 0,
+        project: None,
+        kinds: None,
+        exclude_origins,
+    };
+    format!(
+        "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+           FROM claim_row WITH INDEX claim_row_slot
+          WHERE {} AND kind = 'decision' AND subject = {} AND predicate IN {}
+          ORDER BY predicate ASC, valid_from_us DESC, cid ASC;",
+        register_where(&ask),
+        text(subject),
+        texts(predicates),
+    )
+}
+
+fn stalled_sql(ask: &RegisterAsk<'_>, older_than_days: i64, now: i64) -> String {
+    format!(
+        "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+           FROM claim_row
+          WHERE {} AND valid_from_us < {} AND valid_from_us >= {}
+          ORDER BY valid_from_us ASC, source_path ASC, subject ASC, predicate ASC, cid ASC;",
+        register_where(ask),
+        now - older_than_days.saturating_mul(DAY_US),
+        now - STALE_HORIZON_DAYS * DAY_US,
+    )
+}
+
+fn declared_edge_reads(doc_ids: &[String]) -> Vec<String> {
+    doc_ids
+        .chunks(CLAIM_BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT src, dst FROM edge WHERE kind = 'claims' AND src IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn slot_candidates(node: &str) -> impl Iterator<Item = (&str, &str)> {
+    node.strip_prefix("claim:").into_iter().flat_map(|rest| {
+        rest.match_indices(':')
+            .map(move |(at, _)| (&rest[..at], &rest[at + 1..]))
+    })
+}
+
+fn declared_claim_reads(dsts: &[String]) -> Vec<String> {
+    let slots: Vec<(&str, &str)> = dsts.iter().flat_map(|d| slot_candidates(d)).collect();
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    // `origin != NONE` is pg's inner join on the note the claim was read from
+    slot_filters(slots)
+        .iter()
+        .map(|slot| {
+            format!(
+                "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+                   FROM claim_row
+                  WHERE ({slot}) AND superseded_us = NONE AND origin != NONE;"
+            )
+        })
+        .collect()
+}
+
+impl SurrealClient {
+    #[doc(hidden)]
+    pub async fn explain_claim_reads(
+        &self,
+        ask: &RegisterAsk<'_>,
+        doc_ids: &[String],
+        dsts: &[String],
+    ) -> Result<Vec<(&'static str, String)>> {
+        let now = now_micros()?;
+        let note = text("/explain.md");
+        let predicates = ["goal".to_owned(), "check".to_owned()];
+        let mut reads = vec![
+            ("rules", RULE_SQL.to_owned()),
+            ("register", register_matching(ask)),
+            ("stalled", stalled_sql(ask, 7, now)),
+            (
+                "north star",
+                north_star_sql("explain", &predicates, ask.exclude_origins),
+            ),
+            ("fact slots", fact_slots_select(&note)),
+            (
+                "unseal",
+                unseal_select("(subject = \"explain\" AND predicate = \"p\")", "[1]"),
+            ),
+        ];
+        reads.extend(
+            declared_edge_reads(doc_ids)
+                .into_iter()
+                .map(|sql| ("declared edges", sql)),
+        );
+        reads.extend(
+            declared_claim_reads(dsts)
+                .into_iter()
+                .map(|sql| ("declared claims", sql)),
+        );
+        let mut plans = Vec::with_capacity(reads.len());
+        for (what, sql) in reads {
+            let explain = format!("{} EXPLAIN;", sql.trim_end().trim_end_matches(';'));
+            let answers = self.run(&explain).await?;
+            plans.push((
+                what,
+                answers.last().map_or_else(String::new, ToString::to_string),
+            ));
+        }
+        Ok(plans)
     }
 }
 
