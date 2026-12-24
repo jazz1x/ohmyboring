@@ -17,6 +17,7 @@
 //! They work on Surreal's own rows: `claim_row` (every claim, sealed ones too), the vector `claim`
 //! table (open claims with an embedding), `document` and `edge`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -254,7 +255,10 @@ pub(super) struct LetPart {
     var: &'static str,
     selects: Vec<String>,
     distinct: bool,
+    batched: Option<&'static str>,
 }
+
+const EDGE_KEYS_PER_READ: usize = 32;
 
 impl LetPart {
     fn new(var: &'static str, selects: Vec<String>, distinct: bool) -> Self {
@@ -262,7 +266,13 @@ impl LetPart {
             var,
             selects,
             distinct,
+            batched: None,
         }
+    }
+
+    fn batched_over(mut self, list: &'static str) -> Self {
+        self.batched = Some(list);
+        self
     }
 
     pub(super) fn selects(&self) -> &[String] {
@@ -274,8 +284,14 @@ impl LetPart {
             var,
             selects,
             distinct,
+            batched,
         } = self;
-        let value = union_of(selects, ToOwned::to_owned);
+        let mut value = union_of(selects, ToOwned::to_owned);
+        if let Some(list) = batched {
+            value = format!(
+                "array::flatten(array::map(array::clump(${list}, {EDGE_KEYS_PER_READ}), |${list}| ({value})))"
+            );
+        }
         if *distinct {
             format!("LET ${var} = array::distinct({value});")
         } else {
@@ -289,10 +305,10 @@ pub(super) fn retired_parts(filters: &[String]) -> Vec<LetPart> {
     vec![
         LetPart::new("paths", per(|f| format!("SELECT VALUE source_path FROM claim_row WHERE ({f})")), true),
         LetPart::new("dsts", per(|f| format!("SELECT VALUE string::concat('doc:', source_path) FROM claim_row WHERE ({f})")), true),
-        LetPart::new("srcs", vec!["SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts".to_owned()], true),
+        LetPart::new("srcs", vec!["SELECT VALUE string::slice(src, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts".to_owned()], true).batched_over("dsts"),
         LetPart::new("src_docs", vec!["SELECT VALUE source_path FROM array::map($srcs, |$p| type::record('document', $p)) WHERE source_path != NONE".to_owned()], false),
         LetPart::new("owners", vec!["SELECT VALUE source_path FROM array::map(array::union($paths, $srcs), |$p| type::record('document', $p)) WHERE author = 'owner'".to_owned()], false),
-        LetPart::new("retired", vec!["SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners))".to_owned()], false),
+        LetPart::new("retired", vec!["SELECT VALUE string::slice(dst, 4) FROM edge WHERE kind = 'supersedes' AND dst INSIDE $dsts AND string::slice(src, 4) INSIDE $src_docs AND (string::slice(src, 4) INSIDE $owners OR !(string::slice(dst, 4) INSIDE $owners))".to_owned()], false).batched_over("dsts"),
     ]
 }
 
@@ -696,6 +712,107 @@ struct PairRow {
     predicate: String,
 }
 
+#[derive(Deserialize)]
+struct SweepRow {
+    subject: String,
+    predicate: String,
+    source_path: String,
+    superseded_us: Option<i64>,
+    valid_from_us: i64,
+    kind: String,
+    unmirrored: bool,
+}
+
+#[derive(Deserialize)]
+struct AuthorRow {
+    source_path: String,
+    author: Option<String>,
+}
+
+/// The edges `seal_note` would write something for: `older` holds an open row, or a row of a slot
+/// it reaches is missing from the vector table, or one of its fact slots is out of line
+/// (`out_of_line`). A seal only ever narrows this set, so it is planned once for all edges.
+fn edges_with_seal_work<'a>(
+    edges: &'a [(String, String)],
+    rows: &[SweepRow],
+    authors: &[AuthorRow],
+) -> Vec<(&'a str, &'a str)> {
+    let owner_of: HashMap<&str, bool> = authors
+        .iter()
+        .map(|a| (a.source_path.as_str(), a.author.as_deref() == Some("owner")))
+        .collect();
+    let retired: HashSet<&str> = edges
+        .iter()
+        .filter(|(newer, older)| {
+            owner_of.get(newer.as_str()).is_some_and(|newer_owner| {
+                *newer_owner || !owner_of.get(older.as_str()).copied().unwrap_or(false)
+            })
+        })
+        .map(|(_, older)| older.as_str())
+        .collect();
+    let mut of_note: HashMap<&str, Vec<&SweepRow>> = HashMap::new();
+    let mut of_slot: HashMap<String, Vec<&SweepRow>> = HashMap::new();
+    let mut unmirrored_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for row in rows {
+        of_note.entry(&row.source_path).or_default().push(row);
+        of_slot
+            .entry(guard_key(&row.subject, &row.predicate))
+            .or_default()
+            .push(row);
+        if row.unmirrored {
+            unmirrored_pairs.insert((&row.subject, &row.predicate));
+        }
+    }
+    let slot_has_work: HashMap<&str, bool> = of_slot
+        .iter()
+        .map(|(key, slot)| {
+            (
+                key.as_str(),
+                slot.iter().any(|r| r.unmirrored) || out_of_line(slot, &retired),
+            )
+        })
+        .collect();
+    edges
+        .iter()
+        .filter(|(_, older)| {
+            of_note.get(older.as_str()).is_some_and(|held| {
+                held.iter().any(|r| {
+                    r.superseded_us.is_none()
+                        || unmirrored_pairs.contains(&(r.subject.as_str(), r.predicate.as_str()))
+                        || (r.kind == "fact"
+                            && slot_has_work
+                                .get(guard_key(&r.subject, &r.predicate).as_str())
+                                .copied()
+                                .unwrap_or(false))
+                })
+            })
+        })
+        .map(|(newer, older)| (newer.as_str(), older.as_str()))
+        .collect()
+}
+
+/// Whether `unseal_groups` would reopen a row of this canon slot: a sealed fact row at the latest
+/// `valid_from` of the rows no edge retired, the canon-spelled ones ranking first.
+fn out_of_line(slot: &[&SweepRow], retired: &HashSet<&str>) -> bool {
+    let spelled =
+        |r: &SweepRow| r.subject == canon(&r.subject) && r.predicate == canon(&r.predicate);
+    let latest = |canon_spelled: bool| {
+        slot.iter()
+            .filter(|r| spelled(r) == canon_spelled && !retired.contains(r.source_path.as_str()))
+            .map(|r| r.valid_from_us)
+            .max()
+    };
+    let Some((side, at)) = latest(true)
+        .map(|at| (true, at))
+        .or_else(|| latest(false).map(|at| (false, at)))
+    else {
+        return false;
+    };
+    slot.iter().any(|r| {
+        spelled(r) == side && r.kind == "fact" && r.superseded_us.is_some() && r.valid_from_us == at
+    })
+}
+
 impl SurrealClient {
     /// `claim_row.via` marks a row a Surreal write made or moved (`'surreal'`); `claim_row_diff`
     /// (the Z4 compare against pg) skips marked rows. Since C0b1 bundle 3 no pass copies pg's
@@ -898,6 +1015,38 @@ impl SurrealClient {
             })
         })
         .await
+    }
+
+    /// `seal_note` over every `(newer, older)` of `edges` it can change anything for
+    /// (`edges_with_seal_work`, planned from one read before the first seal). Returns the claims
+    /// sealed.
+    ///
+    /// # Errors
+    /// A read failed, or one edge's seal did; the seals before it stay.
+    pub async fn seal_edges(&self, edges: &[(String, String)]) -> Result<usize> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_via_field().await?;
+        let query = "SELECT subject, predicate, source_path, superseded_us, valid_from_us, kind, \
+                     (superseded_us = NONE AND embedding != NONE AND origin != NONE AND project != NONE \
+                      AND !record::exists(type::record('claim', cid))) AS unmirrored FROM claim_row;";
+        let rows: Vec<SweepRow> =
+            super::first_statement(query, self.rows::<SweepRow>(query).await?)?;
+        let query = "SELECT source_path, author FROM document;";
+        let authors: Vec<AuthorRow> =
+            super::first_statement(query, self.rows::<AuthorRow>(query).await?)?;
+        let due = edges_with_seal_work(edges, &rows, &authors);
+        eprintln!(
+            "seal sweep: {} of {} supersedes edges have work",
+            due.len(),
+            edges.len()
+        );
+        let mut total = 0_usize;
+        for (newer, older) in due {
+            total += self.seal_note(newer, older).await?;
+        }
+        Ok(total)
     }
 
     /// Seal every current claim of `older` under the note `newer` that replaced it, and hand each
