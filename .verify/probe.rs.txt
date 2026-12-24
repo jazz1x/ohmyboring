@@ -314,3 +314,22 @@ async fn timing_on_a_large_repository() {
     timed(&c, "source-after", BY_SOURCE).await;
     timed(&c, "source-only-its-index", &BY_SOURCE.replace("FROM code_relation", "FROM code_relation WITH INDEX code_relation_source")).await;
 }
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn relations_of_vanished_and_rewritten_files_go() {
+    let c = client("probe_delete");
+    let mut store = code_store(&c);
+    let root = tempdir().unwrap();
+    for f in ["a", "b", "c"] {
+        fs::write(root.path().join(format!("{f}.rs")), format!("pub fn {f}1() {{ {f}2(); {f}2() }}\npub fn {f}2() {{ {f}1() }}\n")).unwrap();
+    }
+    let src = CodeIndexSource::new("del", "Test del".to_string(), root.path().to_path_buf(), CodeLanguage::Rust, true).unwrap();
+    let per_file = "SELECT file_id, count() AS n FROM code_relation WITH NOINDEX GROUP BY file_id;";
+    sync_repository(&mut store, &src).await.expect("first");
+    println!("DELETE-PROBE before {}", one(&c, per_file).await);
+    fs::write(root.path().join("a.rs"), "pub fn z() {}\n").unwrap();
+    fs::remove_file(root.path().join("b.rs")).unwrap();
+    let r = sync_repository(&mut store, &src).await.expect("second");
+    println!("DELETE-PROBE changed {} deleted {} after {}", r.changed, r.deleted, one(&c, per_file).await);
+}
