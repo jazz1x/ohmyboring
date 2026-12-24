@@ -1,3 +1,4 @@
+import json
 import pathlib
 import re
 import subprocess
@@ -41,26 +42,30 @@ elif part != "fixed":
 
 source.write_text(text)
 
-command = [
-    "cargo",
-    "test",
-    "--manifest-path",
-    "drudge/Cargo.toml",
-    "--lib",
-    "neighbour_race",
-    "--",
-    "--ignored",
-]
+built = subprocess.run(
+    ["cargo", "test", "--manifest-path", "drudge/Cargo.toml", "--lib", "--no-run", "--message-format=json"],
+    capture_output=True,
+    text=True,
+)
+assert built.returncode == 0, built.stderr[-4000:]
+binary = [
+    message["executable"]
+    for message in map(json.loads, built.stdout.splitlines())
+    if message.get("executable") and message["target"]["name"] == "drudge"
+][0]
+command = [binary, "neighbour_race", "--ignored"]
 if part == "old-grid":
     command.append("--nocapture")
-listing = subprocess.run(command + ["--list"], capture_output=True, text=True)
+listing = subprocess.run(command + ["--list"], capture_output=True, text=True, cwd="drudge")
 assert listing.returncode == 0, listing.stderr[-4000:]
 print(listing.stdout)
 
+repeats = 500 if part in ("fixed", "old-grid") else 50
 red = {}
 diags = {}
-for n in range(1, 51):
-    run = subprocess.run(command, capture_output=True, text=True)
+messages = {}
+for n in range(1, repeats + 1):
+    run = subprocess.run(command, capture_output=True, text=True, cwd="drudge")
     out = run.stdout + run.stderr
     summary = re.findall(r"test result: .*", out)
     assert summary and "running 0 tests" not in out, out[-4000:]
@@ -69,8 +74,16 @@ for n in range(1, 51):
         red[name] = red.get(name, 0) + 1
     for line in re.findall(r"DIAG .*", out):
         diags[line] = diags.get(line, 0) + 1
+    for name, detail in re.findall(r"---- (\S+) stdout ----\n(.*?)(?=\n----|\nfailures:|\nnote:)", out, re.S):
+        key = name.rsplit("::", 1)[-1] + " | " + re.sub(r"thread .*panicked at \S+\n", "", detail[-400:])
+        messages[key] = messages.get(key, 0) + 1
     print(n, run.returncode, summary[-1], failed, flush=True)
+    for line in re.findall(r"DIAG .*", out):
+        print(n, line, flush=True)
     assert run.returncode == 0 or failed, out[-4000:]
+
+for key, count in messages.items():
+    print("MESSAGE", count, key.replace("\n", " / "))
 
 print("PART", part, "RED", red)
 print("PART", part, "DIAG", diags)
