@@ -112,6 +112,13 @@ async fn pg_hnsw_answers_fewer_rows_than_the_table_holds() {
     put(&pg, "many", 3000, 0.9).await;
     db.batch_execute("VACUUM ANALYZE chunk;").await.unwrap();
     report(&dsn, &db, "3000 live, none deleted, analyzed").await;
+    db.batch_execute("ALTER DATABASE boring SET enable_seqscan = off;")
+        .await
+        .unwrap();
+    report(&dsn, &db, "3000 live, none deleted, forced index").await;
+    db.batch_execute("ALTER DATABASE boring RESET enable_seqscan;")
+        .await
+        .unwrap();
     db.batch_execute(
         "ALTER TABLE chunk RESET (autovacuum_enabled); TRUNCATE claim, document CASCADE;",
     )
