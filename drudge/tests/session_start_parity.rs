@@ -286,12 +286,11 @@ fn stderr_shape(text: &str) -> Vec<String> {
 
 async fn serve(script: &Map<String, Value>, dead: bool) -> (String, Seen) {
     let seen: Seen = Arc::default();
+    if dead {
+        return ("http://127.0.0.1:1".to_owned(), seen);
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    if dead {
-        drop(listener);
-        return (url, seen);
-    }
     let app = Router::new().fallback(answer).with_state(Door {
         script: Arc::new(script.clone()),
         seen: seen.clone(),
