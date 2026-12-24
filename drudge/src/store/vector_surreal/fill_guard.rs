@@ -78,8 +78,8 @@ pub(super) fn marked_tables() -> String {
 /// The one safe way out of a copy that died or was raced while the engine wrote on it. No command
 /// just lifts the `running` mark: rows of pg may be missing, and nothing says which.
 pub const WAY_OUT: &str = "푸는 순서: ① 엔진을 멈춤(docker compose stop boring-drudge) ② make backup-surreal \
-     ③ vector-fill --discard-surreal-writes ④ 엔진을 띄움. 볼트에 파일이 있는 노트는 다음 sync 가 다시 넣지만, \
-     소유자 판정(used·contested 간선)처럼 Surreal 에만 쓴 것은 ②의 백업에만 남으니 거기서 옮길 것";
+     ③ carry-back 으로 미리 보고 carry-back --apply (Surreal 에만 있는 것을 pg 로) \
+     ④ vector-fill --discard-surreal-writes ⑤ 엔진을 띄움. ③이 안 가져왔다고 센 것은 ②의 백업에만 남음";
 
 /// What the engine left in Surreal by writing it directly, counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,8 +149,8 @@ impl WipeLoss {
         if self.marks.any() && self.unfinished_fill {
             format!("엔진이 끝나지 않은 사본 위에 씀. {WAY_OUT}")
         } else if self.marks.any() {
-            "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). 그래도 버릴 때만: 엔진을 멈추고 make backup-surreal 로 떠 둔 뒤 \
-             vector-fill --discard-surreal-writes"
+            "엔진이 Surreal 에 직접 쓴 뒤임(전환 뒤). pg 로 돌아가려면 carry-back. 그래도 버릴 때만: 엔진을 멈추고 \
+             make backup-surreal 로 떠 둔 뒤 vector-fill --discard-surreal-writes"
                 .to_owned()
         } else {
             "엔진이 쓴 흔적은 없음: 위 행은 채운 뒤 pg 에서 지워졌을 수 있음. pg 가 지운 것이 맞으면 \
@@ -498,7 +498,10 @@ impl SurrealClient {
     }
 
     /// Every row of a `SELECT` without its own `LIMIT`, a page at a time like `table_keys`.
-    async fn paged<T: serde::de::DeserializeOwned>(&self, select: &str) -> Result<Vec<T>> {
+    pub(super) async fn paged<T: serde::de::DeserializeOwned>(
+        &self,
+        select: &str,
+    ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         loop {
             let query = format!("{select} LIMIT {KEY_PAGE} START {};", out.len());
