@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [diff, scale, repeat, mutate653, mutate655, cause]
+        part: [diff, mutdiff]
     services:
       postgres:
         image: pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc

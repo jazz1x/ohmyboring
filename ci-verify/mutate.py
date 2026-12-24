@@ -87,4 +87,5 @@ def main(which):
         file.write_text(text)
 
 
-main(sys.argv[1])
+if __name__ == "__main__":
+    main(sys.argv[1])

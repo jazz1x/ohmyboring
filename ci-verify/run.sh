@@ -71,6 +71,17 @@ repeat)
   done
   echo "green $green/20"
   ;;
+mutdiff)
+  surreal memory
+  git worktree add -q "$RUNNER_TEMP/old" "$base"
+  cp drudge/tests/zz_v648_diff.rs "$RUNNER_TEMP/old/drudge/tests/"
+  old=$(driver "$RUNNER_TEMP/old" "$RUNNER_TEMP/old-target")
+  mkdir -p "$RUNNER_TEMP/out"
+  export V648_OUT=$RUNNER_TEMP/out V648_FROM=0 V648_TO=6
+  V648_MODE=seed "$old" v648_diff --ignored --exact
+  V648_MODE=query V648_TAG=old "$old" v648_diff --ignored --exact
+  python3 ci-verify/mutdiff.py
+  ;;
 mutate653)
   surreal memory
   python3 ci-verify/mutate.py 653
