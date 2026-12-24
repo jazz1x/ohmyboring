@@ -171,6 +171,18 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
         "{}",
         control[0]
     );
+    let control = client
+        .run(&format!(
+            "SELECT count() AS n FROM chunk WHERE source_path IN {} GROUP ALL EXPLAIN;",
+            json!(values[..33])
+        ))
+        .await
+        .expect("count control");
+    assert!(
+        !control[0].to_string().contains("IndexCountScan"),
+        "{}",
+        control[0]
+    );
 }
 
 #[tokio::test]
