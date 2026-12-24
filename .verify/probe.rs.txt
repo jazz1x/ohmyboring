@@ -1,0 +1,279 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::fs;
+use std::time::Instant;
+
+use drudge::code_index::{CodeIndexStore, sync_repository};
+use drudge::config::{CodeIndexSource, CodeLanguage, SurrealConfig};
+use drudge::store::SurrealClient;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const DEAD_PG: &str = "postgresql://nobody:nobody@127.0.0.1:1/none";
+const INDEXES: [(&str, &str); 3] = [
+    ("code_relation", "code_relation_file"),
+    ("code_relation", "code_relation_source"),
+    ("code_symbol", "code_symbol_file"),
+];
+
+fn client(namespace: &str) -> SurrealClient {
+    let config: SurrealConfig = serde_json::from_value(json!({
+        "url": std::env::var("PROBE_SURREAL_URL").expect("PROBE_SURREAL_URL"),
+        "namespace": namespace,
+        "database": namespace,
+    }))
+    .unwrap();
+    SurrealClient::new(config.settings(&|k| std::env::var(k).ok()).unwrap()).unwrap()
+}
+
+fn code_store(client: &SurrealClient) -> CodeIndexStore {
+    CodeIndexStore::connect(DEAD_PG)
+        .unwrap()
+        .with_surreal(Some(client.clone()))
+}
+
+async fn drop_indexes(c: &SurrealClient) {
+    for (t, i) in INDEXES {
+        c.run(&format!("REMOVE INDEX IF EXISTS {i} ON {t};"))
+            .await
+            .unwrap();
+    }
+}
+
+async fn info(c: &SurrealClient, t: &str, i: &str) -> String {
+    match c.run(&format!("INFO FOR INDEX {i} ON {t};")).await {
+        Ok(v) => v[0].to_string(),
+        Err(e) => format!("ERR {e}"),
+    }
+}
+
+async fn one(c: &SurrealClient, sql: &str) -> Value {
+    c.run(sql).await.unwrap().remove(0)
+}
+
+async fn len(c: &SurrealClient, sql: &str) -> Result<usize, String> {
+    match c.run(sql).await {
+        Ok(v) => Ok(v[0].as_array().map_or(0, Vec::len)),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+async fn dump_reads(c: &SurrealClient, repo: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!("{:?}", c.code_status(Some(repo)).await.map(|v| v.len())));
+    out.push(
+        serde_json::to_string(&c.code_search("a", Some(repo)).await.unwrap()).unwrap_or_default(),
+    );
+    let ids = one(
+        c,
+        &format!("SELECT VALUE cid FROM code_symbol WHERE repository_id = '{repo}' ORDER BY cid;"),
+    )
+    .await;
+    for id in ids.as_array().unwrap() {
+        let d = c.code_symbol(id.as_str().unwrap()).await.unwrap();
+        out.push(serde_json::to_string(&d).unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn plans_and_equal_reads() {
+    let c = client("probe_plans");
+    let mut store = code_store(&c);
+    let root = tempdir().unwrap();
+    for f in 0..40 {
+        fs::write(
+            root.path().join(format!("f{f}.rs")),
+            format!(
+                "use std::fmt;\npub fn a{f}() {{ b{f}(); a0(); b{f}(); }}\npub fn b{f}() {{ a{f}() }}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let src = CodeIndexSource::new(
+        "plans",
+        "Test plans".to_string(),
+        root.path().to_path_buf(),
+        CodeLanguage::Rust,
+        true,
+    )
+    .unwrap();
+    sync_repository(&mut store, &src).await.expect("fill");
+    let fid = one(&c, "SELECT VALUE file_id FROM code_relation WHERE repository_id = 'plans' LIMIT 1;")
+        .await[0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sid = one(&c, "SELECT VALUE source_symbol_id FROM code_relation WHERE repository_id = 'plans' LIMIT 1;")
+        .await[0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let statements = [
+        format!("DELETE code_relation WHERE repository_id = 'plans' AND file_id INSIDE ['{fid}']"),
+        format!("DELETE (SELECT VALUE id FROM code_relation WHERE repository_id = 'plans' AND file_id = '{fid}')"),
+        format!("SELECT VALUE id FROM code_relation WHERE repository_id = 'plans' AND file_id = '{fid}'"),
+        format!("SELECT VALUE id FROM code_symbol WHERE repository_id = 'plans' AND file_id = '{fid}'"),
+        format!("SELECT kind FROM code_relation WHERE repository_id = 'plans' AND source_symbol_id = '{sid}'"),
+        "DELETE type::record('code_file', 'nope')".to_string(),
+    ];
+    drop_indexes(&c).await;
+    for s in &statements {
+        if s.starts_with("SELECT") {
+            println!("PLAN-BEFORE {s} => {:?}", c.run(&format!("{s} EXPLAIN;")).await);
+        } else {
+            println!("PLAN-BEFORE {s} => {:?}", c.run(&format!("{s} EXPLAIN FULL;")).await);
+        }
+    }
+    let before = dump_reads(&c, "plans").await;
+    c.code_file_rows("plans").await.unwrap();
+    for (t, i) in INDEXES {
+        println!("INDEX {i}: {}", info(&c, t, i).await);
+    }
+    println!("TABLE code_relation: {}", one(&c, "INFO FOR TABLE code_relation;").await);
+    for s in &statements {
+        println!("PLAN-AFTER {s} => {:?}", c.run(&format!("{s} EXPLAIN;")).await);
+    }
+    let after = dump_reads(&c, "plans").await;
+    println!("reads compared: {} values", before.len());
+    assert_eq!(before, after, "reads differ with the indexes");
+    let t = Instant::now();
+    c.code_file_rows("plans").await.unwrap();
+    println!("second ensure took {:?}", t.elapsed());
+}
+
+const BATCH: usize = 2000;
+
+async fn bulk(c: &SurrealClient, rows: usize) {
+    c.code_file_rows("r").await.unwrap();
+    drop_indexes(c).await;
+    let t = Instant::now();
+    for b in 0..rows / BATCH {
+        let from = b * BATCH;
+        let to = from + BATCH;
+        c.run(&format!(
+            "FOR $i IN {from}..{to} {{ UPSERT type::record('code_relation', string::concat('r', <string>$i)) \
+             SET repository_id = 'r', file_id = string::concat('f', <string>($i % 100)), \
+             source_symbol_id = string::concat('s', <string>($i % 500)), kind = 'calls', \
+             start_byte = $i, end_byte = $i + 1; }};"
+        ))
+        .await
+        .unwrap();
+    }
+    println!("inserted {rows} rows in {:?}", t.elapsed());
+}
+
+const BY_FILE: &str =
+    "SELECT VALUE id FROM code_relation WHERE repository_id = 'r' AND file_id = 'f7'";
+const BY_SOURCE: &str =
+    "SELECT VALUE id FROM code_relation WHERE repository_id = 'r' AND source_symbol_id = 's7'";
+
+async fn noindex(c: &SurrealClient, q: &str) -> usize {
+    len(c, &q.replace("FROM code_relation", "FROM code_relation WITH NOINDEX"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn reads_and_writes_while_building() {
+    let c = client("probe_build");
+    bulk(&c, 200_000).await;
+    let (want_f, want_s) = (noindex(&c, BY_FILE).await, noindex(&c, BY_SOURCE).await);
+    let start = Instant::now();
+    let builder = c.clone();
+    let ensure = tokio::spawn(async move { builder.code_file_rows("r").await.map(|_| Instant::now()) });
+    let (mut polls, mut wrong, mut errors, mut extra) = (0, Vec::new(), Vec::new(), 0usize);
+    while !ensure.is_finished() {
+        let status = info(&c, "code_relation", "code_relation_file").await;
+        let status_s = info(&c, "code_relation", "code_relation_source").await;
+        for (q, want) in [(BY_FILE, want_f), (BY_SOURCE, want_s)] {
+            match len(&c, q).await {
+                Ok(n) if n >= want && n <= want + extra => {}
+                Ok(n) => wrong.push(format!("got {n} want {want}+{extra} file={status} source={status_s}")),
+                Err(e) => errors.push(e),
+            }
+        }
+        if polls == 0 {
+            println!("PLAN during build: {:?}", c.run(&format!("{BY_FILE} EXPLAIN;")).await);
+            println!("status during build: {status} / {status_s}");
+        }
+        if polls % 3 == 0 {
+            extra += 1;
+            let w = c
+                .run(&format!(
+                    "UPSERT type::record('code_relation', 'late{extra}') SET repository_id = 'r', file_id = 'f7', source_symbol_id = 's7', kind = 'calls';"
+                ))
+                .await;
+            if let Err(e) = w {
+                errors.push(format!("write: {e}"));
+            }
+        }
+        polls += 1;
+    }
+    let done = ensure.await.unwrap();
+    println!("ensure: {:?} after {:?}", done.as_ref().map(|_| "ok"), start.elapsed());
+    println!("polls {polls}, late writes {extra}, wrong reads {}, errors {}", wrong.len(), errors.len());
+    for w in wrong.iter().take(8) {
+        println!("WRONG {w}");
+    }
+    for e in errors.iter().take(8) {
+        println!("ERROR {e}");
+    }
+    for (q, want) in [(BY_FILE, want_f), (BY_SOURCE, want_s)] {
+        println!(
+            "after ready: indexed {:?} noindex {} expected {}",
+            len(&c, q).await,
+            noindex(&c, q).await,
+            want + extra
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn kill_phase_one() {
+    let c = client("probe_kill");
+    bulk(&c, 300_000).await;
+    println!("EXPECT {} {}", noindex(&c, BY_FILE).await, noindex(&c, BY_SOURCE).await);
+    for (t, i, f) in [
+        ("code_relation", "code_relation_file", "repository_id, file_id"),
+        ("code_relation", "code_relation_source", "source_symbol_id"),
+    ] {
+        c.run(&format!("DEFINE INDEX {i} ON {t} FIELDS {f} CONCURRENTLY;"))
+            .await
+            .unwrap();
+        println!("defined {i}: {}", info(&c, t, i).await);
+    }
+}
+
+#[tokio::test]
+#[ignore = "verify probe"]
+async fn kill_phase_two() {
+    let c = client("probe_kill");
+    for (t, i) in &INDEXES[..2] {
+        println!("after restart {i}: {}", info(&c, t, i).await);
+    }
+    println!("plan: {:?}", c.run(&format!("{BY_FILE} EXPLAIN;")).await);
+    println!(
+        "before ensure: file {:?} (noindex {}) source {:?} (noindex {})",
+        len(&c, BY_FILE).await,
+        noindex(&c, BY_FILE).await,
+        len(&c, BY_SOURCE).await,
+        noindex(&c, BY_SOURCE).await
+    );
+    let t = Instant::now();
+    let r = c.code_file_rows("r").await.map(|_| "ok");
+    println!("ensure: {r:?} after {:?}", t.elapsed());
+    for (t, i) in INDEXES {
+        println!("after ensure {i}: {}", info(&c, t, i).await);
+    }
+    println!(
+        "after ensure: file {:?} (noindex {}) source {:?} (noindex {})",
+        len(&c, BY_FILE).await,
+        noindex(&c, BY_FILE).await,
+        len(&c, BY_SOURCE).await,
+        noindex(&c, BY_SOURCE).await
+    );
+}

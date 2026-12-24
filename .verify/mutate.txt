@@ -1,0 +1,32 @@
+"""CI only: apply one named mutation to the checked-out tree (each target must occur exactly once)."""
+
+import pathlib
+import sys
+
+COPY = "drudge/src/store/code_copy_surreal.rs"
+VS = "drudge/src/store/vector_surreal.rs"
+STORE = "drudge/src/code_index/store.rs"
+EVAL = "data/eval/run_eval.py"
+
+MUTATIONS = {
+    "no_indexes": (COPY, "            self.ensure_field_index(table, index, fields).await?;\n", "            let _ = (table, index, fields);\n"),
+    "no_catch_up": (VS, '            .any(|t| t == "code_relation")\n', '            .any(|t| t == "code_relation_nomatch")\n'),
+    "no_relation_delete": (STORE, '        "DELETE (SELECT VALUE id FROM code_relation WHERE repository_id = {repo} AND file_id = {fid}); \\\n         DELETE', '        "DELETE'),
+    "no_symbol_delete": (STORE, '         DELETE (SELECT VALUE id FROM code_symbol WHERE repository_id = {repo} AND file_id = {fid}); "', '         "'),
+    "no_settle": (VS, '        if self.settle(table, &format!("FIELDS {fields}")).await? {\n            return Ok(());\n        }\n', ""),
+    "no_await": (VS, "        self.await_ready(&q_index, &q_table).await.map(drop)\n    }\n\n    /// `ensure_hnsw` on every", "        Ok(())\n    }\n\n    /// `ensure_hnsw` on every"),
+    "eval_always_pg": (EVAL, '.get("backend") == "surreal":', '.get("backend") == "nomatch":'),
+    "eval_claims_weight_one": (EVAL, '2 if a["kind"] == "claims" else 1', "1"),
+    "eval_counts_projects": (EVAL, " OR (kind = 'about' AND string::starts_with(dst, 'concept:')));", " OR kind = 'about');"),
+    "eval_suffix_without_slash": (EVAL, "json.dumps(f'/{name}.md')", "json.dumps(f'{name}.md')"),
+    "eval_failure_is_zero": (EVAL, '        return Ground(shared, rows[head]["updated_us"], rows[target]["updated_us"])\n    except Exception as e:\n        return f"cannot measure: {type(e).__name__}: {e}"', '        return Ground(shared, rows[head]["updated_us"], rows[target]["updated_us"])\n    except Exception:\n        return Ground(0, 0, 0)'),
+    "eval_missing_row_is_zero": (EVAL, '                return f"cannot measure: {len(got)} document rows for {name}.md (want 1)"\n            rows[name] = got[0]\n        ends', '                return Ground(0, 0, 0)\n            rows[name] = got[0]\n        ends'),
+}
+
+path, old, new = MUTATIONS[sys.argv[1]]
+file = pathlib.Path(path)
+text = file.read_text()
+found = text.count(old)
+if found != 1:
+    sys.exit(f"mutation {sys.argv[1]}: target occurs {found} times in {path}")
+file.write_text(text.replace(old, new))

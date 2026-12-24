@@ -1,0 +1,141 @@
+name: verify-659-661
+
+on:
+  pull_request:
+    paths:
+      - ".verify/**"
+      - ".github/workflows/verify-659-661.yml"
+
+permissions:
+  contents: read
+
+env:
+  SURREAL_IMAGE: surrealdb/surrealdb:v3.3.5@sha256:3db515b88e79737aa828c05fbf1515748004ba57495ff89a013851cc3f1ad4b9
+  BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+  BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
+  BORING_SURREAL_PASSWORD: root
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: codeidx-a
+            test: code_index_surreal
+            mutations: no_indexes no_catch_up no_settle
+          - group: codeidx-b
+            test: code_index_surreal
+            mutations: no_relation_delete no_symbol_delete no_await
+          - group: eval
+            test: eval_ground_surreal
+            mutations: eval_always_pg eval_claims_weight_one eval_counts_projects eval_suffix_without_slash eval_failure_is_zero eval_missing_row_is_zero
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: boring, POSTGRES_PASSWORD: boring, POSTGRES_DB: boring }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U boring -d boring" --health-interval 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: drudge, shared-key: drudge }
+      - name: surreal
+        run: |
+          docker run -d --name surreal -p 127.0.0.1:8000:8000 "$SURREAL_IMAGE" start --user root --pass root --log warn memory
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null && break; sleep 1; done
+      - name: control then mutants
+        run: |
+          run() { (cd drudge && cargo test --test ${{ matrix.test }} -- --ignored --test-threads=1 2>&1); }
+          if run >control.log; then echo "RESULT control PASS"; else echo "RESULT control FAIL"; tail -30 control.log; fi
+          grep -E "^test |test result" control.log
+          for m in ${{ matrix.mutations }}; do
+            python3 .verify/mutate.txt "$m" || { echo "RESULT $m NOT-APPLIED"; continue; }
+            if run >"$m.log"; then echo "RESULT $m SURVIVED"; else echo "RESULT $m CAUGHT"; fi
+            grep -E "FAILED|panicked|^error|test result" "$m.log" | head -12
+            git checkout -q -- drudge/src data/eval
+          done
+
+  repeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: boring, POSTGRES_PASSWORD: boring, POSTGRES_DB: boring }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U boring -d boring" --health-interval 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: drudge, shared-key: drudge }
+      - name: surreal
+        run: |
+          docker run -d --name surreal -p 127.0.0.1:8000:8000 "$SURREAL_IMAGE" start --user root --pass root --log warn memory
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null && break; sleep 1; done
+      - name: 20 times
+        run: |
+          cd drudge
+          for t in "code_index_surreal indexes" "eval_ground_surreal graph_eval" "vector_fill_guard vector_fill_keeps_an_owner_verdict_written_on_a_half_copy"; do
+            set -- $t
+            pass=0; fail=0
+            for i in $(seq 1 20); do
+              if cargo test --test "$1" "$2" -- --ignored --test-threads=1 >run.log 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); grep -E "panicked|FAILED" -A3 run.log | head -20; fi
+            done
+            grep -E "test result" run.log
+            echo "RESULT repeat $1 $2 pass=$pass fail=$fail"
+          done
+
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: drudge, shared-key: drudge }
+      - name: surreal on disk
+        run: |
+          docker volume create sdata
+          docker run -d --name surreal --user root -v sdata:/data -p 127.0.0.1:8001:8000 "$SURREAL_IMAGE" start --user root --pass root --log warn rocksdb:/data/db
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8001/health >/dev/null && break; sleep 1; done
+          cp .verify/probe.rs.txt drudge/tests/zz_probe.rs
+      - name: plans, reads, build, kill
+        env:
+          PROBE_SURREAL_URL: http://127.0.0.1:8001
+        run: |
+          cd drudge
+          probe() { cargo test --test zz_probe "$1" -- --ignored --exact --nocapture --test-threads=1 2>&1 | grep -vE "^\s*(Compiling|Downloaded|Downloading|Locking|Updating)" || true; }
+          probe plans_and_equal_reads
+          probe reads_and_writes_while_building
+          probe kill_phase_one
+          docker kill surreal; docker start surreal
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8001/health >/dev/null && break; sleep 1; done
+          probe kill_phase_two
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: python deps
+        run: |
+          uv sync --locked --extra memory
+          uv pip install --quiet -r requirements.txt
+      - name: stub embedder
+        run: |
+          uv run --locked --extra memory python data/eval/stub_embedder.py >stub.log 2>&1 &
+          for _ in $(seq 1 20); do curl -sf http://localhost:11434/v1/models >/dev/null && break; sleep 0.5; done
+      - name: engine image
+        run: docker compose build -q boring-drudge
+      - name: restore guide and graph eval
+        env:
+          BORING_SURREAL_PASSWORD: boring
+        run: bash .verify/e2e.sh
