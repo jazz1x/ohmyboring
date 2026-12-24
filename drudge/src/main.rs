@@ -1114,6 +1114,13 @@ async fn main() -> Result<()> {
         None
     };
 
+    if matches!(cmd, Cmd::Serve | Cmd::Sync)
+        && let Some(store) = &store
+        && let Some(client) = store.surreal_client()
+    {
+        client.require_filled(store).await?;
+    }
+
     match cmd {
         Cmd::Selftest => {
             let store = store.as_ref().context(VEC_OFF)?;

@@ -341,6 +341,47 @@ impl SurrealClient {
         Ok(running > 0)
     }
 
+    /// Passes a filled store, and marks one as filled when pg holds no note to copy.
+    ///
+    /// # Errors
+    /// The store was never filled or a fill did not finish, or a read failed.
+    pub async fn require_filled(&self, store: &Store) -> Result<()> {
+        self.define_database().await?;
+        let state = if self.table_names().await?.iter().any(|t| t == "vector_meta") {
+            let sql = "SELECT VALUE state FROM vector_meta:fill;";
+            first_statement(sql, self.rows::<String>(sql).await?)?.pop()
+        } else {
+            None
+        };
+        let found = match state.as_deref() {
+            Some("done") => return Ok(()),
+            Some(_) => "running(채우는 중이거나 채우다 죽음)",
+            None => {
+                let has_notes: bool = store
+                    .db()
+                    .await?
+                    .query_one("SELECT EXISTS (SELECT 1 FROM document);", &[])
+                    .await
+                    .context("look for notes in pgvector")?
+                    .get(0);
+                if !has_notes {
+                    return self
+                        .run_retrying(&format!(
+                            "DEFINE TABLE IF NOT EXISTS vector_meta SCHEMALESS; {FILL_DONE}"
+                        ))
+                        .await
+                        .map(drop);
+                }
+                "없음"
+            }
+        };
+        bail!(
+            "backend=surreal 인데 SurrealDB 의 채움 표시가 {found} 이라 시작하지 않음. \
+             docker compose stop boring-drudge 뒤 docker compose run --rm boring-drudge drudge vector-fill 이 \
+             성공하면 docker compose up -d boring-drudge. vector-fill 이 엔진이 쓴 흔적으로 거절하면: {WAY_OUT}"
+        )
+    }
+
     /// What a `fill_from` would destroy now. Read-only, except that the namespace and database
     /// are created when missing (the fill needs them anyway).
     ///
