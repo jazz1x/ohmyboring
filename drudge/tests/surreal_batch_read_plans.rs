@@ -52,6 +52,13 @@ fn unit(axis: usize) -> Vec<f32> {
     v
 }
 
+fn apart(i: usize) -> Vec<f32> {
+    let mut v = vec![0.0; DIM];
+    v[i % 400] = 2048.0;
+    v[500 + i / 400] = f32::from(u16::try_from(i + 1).unwrap());
+    v
+}
+
 async fn put_edge(client: &SurrealClient, src: &str, dst: &str, kind: &str) {
     let key = json!(format!("{src}|{dst}|{kind}"));
     client
@@ -317,7 +324,7 @@ async fn recurrences_past_a_page_equal_pg() {
                 &format!("a long enough value for the recurring claim {i:04}"),
                 &notes[note],
                 now - age,
-                &unit(i % 400),
+                &apart(i),
                 if i % 2 == 0 { "risk" } else { "blocked" },
                 "certain",
             )
@@ -334,6 +341,8 @@ async fn recurrences_past_a_page_equal_pg() {
         let a = pg.recurrences(60, Some(project), 1000).await.unwrap();
         let b = routed.recurrences(60, Some(project), 1000).await.unwrap();
         assert_eq!(a.len(), size.saturating_sub(400), "size={size}: oracle");
+        let distances: BTreeSet<u32> = a.iter().map(|r| r.distance.to_bits()).collect();
+        assert_eq!(distances.len(), a.len(), "size={size}: tied distances");
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "size={size}");
     }
 }
