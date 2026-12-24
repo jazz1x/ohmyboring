@@ -100,7 +100,7 @@ make doctor     # スタック・フック/MCP・ワーカー/キュー・最新
   2. `vector.backend` を `pgvector` にします。
   3. `docker compose run --rm boring-drudge drudge carry-back` は、種類ごとに移すもの・すでに同じもの・移さないものと理由を数え、何も書きません。確認してから `--apply` を付けて一つのトランザクションで書きます。
   4. `docker compose up -d boring-drudge`。
-  pgvector がすでに書き直されている場合、`--apply` は拒否します。`--over-pg-writes` は pgvector が書き直した箇所を除いて移します。SurrealDB で削除したもののうち pgvector でも削除するのは、名前の統合で消した claim だけです。ファイルを消したノートは sync が削除し、コード索引は `code-sync` がディスクから作り直します。
+  pgvector がすでに書き直されている場合、`--apply` は拒否します。`--over-pg-writes` は pgvector が書き直した行と、pgvector が読み直した、または削除したノートから出た claim と派生エッジを除いて移します。判定・使用・受け渡し・gap・supersedes の記録は、そのノートの分も移します。SurrealDB で削除したもののうち pgvector でも削除するのは、名前の統合で消した claim だけです。ファイルを消したノートは sync が削除し、コード索引は `code-sync` がディスクから作り直します。
 - **充填はコピーで、切り替わるのは手順 3 です。** 手順 2 までは pgvector が原本です。手順 3 からは SurrealDB が原本になり、pgvector は埋めた時点のまま残ります。
 - SurrealDB の検索候補数 `ef` の既定値は **2000** です。
 

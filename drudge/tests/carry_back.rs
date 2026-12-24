@@ -32,7 +32,7 @@ fn env(name: &str) -> String {
 }
 
 impl Rig {
-    async fn filled(case: &str) -> Self {
+    async fn empty(case: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -50,20 +50,6 @@ impl Rig {
         Store::open(&dsn, DIM).await.expect("schema");
         let (pg, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
         tokio::spawn(conn);
-        let emb = format!("[{}]", vec!["0.25"; DIM].join(","));
-        for (note, subject) in [("a", "split_one"), ("b", "split-one")] {
-            pg.batch_execute(&format!(
-                "INSERT INTO document (source_path, origin, project, kind, tags, sha)
-                   VALUES ('/w/{note}.md', 'personal', 'carry', 'note', '{{}}', 'sha');
-                 INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
-                   VALUES ('/w/{note}.md#0', '/w/{note}.md', 0, 'personal', 'carry', 'text {note}', '{emb}');
-                 INSERT INTO claim (subject, predicate, value, source_path, valid_from, embedding, kind, confidence, era)
-                   VALUES ('{subject}', 'status', 'of {note}', '/w/{note}.md', now(), '{emb}', 'decision', 'certain', 'unanchored'),
-                          ('held-{note}', 'goal', 'a value', '/w/{note}.md', now(), '{emb}', 'decision', 'certain', 'unanchored');"
-            ))
-            .await
-            .expect("seed pg");
-        }
         let url = env("BORING_TEST_SURREAL_URL");
         let surreal = json!({"url": url, "namespace": name, "database": name});
         let settings = serde_json::from_value::<SurrealConfig>(surreal.clone())
@@ -78,13 +64,32 @@ impl Rig {
             .to_string(),
         )
         .unwrap();
-        let rig = Self {
+        Self {
             name,
             dsn,
             config,
             surreal: SurrealClient::new(settings).unwrap(),
             pg,
-        };
+        }
+    }
+
+    async fn filled(case: &str) -> Self {
+        let rig = Self::empty(case).await;
+        let emb = format!("[{}]", vec!["0.25"; DIM].join(","));
+        for (note, subject) in [("a", "split_one"), ("b", "split-one")] {
+            rig.pg
+                .batch_execute(&format!(
+                    "INSERT INTO document (source_path, origin, project, kind, tags, sha)
+                       VALUES ('/w/{note}.md', 'personal', 'carry', 'note', '{{}}', 'sha');
+                     INSERT INTO chunk (id, source_path, chunk_idx, origin, project, content, embedding)
+                       VALUES ('/w/{note}.md#0', '/w/{note}.md', 0, 'personal', 'carry', 'text {note}', '{emb}');
+                     INSERT INTO claim (subject, predicate, value, source_path, valid_from, embedding, kind, confidence, era)
+                       VALUES ('{subject}', 'status', 'of {note}', '/w/{note}.md', now(), '{emb}', 'decision', 'certain', 'unanchored'),
+                              ('held-{note}', 'goal', 'a value', '/w/{note}.md', now(), '{emb}', 'decision', 'certain', 'unanchored');"
+                ))
+                .await
+                .expect("seed pg");
+        }
         let store = Store::open(&rig.dsn, DIM).await.expect("open");
         rig.surreal.fill_from(&store).await.expect("fill");
         rig
@@ -169,8 +174,9 @@ impl Rig {
             .expect("supersedes");
     }
 
-    fn drudge(&self, args: &[&str]) -> Said {
-        let out = Command::new(env!("CARGO_BIN_EXE_drudge"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drudge"));
+        command
             .args(args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -179,9 +185,12 @@ impl Rig {
             .env("BORING_VECTOR", "on")
             .env("PG_DSN", &self.dsn)
             .env("BORING_SURREAL_URL", env("BORING_TEST_SURREAL_URL"))
-            .env("BORING_SURREAL_PASSWORD", env("BORING_SURREAL_PASSWORD"))
-            .output()
-            .expect("run drudge");
+            .env("BORING_SURREAL_PASSWORD", env("BORING_SURREAL_PASSWORD"));
+        command
+    }
+
+    fn drudge(&self, args: &[&str]) -> Said {
+        let out = self.command(args).output().expect("run drudge");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -247,6 +256,13 @@ impl Rig {
     }
 }
 
+async fn surreal_column(rig: &Rig, sql: &str) -> Vec<String> {
+    let rows = rig.surreal.run(sql).await.expect(sql);
+    let mut rows: Vec<String> = serde_json::from_value(rows[0].clone()).unwrap();
+    rows.sort();
+    rows
+}
+
 const SEALED: &str =
     "SELECT subject || '|' || predicate || '|' || (superseded_at IS NOT NULL)::text
                         FROM claim ORDER BY 1";
@@ -258,6 +274,10 @@ async fn what_only_surreal_holds_comes_back_once() {
     let said = rig.passes(&["carry-back", "--apply"]);
     assert!(said.contains("가져올 것 없음"), "no engine write: {said}");
     rig.engine_works().await;
+    rig.pg
+        .batch_execute("UPDATE claim SET value = 'only pg says' WHERE subject = 'held-b';")
+        .await
+        .unwrap();
 
     let before = rig.everything().await;
     let preview = rig.passes(&["carry-back"]);
@@ -273,7 +293,21 @@ async fn what_only_surreal_holds_comes_back_once() {
         assert!(preview.contains(line), "{line}:\n{preview}");
     }
 
-    rig.passes(&["carry-back", "--apply"]);
+    let applied = rig.passes(&["carry-back", "--apply"]);
+    assert!(
+        applied.contains("안 가져옴 1 (엔진이 쓰지 않은 행이 pg 와 다름"),
+        "{applied}"
+    );
+    assert_eq!(
+        rig.column("SELECT value FROM claim WHERE subject = 'held-b'")
+            .await,
+        ["only pg says"],
+        "a row the engine never wrote is left"
+    );
+    let nodes = surreal_column(&rig, "SELECT VALUE cid FROM node;").await;
+    let mut there = rig.column("SELECT id FROM node").await;
+    there.sort();
+    assert_eq!(there, nodes, "every node an edge needs came");
     let kinds = rig
         .column("SELECT kind || ' ' || COALESCE(judge, '-') FROM edge WHERE kind <> 'in_project' ORDER BY 1")
         .await;
@@ -288,13 +322,11 @@ async fn what_only_surreal_holds_comes_back_once() {
             "used owner",
         ]
     );
-    let held = rig
-        .surreal
-        .run("SELECT VALUE string::concat(subject, '|', predicate, '|', <string> (superseded_us != NONE)) FROM claim_row;")
-        .await
-        .expect("claim rows");
-    let mut held: Vec<String> = serde_json::from_value(held[0].clone()).unwrap();
-    held.sort();
+    let held = surreal_column(
+        &rig,
+        "SELECT VALUE string::concat(subject, '|', predicate, '|', <string> (superseded_us != NONE)) FROM claim_row;",
+    )
+    .await;
     let mut there = rig.column(SEALED).await;
     there.sort();
     assert_eq!(there, held, "the same claims, sealed the same");
@@ -415,5 +447,260 @@ async fn an_unknown_table_an_unknown_field_or_a_failed_read_writes_nothing() {
         assert_eq!(rig.everything().await, before, "{word}");
         rig.surreal.run(undo).await.expect(undo);
     }
+    rig.done().await;
+}
+
+fn fake_llm() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/v1", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || answer(stream));
+        }
+    });
+    base
+}
+
+fn answer(mut stream: std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let (mut head, mut length) = (String::new(), 0);
+    reader.read_line(&mut head).expect("request line");
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("header");
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse().expect("length");
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("body");
+    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let inputs = asked["input"].as_array().map_or(1, Vec::len);
+    let data: Vec<_> = (0..inputs)
+        .map(|index| json!({"embedding": EMB, "index": index}))
+        .collect();
+    let said = if head.contains("embeddings") {
+        json!({ "data": data })
+    } else {
+        json!({"choices": [{"message": {"content": "{}"}}]})
+    }
+    .to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}",
+        said.len()
+    )
+    .expect("reply");
+}
+
+struct Vault {
+    dir: std::path::PathBuf,
+    on_surreal: std::path::PathBuf,
+}
+
+impl Vault {
+    fn new(rig: &Rig) -> Self {
+        let dir = std::env::temp_dir().join(format!("{}_vault", rig.name));
+        std::fs::create_dir_all(dir.join("wiki")).expect("vault");
+        let base = fake_llm();
+        let surreal = json!({"url": env("BORING_TEST_SURREAL_URL"), "namespace": rig.name, "database": rig.name});
+        let on_surreal = dir.join("surreal.json");
+        for (backend, path) in [("pgvector", &rig.config), ("surreal", &on_surreal)] {
+            let config = json!({"schema_version": 2,
+                "llm": {"provider": "openai-compatible", "base_url": base, "embed_dim": DIM},
+                "vector": {"backend": backend, "surreal": surreal}});
+            std::fs::write(path, config.to_string()).expect("config");
+        }
+        Self { dir, on_surreal }
+    }
+
+    fn note(&self, name: &str, concepts: &str, claims: &[(&str, &str)], body: &str) {
+        let claims = claims.iter().fold(String::new(), |all, (s, v)| {
+            all + "\n  - subject: "
+                + s
+                + "\n    predicate: status\n    value: "
+                + v
+                + "\n    kind: decision"
+        });
+        let text = format!(
+            "---\norigin: personal\nproject: carry\ndate: 2026-10-01\nkind: note\ntitle: {name}\n\
+             tags: [t{name}]\nconcepts: [{concepts}]\nclaims:{claims}\n---\n{body}\n"
+        );
+        std::fs::write(self.dir.join("wiki").join(format!("{name}.md")), text).expect("note");
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir
+            .join("wiki")
+            .join(format!("{name}.md"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn run(&self, rig: &Rig, config: &std::path::Path, what: &str) {
+        let out = rig
+            .command(&[what])
+            .env("BORING_CONFIG", config)
+            .env("BORING_VAULT_DIR", &self.dir)
+            .output()
+            .expect("run drudge");
+        assert!(
+            out.status.success(),
+            "{what}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+const GRAPH: &str =
+    "SELECT kind || ' ' || regexp_replace(src, '.*/', '') || ' ' || regexp_replace(dst, '.*/', '')
+                       FROM edge ORDER BY 1";
+const CLAIMS: &str =
+    "SELECT subject || '=' || value || ' ' || (superseded_at IS NULL)::text FROM claim ORDER BY 1";
+const CONCEPTS: &str = "SELECT id FROM node WHERE kind = 'concept' ORDER BY 1";
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn what_pg_dropped_by_reading_a_note_again_stays_dropped() {
+    let rig = Rig::empty("reread").await;
+    let vault = Vault::new(&rig);
+    vault.note("a", "alpha", &[("held-a", "g")], "body a");
+    vault.note("c", "delta", &[("gone-c", "g")], "body c");
+    vault.run(&rig, &rig.config, "sync");
+    let store = Store::open(&rig.dsn, DIM).await.expect("open");
+    rig.surreal.fill_from(&store).await.expect("fill");
+
+    vault.note(
+        "b",
+        "betaold, gamma",
+        &[("gone-b", "old"), ("kept-b", "same")],
+        "body b on surreal",
+    );
+    vault.run(&rig, &vault.on_surreal, "sync");
+    let store = store.with_vector_route(VectorRoute::Surreal(rig.surreal.clone()));
+    let b = vault.path("b");
+    store
+        .handover_in_tx("s1", "2026-01-01T00:00:00Z", std::slice::from_ref(&b))
+        .await
+        .expect("handed");
+    rig.surreal
+        .graph_write(&[
+            GraphOp::edge("session:s1", &format!("doc:{b}"), "used", Some("owner")),
+            GraphOp::edge("session:s1", &format!("doc:{b}"), "later-kind", None),
+        ])
+        .await
+        .expect("verdict");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    vault.note(
+        "b",
+        "betanew",
+        &[("kept-b", "same")],
+        "body b read again on pg",
+    );
+    std::fs::remove_file(vault.path("c")).expect("rm c");
+    vault.run(&rig, &rig.config, "sync");
+    rig.pg
+        .batch_execute(
+            "UPDATE document SET updated_at = updated_at + interval '1 second' WHERE source_path LIKE '%/a.md';
+             UPDATE edge SET first_seen_at = NULL WHERE kind = 'tagged' AND src LIKE '%/a.md';",
+        )
+        .await
+        .unwrap();
+    let claims = rig.column(CLAIMS).await;
+    let concepts = rig.column(CONCEPTS).await;
+    let graph = rig.column(GRAPH).await;
+
+    let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);
+    assert_eq!(rig.column(CLAIMS).await, claims, "{said}");
+    assert_eq!(rig.column(CONCEPTS).await, concepts, "{said}");
+    let mut with_records = graph.clone();
+    with_records.extend(
+        [
+            "handed session:s1 b.md",
+            "later-kind session:s1 b.md",
+            "used session:s1 b.md",
+        ]
+        .map(str::to_owned),
+    );
+    with_records.sort();
+    let mut now = rig.column(GRAPH).await;
+    now.sort();
+    assert_eq!(now, with_records, "{said}");
+    assert!(said.contains("모르는 간선 종류 later-kind"), "{said}");
+    assert!(said.contains("updated_at 만 다름"), "{said}");
+    assert!(said.contains("처음 본 시각이 Surreal 에만 있음"), "{said}");
+    assert!(said.contains("boring-drudge"), "{said}");
+
+    vault.run(&rig, &rig.config, "sync");
+    vault.run(&rig, &rig.config, "gc");
+    assert_eq!(rig.column(CLAIMS).await, claims);
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_write_that_fails_halfway_leaves_pg_as_it_was() {
+    let rig = Rig::filled("halfway").await;
+    rig.engine_works().await;
+    rig.pg
+        .batch_execute(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'no claim today'; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON claim FOR EACH ROW EXECUTE FUNCTION refuse();",
+        )
+        .await
+        .unwrap();
+    let before = rig.everything().await;
+    let said = rig.drudge(&["carry-back", "--apply"]);
+    assert!(
+        !said.ok && said.text.contains("no claim today"),
+        "{}",
+        said.text
+    );
+    assert_eq!(rig.everything().await, before);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_surreal_write_during_the_apply_calls_it_off() {
+    let rig = Rig::filled("raced").await;
+    rig.engine_works().await;
+    let before = rig.everything().await;
+    rig.pg
+        .batch_execute("BEGIN; LOCK TABLE document IN ROW EXCLUSIVE MODE;")
+        .await
+        .unwrap();
+    let applying = rig
+        .command(&["carry-back", "--apply"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    rig.surreal
+        .graph_write(&[GraphOp::edge(
+            "session:s1",
+            "doc:/w/b.md",
+            "used",
+            Some("owner"),
+        )])
+        .await
+        .expect("late verdict");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+    let out = applying.wait_with_output().expect("wait");
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && text.contains("Surreal 이 바뀜"),
+        "{text}"
+    );
+    assert_eq!(rig.everything().await, before);
     rig.done().await;
 }

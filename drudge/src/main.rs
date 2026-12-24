@@ -86,7 +86,7 @@ enum Cmd {
         apply: bool,
         #[arg(
             long,
-            help = "pg was already written after the last SurrealDB write (a sync or the engine ran): carry what that did not rewrite"
+            help = "pg was already written after the last SurrealDB write (a sync or the engine ran): carry, except rows pg rewrote and claims and derived edges of notes pg reread or removed; verdict, handover, gap and supersedes records are still carried"
         )]
         over_pg_writes: bool,
     },
