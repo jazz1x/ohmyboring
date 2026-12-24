@@ -78,6 +78,18 @@ enum Cmd {
         #[arg(long)]
         discard_surreal_writes: bool,
     },
+    #[command(
+        about = "Going back from SurrealDB to pgvector: copy what only SurrealDB holds into pg. A preview unless --apply. Run it with the engine stopped, before the first sync on pgvector"
+    )]
+    CarryBack {
+        #[arg(long, help = "Write to pg, in one transaction")]
+        apply: bool,
+        #[arg(
+            long,
+            help = "pg was already written after the last SurrealDB write (a sync or the engine ran): carry, except rows pg rewrote and claims and derived edges of notes pg reread or removed; verdict, handover, gap and supersedes records are still carried"
+        )]
+        over_pg_writes: bool,
+    },
     /// Read-only (the doctor line): on backend=surreal, compare pgvector and SurrealDB per table
     /// by row count and key-set hash and fail when they differ. Once the engine has written
     /// SurrealDB directly pgvector stands still, so SurrealDB is checked against itself instead.
@@ -1320,6 +1332,29 @@ async fn main() -> Result<()> {
                 tables.iter().all(store::FillTable::same),
                 "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름"
             );
+        }
+        Cmd::CarryBack {
+            apply,
+            over_pg_writes,
+        } => {
+            let store = store.as_ref().context(VEC_OFF)?;
+            let settings = cfg.vector.surreal.settings(&config::env_set)?;
+            let done = store::SurrealClient::new(settings)?
+                .carry_back(
+                    store,
+                    store::CarryAsk {
+                        apply,
+                        over_pg_writes,
+                    },
+                )
+                .await?;
+            for line in done.lines() {
+                println!("{line}");
+            }
+            if let Some(why) = &done.refused {
+                anyhow::ensure!(!apply, "carry-back 거절: {why}. 아무것도 안 씀");
+                println!("carry-back: --apply 는 거절됨 — {why}");
+            }
         }
         Cmd::VectorCheck => match cfg.vector.effective().backend {
             config::VectorBackend::Surreal => {
