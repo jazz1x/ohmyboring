@@ -46,6 +46,7 @@ if [ -f "$BACKUP_DIR/$PREFIX.dump" ]; then
   echo "[backup-surreal] Surreal 만 — 짝 pg 덤프 $PREFIX.dump 필요 (있음: $BACKUP_DIR/$PREFIX.dump)"
 else
   echo "[backup-surreal] Surreal 만 — 짝 pg 덤프 $PREFIX.dump 필요 (없음: 같은 접두사의 pg 덤프가 없다)"
+  echo "[backup-surreal] restore-surreal 은 짝 없는 덤프를 받지 않음: make backup-db 뒤 make backup-surreal PAIR=<그 .dump>"
 fi
 
 echo "[backup-surreal] exporting $NS/$DB from $CONTAINER ..."
@@ -65,11 +66,17 @@ fi
 mv "$TMP" "$FILE"
 chmod 600 "$FILE" 2>/dev/null || true
 
-# retention: keep the newest $KEEP prefixes; a pruned prefix loses its pg dump and its Surreal dump together
-ls "$BACKUP_DIR"/ohmyboring_*.dump "$BACKUP_DIR"/ohmyboring_*.surql 2>/dev/null \
-  | sed 's/\.[a-z]*$//' | sort -ur | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
+# retention: keep the newest $KEEP pg dumps, each with its Surreal dump; unpaired Surreal dumps are counted apart
+ls "$BACKUP_DIR"/ohmyboring_*.dump 2>/dev/null \
+  | sed 's/\.dump$//' | sort -r | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
   echo "[backup-surreal] pruning old backup pair: $old.{dump,surql}"
   rm -f "$old.dump" "$old.surql"
+done
+ls "$BACKUP_DIR"/ohmyboring_*.surql 2>/dev/null \
+  | sed 's/\.surql$//' | sort -r | while IFS= read -r one; do [ -f "$one.dump" ] || echo "$one"; done \
+  | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
+  echo "[backup-surreal] pruning old unpaired Surreal dump: $old.surql"
+  rm -f "$old.surql"
 done
 
 SIZE="$(du -h "$FILE" | cut -f1)"
