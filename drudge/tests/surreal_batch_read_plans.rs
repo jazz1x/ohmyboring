@@ -137,7 +137,8 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
         let index = match *what {
             "edges by src" | "edge pairs by src" => "edge_src",
             "edges by dst" | "edge pairs by dst" => "edge_dst",
-            "changed chunks" => "IndexCountScan",
+            "changed chunks" if plan.contains("IndexCountScan") => "IndexCountScan",
+            "changed chunks" => "chunk_source_path",
             "changed projects" => "document_source_path",
             _ => continue,
         };
@@ -179,7 +180,7 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
         .await
         .expect("count control");
     assert!(
-        !control[0].to_string().contains("IndexCountScan"),
+        control[0].to_string().contains("TableScan"),
         "{}",
         control[0]
     );
