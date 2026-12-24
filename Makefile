@@ -168,7 +168,7 @@ test-db: ## Run every drudge/tests/*.rs suite against a disposable local pgvecto
 	echo "▶ starting disposable pgvector container ($$name) …"; \
 	docker run -d --name "$$name" -p 127.0.0.1::5432 \
 	  -e POSTGRES_USER=boring -e POSTGRES_PASSWORD=boring -e POSTGRES_DB=boring \
-	  pgvector/pgvector:pg16 >/dev/null || { echo "failed to start $$name"; exit 1; }; \
+	  pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc >/dev/null || { echo "failed to start $$name"; exit 1; }; \
 	ready=0; streak=0; \
 	for _ in $$(seq 1 60); do \
 	  if docker exec "$$name" psql -U boring -d boring -tAc 'SELECT 1' >/dev/null 2>&1; then \

@@ -26,7 +26,7 @@ trap cleanup EXIT INT TERM
 echo "▶ starting disposable pgvector container ($NAME) …"
 docker run -d --name "$NAME" -p 127.0.0.1::5432 \
     -e POSTGRES_USER=boring -e POSTGRES_PASSWORD=boring -e POSTGRES_DB=boring \
-    pgvector/pgvector:pg16 >/dev/null || { echo "✗ failed to start $NAME" >&2; exit 1; }
+    pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc >/dev/null || { echo "✗ failed to start $NAME" >&2; exit 1; }
 
 # The postgres image runs a temporary server during initdb and shuts it down before starting the
 # real one, so a single pg_isready can pass against a server that is about to disappear — CI hit
