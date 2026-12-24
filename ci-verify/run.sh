@@ -22,7 +22,7 @@ driver() {
     python3 -c 'import json,sys
 for line in sys.stdin:
     m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+    if m.get("executable") and m["target"]["name"] == "zz_v648_diff":
         print(m["executable"])'
 }
 
