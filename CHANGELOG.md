@@ -25,6 +25,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **SurrealDB 의 전체 스캔 두 곳을 줄였다 (C-SUR-SCANS1)** — 감사의 era 집계 4문을 1문으로, 개념 `about` 읽기를 500개씩에서 32개씩(색인을 탐)으로 바꿨다. 실크기 사본에서 era 30.6·61.6초 → 14.9·16.8초(값 4/4 같음), `about` 50.9·45.0초 → 3.5·2.7초(108,481/108,481쌍 같음).
 
+- **반으로 잘린 pg 덤프가 `restore-db` 에서 쓰던 DB 를 지우지 않는다 (C-RESTORE-SWAP1)** — `pg_restore -l` 은 목차만 읽어 잘린 덤프가 통과했고, `dropdb` 뒤 복원이 실패해 문서가 0건이 됐다. 이제 `boring_restore` 에 먼저 되살리고, 끝까지 성공하고 `document` 가 0건이 아닐 때만 한 트랜잭션으로 이름을 바꾼다. 실패하면 `boring` 은 그대로고 엔진은 멈추기 전 상태가 된다. 전의 DB 는 `boring_prev` 로 남는다(디스크 두 벌). CI 잡 `restore-db-live` 가 일회용 postgres 로 확인한다.
+
 - **SurrealDB 의 32개를 넘는 묶음 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32)** — recall 의 edge 읽기와 증분 투영의 chunk·edge·document 읽기를 32개씩으로 바꾸고, recurrences 는 키를 한 번 읽은 뒤 400개씩 키로 조회한다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
 - **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를, claim 의 이전 값(`claim_priors`)을 위한 `claim_row` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
