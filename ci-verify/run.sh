@@ -57,14 +57,14 @@ repeat)
   green=0
   for i in $(seq 1 20); do
     surreal memory >/dev/null
-    if cargo test -q --test surreal_claim_read_plans --test surreal_batch_read_plans -- --ignored --test-threads=1 >run.log 2>&1 &&
-      cargo test -q --test surreal_reads -- claim_reads_past --ignored --test-threads=1 >>run.log 2>&1; then
+    if cargo test --no-fail-fast --test surreal_claim_read_plans --test surreal_batch_read_plans -- --ignored --test-threads=1 >run.log 2>&1 &&
+      cargo test --test surreal_reads -- claim_reads_past --ignored --test-threads=1 >>run.log 2>&1; then
       green=$((green + 1))
       echo "run $i green"
     else
       echo "run $i RED"
-      tail -40 run.log
     fi
+    grep -E "^test .* (ok|FAILED)$" run.log | sed "s/^/run $i: /" || true
   done
   echo "green $green/20"
   ;;
