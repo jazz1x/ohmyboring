@@ -11,6 +11,7 @@ golden fixture ids. It also reports a two-sided relevance error rate
 Run via `make eval` (requires a live stack on :7700).
 """
 
+import base64
 import json
 import os
 import sys
@@ -21,6 +22,9 @@ from dataclasses import dataclass
 # a second copy would drift from the shipped behaviour while still reporting green.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "agents", "shared"))
 from recall_core import RELEVANCE_MAX_DIST, exceeds_relevance_ceiling  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
+from ohmyboring import config  # noqa: E402
 
 BORING_URL = os.environ.get("BORING_URL") or "http://localhost:7700"
 GOLDEN = os.path.join(os.path.dirname(__file__), "golden.json")
@@ -158,6 +162,70 @@ def ground_from_pg(head, target):
         return f"cannot measure: {type(e).__name__}: {e}"
 
 
+def surreal_rows(surreal, sql):
+    url = os.environ.get("BORING_SURREAL_URL") or surreal.get("url") or "http://127.0.0.1:8000"
+    password_env = surreal.get("password_env") or "BORING_SURREAL_PASSWORD"
+    password = os.environ.get(password_env)
+    if not password:
+        raise RuntimeError(f"env {password_env} is empty")
+    login = base64.b64encode(f"{surreal.get('user') or 'root'}:{password}".encode()).decode()
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/sql",
+        data=sql.encode(),
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Basic {login}",
+            "Surreal-NS": surreal.get("namespace") or "boring",
+            "Surreal-DB": surreal.get("database") or "boring",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        (answer,) = json.loads(r.read())
+    if answer["status"] != "OK":
+        raise RuntimeError(answer["result"])
+    return answer["result"]
+
+
+def ground_from_surreal(head, target):
+    try:
+        surreal = (config.load().get("vector") or {}).get("surreal") or {}
+        rows = {}
+        for name in (head, target):
+            got = surreal_rows(
+                surreal,
+                "SELECT source_path, updated_us FROM document"
+                f" WHERE string::ends_with(source_path, {json.dumps(f'/{name}.md')});",
+            )
+            if len(got) != 1:
+                return f"cannot measure: {len(got)} document rows for {name}.md (want 1)"
+            rows[name] = got[0]
+        ends = []
+        for name in (head, target):
+            node = json.dumps(f"doc:{rows[name]['source_path']}")
+            ends.append(
+                surreal_rows(
+                    surreal,
+                    f"SELECT dst, kind FROM edge WHERE src = {node} AND (kind = 'claims'"
+                    " OR (kind = 'about' AND string::starts_with(dst, 'concept:')));",
+                )
+            )
+        shared = sum(
+            2 if a["kind"] == "claims" else 1
+            for a in ends[0]
+            for b in ends[1]
+            if (a["dst"], a["kind"]) == (b["dst"], b["kind"])
+        )
+        return Ground(shared, rows[head]["updated_us"], rows[target]["updated_us"])
+    except Exception as e:
+        return f"cannot measure: {type(e).__name__}: {e}"
+
+
+def ground_from_store(head, target):
+    if (config.load().get("vector") or {}).get("backend") == "surreal":
+        return ground_from_surreal(head, target)
+    return ground_from_pg(head, target)
+
+
 def judge_pair(pair, ground, search):
     """Invalid(reason) | Valid. Pre-check on the store first, then the off assertion, then the on read."""
     n, query = pair["n"], pair["query"]
@@ -215,7 +283,7 @@ def simple_lookups_on(queries, search):
     return kept, extra_docs / n, extra_chars / n
 
 
-def run_graph(search=search_full, ground=ground_from_pg):
+def run_graph(search=search_full, ground=ground_from_store):
     """Exit code. Side by side: how many answers the graph path hands over off vs on."""
     with open(PAIRS, encoding="utf-8") as f:
         pairs = json.load(f)["pairs"]
