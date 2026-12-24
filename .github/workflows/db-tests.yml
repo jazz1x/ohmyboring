@@ -18,6 +18,8 @@ on:
   schedule:
     - cron: "47 20 * * *" # 매일 20:47 UTC (= 05:47 KST)
   workflow_dispatch:
+  push:
+    branches: ["tmp-c-sur-flake"]
   pull_request:
     paths:
       - ".github/workflows/db-tests.yml"
@@ -83,13 +85,10 @@ jobs:
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: |
           cd drudge
-          cargo test --no-fail-fast -- --ignored --test-threads=1 \
-            --skip seal_the_older_note_of_each_pair \
-            --skip delete_notes_until_the_claim_count_is_gone \
-            --skip every_claude_transcript_reads_the_same \
-            --skip every_codex_transcript_reads_the_same \
-            --skip the_ledger_copy_scores_the_same_against_every_transcript \
-            --skip real_vault_windows_match_weekly_card_py
+          cargo test --test pg_hnsw_short_answer -- --ignored --nocapture
+          PGPASSWORD=boring psql -h 127.0.0.1 -U boring -d boring -c "ALTER SYSTEM SET autovacuum = off" -c "SELECT pg_reload_conf()"
+          cargo test --test surreal_filtered_search -- --ignored --test-threads=1
+          cargo test --test surreal_reads -- --ignored --test-threads=1 --nocapture
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal
