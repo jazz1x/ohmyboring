@@ -123,6 +123,7 @@ class Ground:
 class Invalid:
     n: int
     reason: str
+    unread: bool = False
 
 
 @dataclass(frozen=True)
@@ -232,14 +233,14 @@ def judge_pair(pair, ground, search):
     head, target = f"eval-mh-{n}-head", f"eval-mh-{n}-target"
     g = ground(head, target)
     if isinstance(g, str):
-        return Invalid(n, g)
+        return Invalid(n, g, unread=True)
     if g.shared < 2:
         return Invalid(n, f"edge score H·T = {g.shared} (< 2)")
     if not g.target_at < g.head_at:
         return Invalid(n, f"T.updated_at {g.target_at} not earlier than H.updated_at {g.head_at}")
     off = search(query, WIDE, 0, 0, 16384)
     if off is None:
-        return Invalid(n, "off search failed")
+        return Invalid(n, "off search failed", unread=True)
     ids = source_ids(off)
     if head not in ids[:K]:
         return Invalid(n, f"off: H not in top {K} (ids={ids[:K]})")
@@ -248,7 +249,7 @@ def judge_pair(pair, ground, search):
     target_off_rank = ids.index(target) + 1 if target in ids else None
     on = search(query, K, 3, 3)
     if on is None:
-        return Invalid(n, "on search failed")
+        return Invalid(n, "on search failed", unread=True)
     if target in source_ids(on):
         where = "hit"
     elif target in related_names(on):
@@ -313,6 +314,10 @@ def run_graph(search=search_full, ground=ground_from_store):
     )
     if v == 0:
         print("graph eval: FAIL (no valid pair — denominator 0)")
+        return 1
+    unread = sum(1 for r in results if isinstance(r, Invalid) and r.unread)
+    if unread:
+        print(f"graph eval: FAIL (cannot measure: {unread} of {len(pairs)} pairs could not be read)")
         return 1
     if kept < n:
         print(f"graph eval: FAIL (regression: {n - kept} of {n} simple lookups lost their answer)")
