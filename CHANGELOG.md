@@ -37,6 +37,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ### Fixed
 
+- **Postgres 컨테이너를 다시 만들어도 DB 버전이 저절로 바뀌지 않는다 (C-PG-PIN1)** — 이미지 `pgvector/pgvector:pg16` 은 움직이는 태그라, 다시 만들면 Debian 12 → 13(glibc 2.36 → 2.41), pgvector 0.8.2 → 1.0.0 으로 함께 넘어갔다. glibc 가 바뀌면 글자 정렬이 달라져 기존 글자 색인이 어긋날 수 있다. compose·CI·`make test-db`·스키마 대조를 지금 운영이 쓰는 다이제스트로 고정한다. 올릴 때는 다이제스트를 함께 바꾸고 색인을 다시 만든다.
+
 - **상태 검사가 늦어져도 Postgres 가 통째로 다시 뜨지 않는다 (C-PG-INIT1)** — `boring-postgres` 에 `init: true` 를 넣었다. 부하로 `pg_isready` 가 3초를 넘기면 버려진 검사 프로세스가 PID 1 인 postmaster 에게 넘어가고, 그 종료 코드 2 를 pg 가 자기 세션의 비정상 종료로 보아 모든 연결을 끊고 복구를 돌렸다. 이미 떠 있는 컨테이너는 다시 만들어야 적용된다.
 
 - **pgvector 길의 `gc_orphans` 가 운영 크기에서 몇 분 걸리던 것을 1초 아래로 줄인다 (C-GC1)** — 낡은 claim 노드와 외톨이 tool·concept 노드를 고르는 `NOT IN (SELECT …)` 가 해시되지 않아 행마다 하위 결과를 훑었다. `NOT EXISTS` 로 바꿨고 지우는 행은 같다(세 열 모두 `NOT NULL`). 운영 크기 사본(노드 201,006 · 간선 914,331 · claim 169,998), 트랜잭션 안에서 지울 행을 만든 뒤 고르는 질의만 잰 값: claim 노드 227.8초 → 0.23초(2,971행), tool 19.8초 → 0.013초(200행), concept 88.1초 → 0.053초(200행). 고른 id 는 세 갈래 모두 건수·해시가 같고 한쪽에만 있는 행은 0. Surreal 길은 바꾸지 않았다.
