@@ -264,12 +264,16 @@ async fn a_symbol_answers_the_same_with_its_source_index_absent_building_or_read
 
     let absent = symbol_answer(&client, &id).await;
     assert!(absent.contains("b0"), "{absent}");
+    let relations = SurrealClient::code_relations_query("plans", "s");
+    let plan = client.run(&explained(&relations)).await.unwrap();
+    println!("with no source index: {plan:?}");
 
+    let filler = r#"INSERT INTO code_relation array::range(0, 20000).map(|$i| { repository_id: "plans", file_id: "filler", source_symbol_id: "filler", kind: "calls", start_byte: 0, end_byte: 1 });"#;
+    for _ in 0..3 {
+        client.run(filler).await.unwrap();
+    }
     client
-        .run(
-            r#"INSERT INTO code_relation array::range(0, 60000).map(|$i| { repository_id: "plans", file_id: "filler", source_symbol_id: "filler", kind: "calls", start_byte: 0, end_byte: 1 });
-               DEFINE INDEX code_relation_source ON code_relation FIELDS source_symbol_id CONCURRENTLY;"#,
-        )
+        .run("DEFINE INDEX code_relation_source ON code_relation FIELDS source_symbol_id CONCURRENTLY;")
         .await
         .unwrap();
     let status = || async {

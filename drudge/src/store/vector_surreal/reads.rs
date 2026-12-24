@@ -218,7 +218,7 @@ impl SurrealClient {
     pub fn code_relations_query(repository: &str, symbol: &str) -> String {
         format!(
             "SELECT kind, target_symbol_id, target_name, start_byte, end_byte FROM code_relation \
-             WHERE repository_id = {} AND source_symbol_id = {};",
+             WITH INDEX code_relation_source WHERE repository_id = {} AND source_symbol_id = {};",
             text(repository),
             text(symbol)
         )
