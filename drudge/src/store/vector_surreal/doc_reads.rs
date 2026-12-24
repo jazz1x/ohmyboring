@@ -18,7 +18,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
+use super::projection_dirty::{changed_chunk_reads, changed_project_reads, edge_pair_reads};
 use super::reads::en_us_order;
+use super::recurrences::recurrence_reads;
 use super::{
     NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros,
     records_by_cid, text, texts,
@@ -33,6 +35,7 @@ const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 86_400_000_000;
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
+const EDGE_IN_BATCH: usize = 32;
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
 const DOC_PREFIX: &str = "doc:";
 
@@ -86,6 +89,8 @@ struct SessionNode {
 
 #[derive(Deserialize)]
 struct EdgeFull {
+    #[serde(default)]
+    cid: String,
     src: String,
     dst: String,
     kind: String,
@@ -142,7 +147,53 @@ fn by_count_then_name(a: &(String, i64), b: &(String, i64)) -> Ordering {
     b.1.cmp(&a.1).then_with(|| en_us_order(&a.0, &b.0))
 }
 
+fn edge_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
+        .chunks(EDGE_IN_BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT cid, src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra});",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
 impl SurrealClient {
+    #[doc(hidden)]
+    pub async fn explain_batched_reads(
+        &self,
+        values: &[String],
+    ) -> Result<Vec<(&'static str, String)>> {
+        let named = [
+            ("edges by src", edge_reads("src", values, "kind = 'about'")),
+            ("edges by dst", edge_reads("dst", values, "true")),
+            ("changed chunks", changed_chunk_reads(values)),
+            ("edge pairs by src", edge_pair_reads("src", values, "true")),
+            ("edge pairs by dst", edge_pair_reads("dst", values, "true")),
+            ("changed projects", changed_project_reads(values)),
+            ("recurrences", recurrence_reads(values)),
+        ];
+        let mut plans = Vec::new();
+        for (what, reads) in named {
+            for sql in reads {
+                let explain = format!("{} EXPLAIN;", sql.trim_end().trim_end_matches(';'));
+                let answers = self.run(&explain).await?;
+                plans.push((
+                    what,
+                    answers.last().map_or_else(String::new, ToString::to_string),
+                ));
+            }
+        }
+        Ok(plans)
+    }
+
     async fn doc_rows(&self, sql: &str) -> Result<Vec<DocRow>> {
         first_statement(sql, self.rows::<DocRow>(sql).await?)
     }
@@ -191,14 +242,13 @@ impl SurrealClient {
     /// The `edge` rows whose `field` (`src` or `dst`) is one of `values` and that satisfy `extra`
     /// (a SurrealQL condition, `true` for none), in key order.
     async fn edges_by(&self, field: &str, values: &[String], extra: &str) -> Result<Vec<EdgeFull>> {
-        let mut found = Vec::new();
-        for batch in values.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra}) ORDER BY cid;",
-                texts(batch)
-            );
-            found.extend(first_statement(&sql, self.rows::<EdgeFull>(&sql).await?)?);
-        }
+        let mut found: Vec<EdgeFull> = self
+            .rows_in_requests::<EdgeFull>(&edge_reads(field, values, extra))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        found.sort_by(|a, b| a.cid.cmp(&b.cid));
         Ok(found)
     }
 
