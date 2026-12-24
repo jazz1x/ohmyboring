@@ -47,6 +47,27 @@ priors)
   info v648_9 "INFO FOR INDEX claim_row_kind ON claim_row;"
   info v648_9 "INFO FOR DB;" | head -c 1500
   ;;
+newstore)
+  surreal memory
+  cp drudge/tests/zz_v648_diff.rs "$new_tree/drudge/tests/"
+  new=$(driver "$new_tree" "$new_tree/drudge/target")
+  mkdir -p "$RUNNER_TEMP/out"
+  export V648_OUT=$RUNNER_TEMP/out
+  info v648_9 "DEFINE NAMESPACE v648_9; USE NS v648_9; DEFINE DATABASE d;"
+  for n in first second; do
+    echo "== empty database, $n catch_up"
+    V648_FROM=9 V648_TO=10 V648_MODE=catchup "$new" v648_diff --ignored --exact | grep "test result"
+    info v648_9 "INFO FOR INDEX claim_row_kind ON claim_row;"
+    info v648_9 "INFO FOR DB;" | grep -oE '"code_[a-z_]+"|"claim_row"' | sort -u | tr '\n' ' '
+    echo
+  done
+  echo "== filled from an empty pg, then catch_up"
+  V648_FROM=6 V648_TO=7 V648_MODE=seed "$new" v648_diff --ignored --exact | grep "test result"
+  V648_FROM=6 V648_TO=7 V648_MODE=catchup "$new" v648_diff --ignored --exact | grep "test result"
+  info v648_6 "INFO FOR INDEX claim_row_kind ON claim_row;"
+  info v648_6 "INFO FOR DB;" | grep -oE '"code_[a-z_]+"' | sort -u | tr '\n' ' '
+  echo
+  ;;
 repeat)
   cd "$new_tree/drudge"
   suites=(--test surreal_batch_read_plans --test surreal_claim_read_plans --test surreal_reads
