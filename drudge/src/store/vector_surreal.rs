@@ -2018,6 +2018,29 @@ struct TableKeys {
     claim_rows: Vec<String>,
     /// `claim(open)` keys with `stale_us`, the value that moves under a key both sides hold.
     claim_stale: Vec<String>,
+    name_merges: Vec<String>,
+}
+
+type NameMerge = (String, String);
+
+fn merge_entries(merges: &[NameMerge]) -> Vec<String> {
+    merges
+        .iter()
+        .map(|(group, representative)| format!("{group}{KEY_SEP}{representative}"))
+        .collect()
+}
+
+async fn pg_name_merges(db: &tokio_postgres::Client) -> Result<Vec<NameMerge>> {
+    Ok(db
+        .query(
+            "SELECT group_key, representative FROM claim_subject_alias;",
+            &[],
+        )
+        .await
+        .context("read name merges from pgvector")?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
 }
 
 /// `stale_us` of each vector claim by key (`None` = open).
@@ -2098,6 +2121,11 @@ fn tables(pg: TableKeys, surreal: TableKeys) -> Vec<FillTable> {
             table: "claim_row(all)",
             pg: KeySet::of(pg.claim_rows),
             surreal: KeySet::of(surreal.claim_rows),
+        },
+        FillTable {
+            table: "subject_alias",
+            pg: KeySet::of(pg.name_merges),
+            surreal: KeySet::of(surreal.name_merges),
         },
     ]
 }
@@ -2689,7 +2717,60 @@ impl SurrealClient {
             claims: self.table_keys("claim").await?,
             claim_rows: self.table_keys("claim_row").await?,
             claim_stale: stale_entries(&self.surreal_claim_stales().await?),
+            name_merges: merge_entries(&self.name_merges().await?),
         })
+    }
+
+    async fn name_merges(&self) -> Result<Vec<NameMerge>> {
+        if !self
+            .table_names()
+            .await?
+            .iter()
+            .any(|t| t == "subject_alias")
+        {
+            return Ok(Vec::new());
+        }
+        let sql = "SELECT VALUE [group_key, representative] FROM subject_alias;";
+        first_statement(sql, self.rows::<NameMerge>(sql).await?)
+    }
+
+    async fn copy_name_merges(&self, merges: &[NameMerge]) -> Result<()> {
+        self.run_retrying("DEFINE TABLE IF NOT EXISTS subject_alias SCHEMALESS;")
+            .await?;
+        let literals: Vec<String> = merges
+            .iter()
+            .map(|(group, representative)| {
+                format!(
+                    "{{cid: {g}, group_key: {g}, representative: {r}}}",
+                    g = text(group),
+                    r = text(representative)
+                )
+            })
+            .collect();
+        self.upsert_rows("subject_alias", &literals).await?;
+        let kept: HashSet<&String> = merges.iter().map(|(group, _)| group).collect();
+        let gone = self
+            .name_merges()
+            .await?
+            .into_iter()
+            .map(|(group, _)| group)
+            .filter(|group| !kept.contains(group))
+            .collect();
+        self.delete_left("subject_alias", gone).await
+    }
+
+    async fn name_merges_only_here(&self, db: &tokio_postgres::Client) -> Result<usize> {
+        let pg: HashSet<String> = pg_name_merges(db)
+            .await?
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+        Ok(self
+            .name_merges()
+            .await?
+            .iter()
+            .filter(|(group, _)| !pg.contains(group))
+            .count())
     }
 
     /// Only the HNSW indexes are checked: every table (C0b1 bundles 1-3) is written straight into
@@ -2772,6 +2853,7 @@ impl SurrealClient {
                 claims: pg_claims,
                 claim_rows: pg_claim_rows,
                 claim_stale: stale_entries(&pg_claim_stales(&db).await?),
+                name_merges: merge_entries(&pg_name_merges(&db).await?),
             },
             self.surreal_keys().await?,
         ))
@@ -3086,6 +3168,8 @@ impl SurrealClient {
             claim_row_keys.extend(keys);
             self.upsert_rows("claim_row", &literals).await?;
         }
+        let name_merges = pg_name_merges(&*store.db().await?).await?;
+        self.copy_name_merges(&name_merges).await?;
         // The tables were empty of marks when the copy began, so any mark now is a write the copy
         // may have overwritten. The fill stays `running`: the next fill and check both say so.
         let marks = self.engine_marks().await?;
@@ -3111,6 +3195,7 @@ impl SurrealClient {
                 claims: claim_keys,
                 claim_rows: claim_row_keys,
                 claim_stale: stale_entries(&pg_claim_stales(&*store.db().await?).await?),
+                name_merges: merge_entries(&name_merges),
             },
             self.surreal_keys().await?,
         );
