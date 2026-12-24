@@ -1275,8 +1275,6 @@ async fn a_moved_anchor_and_a_stale_mark_reach_both_tables_and_only_their_row() 
     );
 }
 
-/// `(name, author of note `a`, rows as (subject, predicate, note, valid_from, sealed, kind),
-/// whether the edge `b -> a` leaves compact anything to do)`.
 type SweepScenario = (&'static str, &'static str, Vec<SweepSeed>, bool);
 type SweepSeed = (
     &'static str,
@@ -1530,8 +1528,6 @@ async fn compact_seals_only_edges_with_work_and_ends_where_pg_does() {
     );
 }
 
-/// The `supersedes` edges of a slot are looked up in batches, so a slot held by more notes than
-/// one batch has to count every one of them as retired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn a_slot_of_more_retired_notes_than_one_batch_reopens_only_the_live_row() {

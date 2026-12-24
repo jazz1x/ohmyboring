@@ -4462,7 +4462,7 @@ impl Store {
                 }
                 Ok(total)
             }
-            // backend=surreal: each seal runs on Surreal's rows, in one transaction with the
+            // backend=surreal: the seal runs on Surreal's rows, in one transaction with the
             // guards of every slot the note holds (`SurrealClient::seal_note`).
             VectorRoute::Surreal(client) => client.seal_edges(&pairs).await,
         }

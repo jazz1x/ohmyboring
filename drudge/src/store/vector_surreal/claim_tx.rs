@@ -729,9 +729,6 @@ struct AuthorRow {
     author: Option<String>,
 }
 
-/// The edges `seal_note` would write something for: `older` holds an open row, or a row of a slot
-/// it reaches is missing from the vector table, or one of its fact slots is out of line
-/// (`out_of_line`). A seal only ever narrows this set, so it is planned once for all edges.
 fn edges_with_seal_work<'a>(
     edges: &'a [(String, String)],
     rows: &[SweepRow],
@@ -791,8 +788,6 @@ fn edges_with_seal_work<'a>(
         .collect()
 }
 
-/// Whether `unseal_groups` would reopen a row of this canon slot: a sealed fact row at the latest
-/// `valid_from` of the rows no edge retired, the canon-spelled ones ranking first.
 fn out_of_line(slot: &[&SweepRow], retired: &HashSet<&str>) -> bool {
     let spelled =
         |r: &SweepRow| r.subject == canon(&r.subject) && r.predicate == canon(&r.predicate);
@@ -1017,13 +1012,7 @@ impl SurrealClient {
         .await
     }
 
-    /// `seal_note` over every `(newer, older)` of `edges` it can change anything for
-    /// (`edges_with_seal_work`, planned from one read before the first seal). Returns the claims
-    /// sealed.
-    ///
-    /// # Errors
-    /// A read failed, or one edge's seal did; the seals before it stay.
-    pub async fn seal_edges(&self, edges: &[(String, String)]) -> Result<usize> {
+    pub(crate) async fn seal_edges(&self, edges: &[(String, String)]) -> Result<usize> {
         if edges.is_empty() {
             return Ok(0);
         }
