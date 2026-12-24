@@ -33,8 +33,11 @@ echo "\$*" >> "$STUB_LOG"
 case "\$*" in
   "compose version") echo "Docker Compose version v2.29.0"; exit 0 ;;
   *"pg_restore -l"*) exit \${STUB_PGRESTORE_L_RC:-0} ;;
-  *"pg_restore -U"*) exit \${STUB_RESTORE_RC:-0} ;;
+  *"pg_restore -U"*) [ -z "\${STUB_SIGNAL:-}" ] || kill -"\$STUB_SIGNAL" "\$PPID"; exit \${STUB_RESTORE_RC:-0} ;;
   *"FROM document"*) echo "\${STUB_DOCS-41}" ;;
+  *"SELECT oid"*) echo 7 ;;
+  *"WHERE oid"*) echo boring_restore ;;
+  *"datname = 'boring_prev'"*) echo "\${STUB_PREV-0}" ;;
   *"FROM pg_database"*) echo 1 ;;
   *RENAME*) exit \${STUB_SWAP_RC:-0} ;;
   ps\ *) printf '%s' "\${STUB_ENGINE-abc}" ;;
@@ -61,7 +64,7 @@ restored_on() { # backend
 teardown() { rm -rf "$WORK"; }
 
 run() { # stdin_answer ; runs restore with stub docker on PATH; sets RC
-  printf '%s\n' "$1" | PATH="$STUB_BIN:$PATH" STUB_PGRESTORE_L_RC="${STUB_PGRESTORE_L_RC:-0}" \
+  printf '%s\n%s\n' "$1" "${SECOND:-$1}" | PATH="$STUB_BIN:$PATH" STUB_PGRESTORE_L_RC="${STUB_PGRESTORE_L_RC:-0}" \
     FILE="${FILE:-}" BORING_BACKUP_DIR="$WORK/backups" sh "$SCRIPT" >"$WORK/out" 2>&1 || RC=$?
   RC="${RC:-0}"
 }
@@ -136,7 +139,34 @@ restore_with STUB_DOCS=41
 check "the dump goes into boring_restore before the swap; boring is never dropped" $?
 teardown
 
-for broken in STUB_RESTORE_RC=1 STUB_DOCS=0 STUB_DOCS=; do
+restore_with STUB_DOCS=0
+{ [ "$RC" = 0 ] && swapped; }
+check "a whole backup with 0 documents is swapped in after the confirmation" $?
+teardown
+
+restore_with STUB_PREV=1
+{ [ "$RC" != 0 ] && ! dropdb_called && ! swapped && ! grep -q "stop boring-drudge" "$STUB_LOG"; }
+check "boring_prev present: refused, nothing dropped, the engine not stopped" $?
+teardown
+
+restore_with SECOND=n
+{ [ "$RC" != 0 ] && ! swapped && engine_started; }
+check "the swap declined: nothing renamed, the engine started again" $?
+teardown
+
+restore_with STUB_DOCS=41
+{ grep -q "pg_restore -U .*--exit-on-error" "$STUB_LOG" && [ "$RC" = 0 ]; }
+check "the restore stops at its first error" $?
+teardown
+
+for signal in TERM HUP INT; do
+  restore_with STUB_SIGNAL=$signal
+  { [ "$RC" != 0 ] && ! swapped && engine_started && grep -q "dropdb .* boring_restore" "$STUB_LOG"; }
+  check "$signal during the restore: the scratch database dropped, the engine started again" $?
+  teardown
+done
+
+for broken in STUB_RESTORE_RC=1 STUB_DOCS=; do
   restore_with "$broken"
   { [ "$RC" != 0 ] && ! swapped && ! live_dropped && engine_started && grep -q "dropdb .* boring_restore" "$STUB_LOG"; }
   check "$broken: no swap, the scratch database dropped, the engine started again" $?

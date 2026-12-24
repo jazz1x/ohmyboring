@@ -27,7 +27,7 @@ while [ "$streak" -lt 3 ]; do
     sleep 1
 done
 
-mkdir "$work/bin"
+mkdir "$work/bin" "$work/scripts"
 cat > "$work/bin/docker" <<'SHIM'
 #!/bin/sh
 case "$1" in
@@ -46,6 +46,14 @@ case "$1" in
         shift
         case "${SHIM_BREAK_SWAP:-}:$*" in
           1:*RENAME*) exec "$REAL_DOCKER" exec -i "$PG_NAME" "$@" -c 'SELECT 1/0' ;;
+        esac
+        case "${SHIM_SIGNAL_AFTER_SWAP:-}:$*" in
+          1:*"RENAME TO boring"*)
+            rc=0
+            "$REAL_DOCKER" exec -i "$PG_NAME" "$@" || rc=$?
+            kill -TERM "$PPID"
+            exit "$rc"
+            ;;
         esac
         exec "$REAL_DOCKER" exec -i "$PG_NAME" "$@"
         ;;
@@ -66,6 +74,12 @@ rows() {
     q 'SELECT count(*) FROM document' "${1:-boring}" 2>/dev/null || echo none
 }
 databases() { q "SELECT string_agg(datname, ' ' ORDER BY datname) FROM pg_database WHERE datname LIKE 'boring%'" postgres; }
+db_from() {
+    q "CREATE DATABASE src" postgres
+    q "$1" src
+    dump_of src > "$work/$2.dump"
+    q "DROP DATABASE src" postgres
+}
 
 q "CREATE EXTENSION vector;
    CREATE TABLE a_filler AS SELECT g, md5(g::text) || md5((g * 7)::text) AS body FROM generate_series(1, 40000) g;
@@ -77,16 +91,23 @@ printf 'SELECT 1;\n' > "$work/text.dump"
 q "CREATE ROLE gone_owner; ALTER TABLE document OWNER TO gone_owner;"
 dump_of boring > "$work/norole.dump"
 q "ALTER TABLE document OWNER TO boring; DROP ROLE gone_owner;"
-q "CREATE DATABASE empty_src" postgres
-q "CREATE TABLE document (id int)" empty_src
-dump_of empty_src > "$work/nodocs.dump"
-q "DROP DATABASE empty_src" postgres
+db_from "CREATE TABLE event_log AS SELECT g FROM generate_series(1, 20000) g; CREATE TABLE document (id int, body text);" fresh
+head -c "$(($(wc -c < "$work/fresh.dump") / 2))" "$work/fresh.dump" > "$work/freshcut.dump"
+db_from "CREATE TABLE something_else (id int)" nodocument
+db_from "CREATE TABLE document AS SELECT g AS id, 'wrong' AS body FROM generate_series(1, 3) g" wrong
 
 restore() {
     echo "$2" > "$work/engine"
     rc=0
-    out="$(echo y | PATH="$work/bin:$PATH" REAL_DOCKER="$REAL_DOCKER" PG_NAME="$NAME" ENGINE_STATE="$work/engine" \
-        FILE="$1" sh "$ROOT/scripts/restore-db.sh" 2>&1)" || rc=$?
+    out="$(printf 'y\ny\n' | PATH="$work/bin:$PATH" REAL_DOCKER="$REAL_DOCKER" PG_NAME="$NAME" ENGINE_STATE="$work/engine" \
+        FILE="$1" sh "${3:-$ROOT/scripts/restore-db.sh}" 2>&1)" || rc=$?
+}
+reset_live() {
+    for db in $(q "SELECT datname FROM pg_database WHERE datname LIKE 'boring%'" postgres); do
+        q "DROP DATABASE \"$db\" WITH (FORCE)" postgres
+    done
+    q "CREATE DATABASE boring" postgres
+    in_pg pg_restore -U boring -d boring -Fc < "$work/good.dump"
 }
 kept() {
     now="$(rows)"
@@ -96,16 +117,20 @@ kept() {
     else
         fail "$1 (engine $2): rc=$rc documents=$now engine=$engine databases='$(databases)'
 $out"
-        reset_live
+    fi
+    reset_live
+}
+verdict() {
+    name=$1
+    shift
+    if "$@"; then
+        pass "$name"
+    else
+        fail "$name: rc=$rc documents=$(rows) previous=$(rows boring_prev) engine=$(cat "$work/engine") databases='$(databases)'
+$out"
     fi
 }
-reset_live() {
-    q "DROP DATABASE IF EXISTS boring WITH (FORCE)" postgres
-    q "DROP DATABASE IF EXISTS boring_prev WITH (FORCE)" postgres
-    q "DROP DATABASE IF EXISTS boring_restore WITH (FORCE)" postgres
-    q "CREATE DATABASE boring" postgres
-    in_pg pg_restore -U boring -d boring -Fc < "$work/good.dump"
-}
+said() { printf '%s\n' "$out" | grep -q -- "$1"; }
 
 for before in running stopped; do
     restore "$work/cut.dump" "$before"
@@ -117,52 +142,85 @@ restore "$work/text.dump" running
 kept "not a pg_restore archive" running
 restore "$work/norole.dump" running
 kept "failure in the middle of a restore" running
-restore "$work/nodocs.dump" running
-kept "dump with 0 documents" running
+restore "$work/freshcut.dump" running
+kept "truncated dump of a store with no documents" running
+restore "$work/nodocument.dump" running
+kept "dump without a document table" running
+
+restore "$work/fresh.dump" running
+verdict "a whole dump with 0 documents (a new surreal install) is restored" \
+    eval '[ "$rc" = 0 ] && [ "$(rows)" = 0 ] && [ "$(rows boring_prev)" = 41 ]'
+verdict "both counts are shown before the swap" eval 'said "now: 41 documents" && said "backup: 0 documents"'
+reset_live
+
+restore "$work/wrong.dump" running
+restore "$work/wrong.dump" running
+verdict "a wrong dump restored twice keeps the original" eval '[ "$rc" != 0 ] && [ "$(rows boring_prev)" = 41 ]'
+verdict "the refusal says how many documents boring_prev holds" eval 'said "boring_prev (41 documents)"'
+SHIM_BREAK_SWAP=1
+export SHIM_BREAK_SWAP
+restore "$work/good.dump" running
+unset SHIM_BREAK_SWAP
+verdict "boring_prev is not dropped by a restore whose swap fails" eval '[ "$rc" != 0 ] && [ "$(rows boring_prev)" = 41 ]'
+reset_live
 
 q "INSERT INTO document SELECT g, 'later' FROM generate_series(42, 50) g"
 SHIM_BREAK_SWAP=1
 export SHIM_BREAK_SWAP
 restore "$work/good.dump" running
 unset SHIM_BREAK_SWAP
-if [ "$rc" != 0 ] && [ "$(rows)" = 50 ] && [ "$(databases)" = boring ]; then
-    pass "a failure between the two renames leaves the old database under its name"
-else
-    fail "broken swap: rc=$rc documents=$(rows) databases='$(databases)'
-$out"
-    reset_live
-    q "INSERT INTO document SELECT g, 'later' FROM generate_series(42, 50) g"
-fi
+verdict "a failure between the two renames leaves the old database under its name" \
+    eval '[ "$rc" != 0 ] && [ "$(rows)" = 50 ] && [ "$(databases)" = boring ]'
+reset_live
 
-restore "$work/good.dump" running
-if [ "$rc" = 0 ] && [ "$(rows)" = 41 ] && [ "$(rows boring_prev)" = 50 ] && [ "$(cat "$work/engine")" = running ]; then
-    pass "a good dump: swapped in, the old database kept as boring_prev, engine running"
-else
-    fail "good dump: rc=$rc documents=$(rows) previous=$(rows boring_prev) engine=$(cat "$work/engine")
-$out"
-fi
-restore "$work/cut.dump" running
-if [ "$rc" != 0 ] && [ "$(rows)" = 41 ] && [ "$(rows boring_prev)" = 50 ]; then
-    pass "a failed second restore keeps boring_prev too"
-else
-    fail "failed second restore: rc=$rc documents=$(rows) previous=$(rows boring_prev)
-$out"
-fi
-restore "$work/good.dump" running
-if [ "$rc" = 0 ] && [ "$(rows)" = 41 ] && [ "$(rows boring_prev)" = 41 ] && [ "$(databases)" = "boring boring_prev" ]; then
-    pass "a second good restore replaces boring_prev"
-else
-    fail "second restore: rc=$rc documents=$(rows) previous=$(rows boring_prev) databases='$(databases)'
-$out"
-fi
+SHIM_SIGNAL_AFTER_SWAP=1
+export SHIM_SIGNAL_AFTER_SWAP
+restore "$work/wrong.dump" running
+unset SHIM_SIGNAL_AFTER_SWAP
+verdict "a signal right after the rename: the message says boring was replaced" \
+    eval '[ "$rc" != 0 ] && [ "$(rows)" = 3 ] && [ "$(rows boring_prev)" = 41 ] && said "WAS replaced" && ! said "was not replaced"'
+reset_live
 
-q "INSERT INTO document VALUES (99, 'only in boring_prev')" boring_prev
-in_pg psql -U boring -d postgres -v ON_ERROR_STOP=1 -q -1 -c 'ALTER DATABASE boring RENAME TO boring_bad' -c 'ALTER DATABASE boring_prev RENAME TO boring'
-if [ "$(rows)" = 42 ] && [ "$(rows boring_bad)" = 41 ]; then
-    pass "the printed way back returns the database from before"
-else
-    fail "way back: documents=$(rows) set aside=$(rows boring_bad) databases='$(databases)'"
-fi
+way_back() {
+    line="$(printf '%s\n' "$out" | sed -n 's/^.*to go back instead: //p')"
+    [ -n "$line" ] && PATH="$work/bin:$PATH" REAL_DOCKER="$REAL_DOCKER" PG_NAME="$NAME" ENGINE_STATE="$work/engine" \
+        sh -c "$line" >/dev/null 2>&1
+}
+for turn in first second; do
+    restore "$work/wrong.dump" running
+    back=0
+    way_back || back=$?
+    verdict "the printed way back works the $turn time" eval '[ "$rc" = 0 ] && [ "$back" = 0 ] && [ "$(rows)" = 41 ]'
+    sleep 1
+done
+reset_live
+
+q "CREATE DATABASE boring_restore" postgres
+q "CREATE TABLE document (id int)" boring_restore
+restore "$work/good.dump" running
+verdict "a boring_restore left by a killed run does not stop the next restore" eval '[ "$rc" = 0 ] && [ "$(rows)" = 41 ]'
+reset_live
+
+holding() {
+    "$REAL_DOCKER" exec -d "$NAME" psql -U boring -d boring -c 'SELECT pg_sleep(60)'
+    sleep 2
+}
+holding
+restore "$work/good.dump" running
+verdict "another connection on boring does not stop the swap" eval '[ "$rc" = 0 ] && [ "$(rows boring_prev)" = 41 ]'
+reset_live
+
+sed '/pg_terminate_backend/d' "$ROOT/scripts/restore-db.sh" > "$work/scripts/mutant.sh"
+holding
+restore "$work/good.dump" running "$work/scripts/mutant.sh"
+verdict "mutation: without ending other connections the swap fails" eval '[ "$rc" != 0 ]'
+reset_live
+
+sed '/dropdb .*--if-exists --force boring_restore <\/dev\/null$/d' "$ROOT/scripts/restore-db.sh" > "$work/scripts/mutant.sh"
+q "CREATE DATABASE boring_restore" postgres
+restore "$work/good.dump" running "$work/scripts/mutant.sh"
+verdict "mutation: without dropping the leftover the restore fails" eval '[ "$rc" != 0 ]'
+reset_live
 
 [ "$fails" -eq 0 ] || { echo "restore-db live check: $fails failed."; exit 1; }
 echo "restore-db live check passed."

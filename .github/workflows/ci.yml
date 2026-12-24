@@ -122,15 +122,6 @@ jobs:
   # rust-gate 와 나란히 도는 DB 시험 (C-TRUNK-CI2). guard.sh 3b(scripts/guard-db.sh)를 rust-gate 에서 떼어 온 것이다 —
   # 직렬 루프가 rust-gate 의 가장 긴 구간이라 병렬로 돌린다. rust-gate 는 GUARD_DB_SUITES=separate 로 그 구간을 건너뛴다.
   # 둘이 합쳐 예전 한 잡과 같은 시험을 한 번씩 돈다. 같은 shared-key 라서 rust-gate 가 쓴 캐시를 같이 쓴다.
-  restore-surreal-live:
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: restore-surreal against a throwaway SurrealDB
-        run: sh scripts/check_restore_surreal_live.sh
-
   db-gate:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
@@ -180,6 +171,15 @@ jobs:
       - uses: actions/checkout@v7
       - name: restore-db against a throwaway postgres
         run: sh scripts/check_restore_db_live.sh
+
+  restore-surreal-live:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: restore-surreal against a throwaway SurrealDB
+        run: sh scripts/check_restore_surreal_live.sh
 
   gitleaks:
     runs-on: ubuntu-latest
