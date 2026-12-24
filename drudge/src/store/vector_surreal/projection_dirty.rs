@@ -26,8 +26,8 @@ use crate::store::{ProjectionBound, SEMANTIC_EDGE_KINDS};
 
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
 const DOC_PREFIX: &str = "doc:";
-/// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
-const BATCH: usize = 500;
+const BATCH: usize = 32;
+const PROJECT_BATCH: usize = 500;
 const NEAR_SCAN_NOTES: usize = 50;
 const NEAR_TIE: f64 = 1e-5;
 const DOT_LANES: usize = 16;
@@ -123,7 +123,13 @@ pub(super) fn changed_chunk_reads(paths: &[String]) -> Vec<String> {
 }
 
 pub(super) fn edge_pair_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
-    values
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
         .chunks(BATCH)
         .map(|batch| {
             format!(
@@ -188,11 +194,12 @@ impl SurrealClient {
         values: &[String],
         extra: &str,
     ) -> Result<Vec<EdgePair>> {
-        let mut found = Vec::new();
-        for sql in edge_pair_reads(field, values, extra) {
-            found.extend(first_statement(&sql, self.rows::<EdgePair>(&sql).await?)?);
-        }
-        Ok(found)
+        Ok(self
+            .rows_in_requests::<EdgePair>(&edge_pair_reads(field, values, extra))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// pg `shared`: the notes B that share at least two non-project, non-topic nodes with a
@@ -316,7 +323,7 @@ impl SurrealClient {
         projects.remove("");
         let projects: Vec<String> = projects.into_iter().collect();
         let mut paths = Vec::new();
-        for batch in projects.chunks(BATCH) {
+        for batch in projects.chunks(PROJECT_BATCH) {
             let sql = format!(
                 "SELECT VALUE source_path FROM document WHERE project IN {};",
                 texts(batch)

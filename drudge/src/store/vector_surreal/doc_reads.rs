@@ -35,6 +35,7 @@ const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 86_400_000_000;
 /// Values per `IN [...]` list: a request body over 1 MiB is refused (HTTP 413).
 const IN_BATCH: usize = 500;
+const EDGE_IN_BATCH: usize = 32;
 /// The shared prefix of a document's graph node id (`doc:<source_path>`).
 const DOC_PREFIX: &str = "doc:";
 
@@ -88,6 +89,8 @@ struct SessionNode {
 
 #[derive(Deserialize)]
 struct EdgeFull {
+    #[serde(default)]
+    cid: String,
     src: String,
     dst: String,
     kind: String,
@@ -145,11 +148,17 @@ fn by_count_then_name(a: &(String, i64), b: &(String, i64)) -> Ordering {
 }
 
 fn edge_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
-    values
-        .chunks(IN_BATCH)
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
+        .chunks(EDGE_IN_BATCH)
         .map(|batch| {
             format!(
-                "SELECT src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra}) ORDER BY cid;",
+                "SELECT cid, src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra});",
                 texts(batch)
             )
         })
@@ -233,10 +242,13 @@ impl SurrealClient {
     /// The `edge` rows whose `field` (`src` or `dst`) is one of `values` and that satisfy `extra`
     /// (a SurrealQL condition, `true` for none), in key order.
     async fn edges_by(&self, field: &str, values: &[String], extra: &str) -> Result<Vec<EdgeFull>> {
-        let mut found = Vec::new();
-        for sql in edge_reads(field, values, extra) {
-            found.extend(first_statement(&sql, self.rows::<EdgeFull>(&sql).await?)?);
-        }
+        let mut found: Vec<EdgeFull> = self
+            .rows_in_requests::<EdgeFull>(&edge_reads(field, values, extra))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        found.sort_by(|a, b| a.cid.cmp(&b.cid));
         Ok(found)
     }
 
