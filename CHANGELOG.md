@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
+
 - **SurrealDB 에서 pgvector 로 돌아올 때 SurrealDB 에만 적힌 기록을 되가져오는 `drudge carry-back` 을 더했다 (C-SUR-CARRYBACK1)** — 기본은 종류별로 세기만 하는 미리 보기이고 `--apply` 가 한 트랜잭션으로 쓴다. 판정·사용·건넴·gap·supersedes 간선과 그 노드, 주제 별칭, claim 의 봉인 상태를 옮기고, 이름 합치기가 지운 claim 은 pg 에서도 지운다. pg 가 이미 다시 쓰였으면 거절한다(`--over-pg-writes` 는 다시 쓴 행과, pg 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 뺀다).
 
 - **SurrealDB 에서 `compact` 가 끝난다 (C-SUR-COMPACT1)** — `supersedes` 간선마다 봉인을 돌려(사실 claim 이 있는 옛 노트 4,039개, 한 번에 수십 초) 끝까지 며칠이 걸렸다. 이제 한 번 읽어 바꿀 것이 있는 간선만 돌린다(열린 행, 어긋난 슬롯, 벡터 표에서 빠진 행). 실크기 사본에서 12,821개 중 1개, 전체 159초, 두 번째 실행은 59초에 변화 0. 폐기 노트를 찾는 질의는 32개씩 나눠 색인을 탄다.
