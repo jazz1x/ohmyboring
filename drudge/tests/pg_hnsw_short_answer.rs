@@ -69,6 +69,19 @@ async fn report(dsn: &str, db: &Client, what: &str) {
 
 #[tokio::test]
 #[ignore = "needs throwaway pg"]
+async fn leave_dead_rows() {
+    let dsn = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    put(&pg, "dead", 2000, 0.95).await;
+    db.batch_execute("DELETE FROM document WHERE source_path LIKE '/dead/%';")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg"]
 async fn pg_hnsw_answers_fewer_rows_than_the_table_holds() {
     let dsn = std::env::var("BORING_TEST_DATABASE_URL").expect("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");

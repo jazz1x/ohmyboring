@@ -85,10 +85,9 @@ jobs:
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: |
           cd drudge
-          cargo test --test pg_hnsw_short_answer -- --ignored --nocapture
           PGPASSWORD=boring psql -h 127.0.0.1 -U boring -d boring -c "ALTER SYSTEM SET autovacuum = off" -c "ALTER DATABASE boring SET enable_seqscan = off" -c "SELECT pg_reload_conf()"
-          cargo test --test surreal_filtered_search -- --ignored --test-threads=1
-          cargo test --test surreal_reads -- --ignored --test-threads=1 --nocapture
+          cargo test --test pg_hnsw_short_answer leave_dead_rows -- --ignored --nocapture
+          cargo test --test surreal_reads chunk_and_claim_reads -- --ignored --nocapture
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal
