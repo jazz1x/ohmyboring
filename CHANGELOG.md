@@ -28,7 +28,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 - **SurrealDB 의 32개를 넘는 묶음 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32)** — recall 의 edge 읽기와 증분 투영의 chunk·edge·document 읽기를 32개씩으로 바꾸고, recurrences 는 키를 한 번 읽은 뒤 400개씩 키로 조회한다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
 - **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
+
 - **그래프 평가가 엔진이 쓰는 저장소에서 ground 를 읽는다 (C-SUR-EVALREAD1)** — `data/eval/run_eval.py` 가 늘 pg 의 `document`·`edge` 를 읽어 `vector.backend=surreal` 에서는 「0 document rows」로 잴 수 없었다. 이제 `surreal` 이면 SurrealDB 에서 읽고(`BORING_SURREAL_PASSWORD` 필요), pgvector 의 읽기는 그대로다.
+
+- **SurrealDB 의 code index 가 파일 지우기와 symbol 조회에서 저장소 전체를 읽지 않는다 (C-SUR-CODEIDX1)** — `code_relation`·`code_symbol` 에 `(repository_id, file_id)`, `code_relation` 에 `source_symbol_id` 색인을 더했다. 이미 채운 저장소에는 다음 `code-sync` 나 엔진의 sync 가 `CONCURRENTLY` 로 만든다. 지우기는 색인으로 고른 행을 지운다. 실크기 시간은 안 쟀다.
 
 - **안내대로 뜬 백업이 되살아나고, `surreal` 복원 중에 엔진이 뜨지 않는다 (C-SUR-RESTOREGUIDE1)** — README 와 `vector-fill`·`vector-check` 안내가 `make backup-db` 뒤 `make backup-surreal PAIR=` 를 말한다. 짝 없는 `.surql` 은 pg 덤프를 보존 개수에서 밀어내지 않는다. `vector.backend=surreal`(또는 못 읽음)이면 `restore-db` 가 엔진을 멈춘 채 두고, `restore-surreal` 은 엔진이 떠 있으면 거절하며 SurrealDB 를 비우는 명령을 알려 준다.
 
