@@ -1,0 +1,105 @@
+name: verify-663-665
+
+on:
+  pull_request:
+    paths:
+      - ".verify/**"
+      - ".github/workflows/verify-663-665.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  pg-hostile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash .verify/pg_hostile.sh
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: astral-sh/setup-uv@v7
+      - name: python deps
+        run: |
+          uv sync --locked --extra memory
+          uv pip install --quiet -r requirements.txt
+      - name: stub embedder
+        run: |
+          uv run --locked --extra memory python data/eval/stub_embedder.py >stub.log 2>&1 &
+          for _ in $(seq 1 20); do curl -sf http://localhost:11434/v1/models >/dev/null && break; sleep 0.5; done
+      - name: engine image
+        run: docker compose build -q boring-drudge
+      - name: real stack
+        env:
+          TRUNK_SHA: 71cdc2a6
+        run: bash .verify/e2e.sh
+
+  shell-mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: control then mutants
+        run: |
+          both() { # unit live
+            sh "scripts/$1" >unit.log 2>&1; u=$?; sh "scripts/$2" >live.log 2>&1; l=$?
+            echo "unit=$u live=$l"; grep -hE "^FAIL" unit.log live.log | head -3
+          }
+          echo "RESULT control db $(both test_restore_db.sh check_restore_db_live.sh)"
+          echo "RESULT control surreal $(both test_restore_surreal.sh check_restore_surreal_live.sh)"
+          for m in no_exit_on_error no_count_check no_single_tx no_scratch_drop_on_fail no_restart_on_fail restart_even_if_stopped no_signal_trap no_terminate no_stale_scratch_drop; do
+            python3 .verify/mutate.txt "$m" || continue
+            echo "RESULT $m $(both test_restore_db.sh check_restore_db_live.sh)"; git checkout -q -- scripts
+          done
+          for m in no_mark mark_done mark_unchecked howto_for_every_target; do
+            python3 .verify/mutate.txt "$m" || continue
+            echo "RESULT $m $(both test_restore_surreal.sh check_restore_surreal_live.sh)"; git checkout -q -- scripts
+          done
+      - name: live checks 20 times
+        run: |
+          for c in check_restore_db_live.sh check_restore_surreal_live.sh; do
+            p=0; f=0
+            for i in $(seq 1 20); do if sh "scripts/$c" >run.log 2>&1; then p=$((p+1)); else f=$((f+1)); grep -E "^FAIL|cannot" run.log | head -5; fi; done
+            echo "RESULT repeat $c pass=$p fail=$f"
+          done
+
+  eval-mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+      BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
+      BORING_SURREAL_PASSWORD: root
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: boring, POSTGRES_PASSWORD: boring, POSTGRES_DB: boring }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U boring -d boring" --health-interval 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: drudge, shared-key: drudge }
+      - name: surreal
+        run: |
+          docker run -d --name surreal -p 127.0.0.1:8000:8000 surrealdb/surrealdb:v3.3.5@sha256:3db515b88e79737aa828c05fbf1515748004ba57495ff89a013851cc3f1ad4b9 start --user root --pass root --log warn memory
+          for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null && break; sleep 1; done
+      - name: control, 20 times, mutants
+        run: |
+          run() { (cd drudge && cargo test --test eval_ground_surreal -- --ignored --test-threads=1 2>&1); }
+          if run >control.log; then echo "RESULT control PASS"; else echo "RESULT control FAIL"; tail -30 control.log; fi
+          grep -E "^test |test result" control.log
+          p=0; f=0; for i in $(seq 1 20); do if run >r.log; then p=$((p+1)); else f=$((f+1)); fi; done
+          echo "RESULT repeat eval_ground_surreal pass=$p fail=$f"
+          for m in eval_unread_passes eval_ground_not_unread eval_off_not_unread eval_on_not_unread; do
+            python3 .verify/mutate.txt "$m" || continue
+            if run >"$m.log"; then echo "RESULT $m SURVIVED"; else echo "RESULT $m CAUGHT"; fi
+            git checkout -q -- data/eval
+          done

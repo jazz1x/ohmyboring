@@ -1,0 +1,34 @@
+import pathlib
+import sys
+
+DB = "scripts/restore-db.sh"
+SU = "scripts/restore-surreal.sh"
+EV = "data/eval/run_eval.py"
+
+MUTATIONS = {
+    "no_exit_on_error": (DB, " --exit-on-error <", " <"),
+    "no_count_check": (DB, "  ''|0|*[!0-9]*) echo", "  nomatch) echo"),
+    "no_single_tx": (DB, "admin_sql --single-transaction \\", "admin_sql \\"),
+    "no_scratch_drop_on_fail": (DB, "boring_restore </dev/null || echo \"[restore] could not drop", "boring_nomatch </dev/null || echo \"[restore] could not drop"),
+    "no_restart_on_fail": (DB, "boring-drudge || echo \"[restore] could not start", "boring-nomatch || echo \"[restore] could not start"),
+    "restart_even_if_stopped": (DB, "  if [ -n \"$ENGINE\" ]; then", "  if true; then"),
+    "no_signal_trap": (DB, "trap 'exit 1' HUP INT TERM\n", ""),
+    "no_terminate": (DB, "    -c \"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname IN ('boring', 'boring_restore') AND pid <> pg_backend_pid()\" \\\n", ""),
+    "no_stale_scratch_drop": (DB, "in_pg dropdb -U boring --if-exists --force boring_restore </dev/null\nin_pg createdb", "in_pg createdb"),
+    "no_mark": (SU, "UPSERT vector_meta:fill SET state = 'running'; ", ""),
+    "mark_done": (SU, "SET state = 'running';", "SET state = 'done';"),
+    "mark_unchecked": (SU, "    *'[\"running\"]'*) ;;\n", "    *) ;;\n"),
+    "howto_for_every_target": (SU, 'if [ "$TARGET" = boring-surreal ]; then', "if true; then"),
+    "eval_unread_passes": (EV, "    if unread:\n", "    if unread and False:\n"),
+    "eval_ground_not_unread": (EV, "return Invalid(n, g, unread=True)", "return Invalid(n, g)"),
+    "eval_off_not_unread": (EV, 'return Invalid(n, "off search failed", unread=True)', 'return Invalid(n, "off search failed")'),
+    "eval_on_not_unread": (EV, 'return Invalid(n, "on search failed", unread=True)', 'return Invalid(n, "on search failed")'),
+}
+
+path, old, new = MUTATIONS[sys.argv[1]]
+file = pathlib.Path(path)
+text = file.read_text()
+found = text.count(old)
+if found != 1:
+    sys.exit(f"mutation {sys.argv[1]}: target occurs {found} times in {path}")
+file.write_text(text.replace(old, new))
