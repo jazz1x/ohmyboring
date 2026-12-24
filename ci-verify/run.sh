@@ -56,7 +56,9 @@ scale)
 repeat)
   cd drudge
   suites=(--test surreal_claim_read_plans --test surreal_batch_read_plans
-    --test surreal_filtered_search --test surreal_reads)
+    --test surreal_filtered_search --test surreal_reads --test surreal_doc_reads
+    --test vector_surreal_adversarial --test vector_surreal_project_tables --test vector_surreal_swap
+    --test neighbors_linked_integration)
   cargo test --no-run "${suites[@]}"
   green=0
   for i in $(seq 1 20); do
