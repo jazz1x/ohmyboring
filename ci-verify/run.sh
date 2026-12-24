@@ -53,27 +53,32 @@ scale)
   ;;
 repeat)
   cd drudge
-  cargo test --no-run --test surreal_claim_read_plans --test surreal_batch_read_plans --test surreal_reads
+  suites=(--test surreal_claim_read_plans --test surreal_batch_read_plans
+    --test surreal_filtered_search --test surreal_reads)
+  cargo test --no-run "${suites[@]}"
   green=0
   for i in $(seq 1 20); do
     surreal memory >/dev/null
-    if cargo test --no-fail-fast --test surreal_claim_read_plans --test surreal_batch_read_plans -- --ignored --test-threads=1 >run.log 2>&1 &&
-      cargo test --test surreal_reads -- claim_reads_past --ignored --test-threads=1 >>run.log 2>&1; then
+    if cargo test --no-fail-fast "${suites[@]}" -- --ignored --test-threads=1 >run.log 2>&1; then
       green=$((green + 1))
       echo "run $i green"
     else
       echo "run $i RED"
     fi
-    grep -E "^test .* (ok|FAILED)$" run.log | sed "s/^/run $i: /" || true
+    echo "run $i: ok $(grep -cE '\.\.\. ok$' run.log) failed: $(grep -E '\.\.\. FAILED$' run.log | awk '{print $2}' | tr '\n' ' ')"
   done
   echo "green $green/20"
-  ;;
-mutate648)
-  surreal memory
-  python3 ci-verify/mutate.py 648
   ;;
 mutate653)
   surreal memory
   python3 ci-verify/mutate.py 653
+  ;;
+mutate655)
+  surreal memory
+  python3 ci-verify/mutate.py 655
+  ;;
+cause)
+  export PGPASSWORD=boring
+  psql -h 127.0.0.1 -U boring -d boring -v ON_ERROR_STOP=1 -f ci-verify/cause.sql
   ;;
 esac

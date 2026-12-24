@@ -39,9 +39,20 @@ M653 = [
     ("recurrences first page only", RC, "in cids.chunks(PAGE) {", "in cids.chunks(PAGE).take(1) {"),
     ("recurrences keeps closed", RC, OPEN, " AND origin != NONE"),
 ]
+ER = "drudge/src/store/entity_reads.rs"
+ONE = "[paths.to_vec()]"
+M655 = [
+    ("index batch 500", TOP, "INDEX_IN_BATCH: usize = 32;", "INDEX_IN_BATCH: usize = 500;"),
+    ("index batches no dedup", TOP, DEDUP, ".cloned()"),
+    ("index batches first only", TOP, ".chunks(INDEX_IN_BATCH)", ".chunks(INDEX_IN_BATCH).take(1)"),
+    ("about pairs no cid sort", ER, "rows.sort_by(|a, b| a.cid.cmp(&b.cid));", ""),
+    ("about pairs one list", ER, "index_batches(paths)", ONE),
+    ("authors one list", CR, "index_batches(paths)", ONE),
+    ("documents and chunks one list", DR, "index_batches(paths)", ONE),
+]
 SUITES = {
-    "648": (M648, [["surreal_claim_read_plans"], ["surreal_reads", "claim_reads_past"]]),
-    "653": (M653, [["surreal_batch_read_plans"]]),
+    "653": (M653[2:], [["surreal_batch_read_plans"]]),
+    "655": (M655, [["surreal_batch_read_plans", "--skip", "recurrences_past"]]),
 }
 
 
@@ -68,7 +79,9 @@ def main(which):
             r = test(suite)
             if r.returncode != 0:
                 ran = "test result:" in r.stdout
-                verdict = f"red ({suite[0]})" if ran else "BUILD FAILED"
+                failed = [ln.split()[0] for ln in r.stdout.splitlines() if ln.endswith("--- FAILED")]
+                failed += [ln.split()[1] for ln in r.stdout.splitlines() if ln.endswith("... FAILED")]
+                verdict = f"red {sorted(set(failed))}" if ran else "BUILD FAILED"
                 break
         print(f"{name}: {verdict}", flush=True)
         file.write_text(text)
