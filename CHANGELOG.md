@@ -27,6 +27,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **반으로 잘린 pg 덤프가 `restore-db` 에서 쓰던 DB 를 지우지 않는다 (C-RESTORE-SWAP1)** — `pg_restore -l` 은 목차만 읽어 잘린 덤프가 통과했고, `dropdb` 뒤 복원이 실패해 문서가 0건이 됐다. 이제 `boring_restore` 에 먼저 되살리고, 끝까지 성공하고 `document` 가 0건이 아닐 때만 한 트랜잭션으로 이름을 바꾼다. 실패하면 `boring` 은 그대로고 엔진은 멈추기 전 상태가 된다. 전의 DB 는 `boring_prev` 로 남는다(디스크 두 벌). CI 잡 `restore-db-live` 가 일회용 postgres 로 확인한다.
 
+- **SurrealDB 의 code index 가 파일 지우기와 symbol 조회에서 저장소 전체를 읽지 않는다 (C-SUR-CODEIDX1)** — `code_relation`·`code_symbol` 에 `(repository_id, file_id)`, `code_relation` 에 `source_symbol_id` 색인을 더했다. 이미 채운 저장소에는 다음 `code-sync` 나 엔진의 sync 가 `CONCURRENTLY` 로 만든다. 지우기는 색인으로 고른 행을 지운다. 실크기 시간은 안 쟀다.
+
 - **안내대로 뜬 백업이 되살아나고, `surreal` 복원 중에 엔진이 뜨지 않는다 (C-SUR-RESTOREGUIDE1)** — README 와 `vector-fill`·`vector-check` 안내가 `make backup-db` 뒤 `make backup-surreal PAIR=` 를 말한다. 짝 없는 `.surql` 은 pg 덤프를 보존 개수에서 밀어내지 않는다. `vector.backend=surreal`(또는 못 읽음)이면 `restore-db` 가 엔진을 멈춘 채 두고, `restore-surreal` 은 엔진이 떠 있으면 거절하며 SurrealDB 를 비우는 명령을 알려 준다.
 
 - **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다. 증분을 포기하는 바뀐 청크 상한은 500 에서 20,000 으로 올렸다(약 5만 노트 실측의 손익분기 약 44,000 청크의 절반 아래).
