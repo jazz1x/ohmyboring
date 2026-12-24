@@ -1,6 +1,6 @@
 #!/bin/sh
 # Restore the ohmyboring pgvector database from a backup dump.
-# Interactive by default. Stops drudge, drops/recreates the DB, restores, then starts drudge.
+# Interactive by default. Stops drudge, drops/recreates the DB, restores, then starts drudge (pgvector only).
 #   make restore-db                    # use latest backup
 #   make restore-db FILE=path/to.dump  # use specific backup
 set -eu
@@ -43,6 +43,14 @@ if ! $COMPOSE --profile vector exec -T boring-postgres pg_restore -l >/dev/null 
   exit 1
 fi
 
+BACKEND="$(uv run --locked python -c '
+from ohmyboring import config
+cfg = config.load()
+if not cfg:
+    raise SystemExit(1)
+print((cfg.get("vector") or {}).get("backend", "pgvector"))
+')" || BACKEND=unknown
+
 printf '⚠️  This will DESTROY the current ohmyboring database and replace it with the backup. Continue? [y/N] '
 read ans
 [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "aborted."; exit 0; }
@@ -57,7 +65,18 @@ $COMPOSE --profile vector exec -T boring-postgres createdb -U boring boring
 echo "[restore] restoring from $BACKUP ..."
 $COMPOSE --profile vector exec -T boring-postgres pg_restore -U boring -d boring -Fc < "$BACKUP"
 
-echo "[restore] starting boring-drudge ..."
-$COMPOSE --profile vector start boring-drudge
-
-echo "[restore] done — the engine will run a startup sync shortly."
+case "$BACKEND" in
+  surreal)
+    echo "[restore] done — Postgres only. boring-drudge is left stopped: vector.backend=surreal, and a sync now would write on a SurrealDB that is not restored yet."
+    echo "[restore] next: make restore-surreal FILE=${BACKUP%.dump}.surql TARGET=boring-surreal (into an empty SurrealDB), then docker compose up -d boring-drudge"
+    ;;
+  unknown)
+    echo "[restore] done — boring-drudge is left stopped: boring.json could not be read, so vector.backend is unknown."
+    echo "[restore] next: on surreal restore that side first (make restore-surreal), then docker compose up -d boring-drudge"
+    ;;
+  *)
+    echo "[restore] starting boring-drudge ..."
+    $COMPOSE --profile vector start boring-drudge
+    echo "[restore] done — the engine will run a startup sync shortly."
+    ;;
+esac

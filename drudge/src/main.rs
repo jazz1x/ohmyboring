@@ -699,7 +699,7 @@ async fn vector_check(store: &store::Store, client: &store::SurrealClient) -> Re
         anyhow::ensure!(
             check.sound(),
             "vector-check: Surreal 이 위 줄대로 성하지 않음 — 새 기록이 Surreal 에만 있으니 vector-fill 로 덮지 말 것. \
-             백업(make backup-surreal)부터 뜨고 고칠 것"
+             백업(make backup-db 뒤 make backup-surreal PAIR=<그 .dump>)부터 뜨고 고칠 것"
         );
         anyhow::ensure!(
             faults.is_empty(),
@@ -1126,6 +1126,16 @@ async fn main() -> Result<()> {
         None
     };
 
+    if matches!(cmd, Cmd::Serve | Cmd::Sync)
+        && let Some(store) = &store
+        && let Some(client) = store.surreal_client()
+    {
+        client.require_filled(store).await.context(
+            "backend=surreal 의 시작 검사(SurrealDB 의 채움 표시 읽기)에서 멈춤. 아래가 연결 오류면 \
+             SurrealDB 를 띄운 뒤(docker compose --profile surreal up -d boring-surreal) 다시 띄움",
+        )?;
+    }
+
     match cmd {
         Cmd::Selftest => {
             let store = store.as_ref().context(VEC_OFF)?;
@@ -1320,7 +1330,8 @@ async fn main() -> Result<()> {
             }
             anyhow::ensure!(
                 tables.iter().all(store::FillTable::same),
-                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름"
+                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름. 저장소는 아직 닫혀 있음(backend=surreal 의 \
+                 엔진이 뜨지 않음). vector-fill 을 다시 돌리고, 거듭 다르면 설정의 vector.backend 를 pgvector 로 둘 것"
             );
         }
         Cmd::CarryBack {
