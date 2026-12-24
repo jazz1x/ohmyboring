@@ -655,6 +655,8 @@ struct NearClaim {
 
 #[derive(Deserialize)]
 pub(super) struct NearDoc {
+    #[serde(default)]
+    cid: String,
     pub(super) source_path: String,
     pub(super) d: f64,
 }
@@ -829,8 +831,8 @@ impl SurrealView<'_> {
     }
 }
 
-/// What the graph's own distance may differ from the exact `1 - cosine` by (f32 against f64,
-/// measured 2.8e-8): candidates within this much beyond `max_dist` are re-measured exactly.
+/// What the graph's own distance may differ from the exact `1 - cosine` by: candidates within
+/// this much beyond `max_dist` are re-measured exactly.
 const KNN_DISTANCE_MARGIN: f64 = 1e-3;
 
 const FIRST_KNN_ROWS: usize = 64;
@@ -908,25 +910,40 @@ impl SurrealClient {
             .collect())
     }
 
-    /// `neighbour_candidates`, then the exact `1 - cosine` distance for the ones that reach.
+    /// The exact `1 - cosine` distances that decide the `places` nearest notes within `reach_dist`.
     pub(super) async fn neighbour_chunks(
         &self,
         sources: &[(&str, &[f32])],
         reach_dist: f64,
         places: usize,
     ) -> Result<Neighbourhood> {
+        let (found, widened) = self.look(sources, reach_dist, places).await?;
+        let (docs, cut_off) = self.measure(sources, found, reach_dist, places).await?;
+        Ok(Neighbourhood {
+            docs,
+            widened,
+            cut_off,
+        })
+    }
+
+    async fn look(
+        &self,
+        sources: &[(&str, &[f32])],
+        reach_dist: f64,
+        places: usize,
+    ) -> Result<(Vec<Candidates>, usize)> {
         // The own chunks come back too, so ask for as many more as there are of them.
         let widest = self.ef() + sources.len();
         let mut k = FIRST_KNN_ROWS.min(widest);
         let mut found = self.neighbour_candidates(sources, k, reach_dist).await?;
         let mut widened = 0;
-        let short = loop {
+        loop {
             let edge = farthest_that_matters(&found, reach_dist, places);
             let short: Vec<usize> = (0..found.len())
                 .filter(|&i| found[i].horizon <= edge)
                 .collect();
             if short.is_empty() || k == widest {
-                break short;
+                return Ok((found, widened));
             }
             k = (k * 4).min(widest);
             let asked: Vec<(&str, &[f32])> = short.iter().map(|&i| sources[i]).collect();
@@ -935,26 +952,42 @@ impl SurrealClient {
             for (i, list) in short.into_iter().zip(again) {
                 found[i] = list;
             }
-        };
-        let mut cut_off = short.iter().any(|&i| found[i].returned >= widest);
+        }
+    }
 
+    async fn measure(
+        &self,
+        sources: &[(&str, &[f32])],
+        mut found: Vec<Candidates>,
+        reach_dist: f64,
+        places: usize,
+    ) -> Result<(Vec<NearDoc>, bool)> {
         let picked = worth_reading(sources, &found, places);
-        let asked: usize = picked.iter().map(|(_, cids)| cids.len()).sum();
         let mut docs = self.exact_distances(&picked).await?;
-        if docs.iter().map(Vec::len).sum::<usize>() < asked {
+        if !as_looked(&picked, &found, &docs) {
+            let widest = self.ef() + sources.len();
             found = self
                 .neighbour_candidates(sources, widest, reach_dist)
                 .await?;
-            cut_off = found.iter().any(|f| f.returned >= widest);
             docs = self
                 .exact_distances(&worth_reading(sources, &found, usize::MAX))
                 .await?;
         }
-        Ok(Neighbourhood {
-            docs: docs.into_iter().flatten().collect(),
-            widened,
-            cut_off,
-        })
+        let edge = farthest_that_matters(&found, reach_dist, places);
+        let fewest_short = found
+            .iter()
+            .filter(|f| f.horizon <= edge)
+            .map(|f| f.returned)
+            .min();
+        let cut_off = match fewest_short {
+            Some(returned) => {
+                let all = "SELECT count() AS n FROM chunk WHERE doc_updated_us >= 0 GROUP ALL;";
+                let rows = self.counts(&[all.to_owned()]).await?;
+                rows.first().is_some_and(|n| returned < *n)
+            }
+            None => false,
+        };
+        Ok((docs.into_iter().flatten().collect(), cut_off))
     }
 
     /// The exact `1 - cosine` distance from each source embedding to the chunks (by key) picked
@@ -972,7 +1005,7 @@ impl SurrealClient {
             .map(|(emb, cids)| {
                 let cids: Vec<String> = cids.iter().map(|c| (*c).to_owned()).collect();
                 format!(
-                    "SELECT source_path, 1 - vector::similarity::cosine(embedding, {}) AS d \
+                    "SELECT cid, source_path, 1 - vector::similarity::cosine(embedding, {}) AS d \
                      FROM array::map({}, |$c| type::record('chunk', $c)) WHERE embedding != NONE;",
                     floats(emb),
                     texts(&cids)
@@ -1017,6 +1050,28 @@ fn requests_of(statements: &[String]) -> Vec<String> {
         requests.push(request);
     }
     requests
+}
+
+fn as_looked(
+    picked: &[(&[f32], Vec<&str>)],
+    found: &[Candidates],
+    answers: &[Vec<NearDoc>],
+) -> bool {
+    let mut answers = answers.iter();
+    picked
+        .iter()
+        .zip(found)
+        .filter(|((_, cids), _)| !cids.is_empty())
+        .all(|((_, cids), list)| {
+            answers.next().is_some_and(|docs| {
+                docs.len() == cids.len()
+                    && docs.iter().all(|doc| {
+                        list.near
+                            .iter()
+                            .any(|c| c.cid == doc.cid && (c.d - doc.d).abs() <= KNN_DISTANCE_MARGIN)
+                    })
+            })
+        })
 }
 
 fn note_distances(found: &[Candidates]) -> HashMap<&str, f64> {
@@ -1107,7 +1162,7 @@ impl SurrealView<'_> {
         if found.cut_off && within.len() < places {
             eprintln!(
                 "[vector] semantic neighbours: {} of {places} places filled, the widest look \
-                 was still cut off ({} source chunks, {} looked again)",
+                 did not reach past them ({} source chunks, {} looked again)",
                 within.len(),
                 asked.len(),
                 found.widened
@@ -3405,22 +3460,176 @@ mod neighbour_race {
         assert!(found.widened > 0, "64 rows held the note itself");
     }
 
+    async fn settled(client: &SurrealClient, asked: &[(&str, &[f32])], k: usize) {
+        let mut settled = false;
+        for _ in 0..300 {
+            let lists = client
+                .neighbour_candidates(asked, k, 1.0)
+                .await
+                .expect("candidates");
+            settled = lists.iter().all(|list| list.returned < k);
+            if settled {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(settled, "the index did not settle");
+    }
+
     #[tokio::test]
     #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
     async fn a_search_the_widest_look_cannot_finish_says_so() {
-        let client = store_with_ef("widest", Some(8)).await;
+        let client = store_with_ef("widest", Some(64)).await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write_crowd(&client, "/n/a.md", 10, 0.0).await;
+        write_crowd(&client, "/n/big.md", 300, 0.05).await;
+
+        let asked = [("/n/a.md", own.as_slice()); 10];
+        settled(&client, &asked[..1], 74).await;
+        let found = client
+            .neighbour_chunks(&asked, 1.0, 4)
+            .await
+            .expect("search");
+        assert!(paths(&found).iter().all(|path| *path == "/n/big.md"));
+        assert!(found.cut_off, "one note at most, and more rows were there");
+    }
+
+    async fn five_notes(client: &SurrealClient) {
+        for (i, off) in (0_u8..).zip([0.1_f32, 0.15, 0.2, 0.25, 0.3]) {
+            write(client, &format!("/n/{i}.md"), &[1.0, off, 0.0, 0.0]).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn a_neighbour_saved_again_between_the_two_requests_does_not_cost_a_place() {
+        let client = store("saved").await;
         let own = [1.0_f32, 0.0, 0.0, 0.0];
         write(&client, "/n/a.md", &own).await;
-        write_crowd(&client, "/n/big.md", 100, 0.05).await;
-        farther_notes(&client).await;
+        five_notes(&client).await;
+
+        let asked = [("/n/a.md", own.as_slice())];
+        let (looked, _) = client.look(&asked, 1.0, 4).await.expect("look");
+        write(&client, "/n/0.md", &[1.0, 0.9, 0.0, 0.0]).await;
+        let (docs, _) = client
+            .measure(&asked, looked, 1.0, 4)
+            .await
+            .expect("measure");
+
+        let found = Neighbourhood {
+            docs,
+            widened: 0,
+            cut_off: false,
+        };
+        assert_eq!(
+            paths(&found)[..4],
+            ["/n/1.md", "/n/2.md", "/n/3.md", "/n/4.md"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn a_neighbour_deleted_between_the_two_requests_does_not_cost_a_place() {
+        let client = store("deleted").await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write(&client, "/n/a.md", &own).await;
+        five_notes(&client).await;
+
+        let asked = [("/n/a.md", own.as_slice())];
+        let (looked, _) = client.look(&asked, 1.0, 4).await.expect("look");
+        client.delete_note("/n/0.md").await.expect("gone");
+        let (docs, _) = client
+            .measure(&asked, looked, 1.0, 4)
+            .await
+            .expect("measure");
+
+        let found = Neighbourhood {
+            docs,
+            widened: 0,
+            cut_off: false,
+        };
+        assert_eq!(paths(&found), ["/n/1.md", "/n/2.md", "/n/3.md", "/n/4.md"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn what_the_graph_cannot_tell_apart_is_read_exactly() {
+        let client = store("margin").await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write(&client, "/n/a.md", &own).await;
+        for (i, off) in (0_u8..).zip([0.1_f32, 0.15, 0.2]) {
+            write(&client, &format!("/n/{i}.md"), &[1.0, off, 0.0, 0.0]).await;
+        }
+        let ids = ["/n/3.md#0".to_owned(), "/n/3.md#1".to_owned()];
+        let embeddings = [[1.0, 0.25, 0.0, 0.0], [1.0, 0.252, 0.0, 0.0]];
+        let two: Vec<NoteChunk<'_>> = ids
+            .iter()
+            .zip(&embeddings)
+            .map(|(id, embedding)| NoteChunk {
+                id,
+                content: "c",
+                embedding,
+            })
+            .collect();
+        write_chunks(&client, "/n/3.md", &two).await;
+        write(&client, "/n/4.md", &[1.0, 0.2567, 0.0, 0.0]).await;
+        write(&client, "/n/5.md", &[1.0, 0.35, 0.0, 0.0]).await;
 
         let asked = [("/n/a.md", own.as_slice())];
         let found = client
             .neighbour_chunks(&asked, 1.0, 4)
             .await
             .expect("search");
-        assert_eq!(paths(&found), ["/n/big.md"]);
-        assert!(found.cut_off, "one note of four, and more rows were there");
+        let mut read: Vec<&str> = found.docs.iter().map(|d| d.source_path.as_str()).collect();
+        read.sort_unstable();
+        assert_eq!(
+            read,
+            [
+                "/n/0.md", "/n/1.md", "/n/2.md", "/n/3.md", "/n/3.md", "/n/4.md"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn a_neighbour_exactly_at_the_bound_is_kept_though_the_graph_reads_it_farther() {
+        let client = store("bound").await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write(&client, "/n/a.md", &own).await;
+        for i in 0..24_u8 {
+            let off = 0.1 + 0.013 * f32::from(i);
+            write(&client, &format!("/n/{i:02}.md"), &[1.0, off, 0.07, 0.03]).await;
+        }
+
+        let asked = [("/n/a.md", own.as_slice())];
+        let all = client
+            .neighbour_candidates(&asked, 64, 1.0)
+            .await
+            .expect("candidates");
+        let picked = [(
+            own.as_slice(),
+            all[0].near.iter().map(|c| c.cid.as_str()).collect(),
+        )];
+        let exact = client.exact_distances(&picked).await.expect("exact");
+        let (path, bound) = exact[0]
+            .iter()
+            .find(|doc| {
+                all[0]
+                    .near
+                    .iter()
+                    .any(|c| c.source_path == doc.source_path && c.d > doc.d)
+            })
+            .map(|doc| (doc.source_path.clone(), doc.d))
+            .expect("a chunk the graph reads farther than it is");
+
+        let kept = SurrealView { client: &client }
+            .semantic_related_docs_scored("/n/a.md", 64, bound)
+            .await
+            .expect("search");
+        assert!(
+            kept.iter().any(|(p, d)| *p == path && *d <= bound),
+            "{path} at {bound}: {kept:?}"
+        );
     }
 
     /// A chunk named by the candidate list and gone before its distance is read is left out of
