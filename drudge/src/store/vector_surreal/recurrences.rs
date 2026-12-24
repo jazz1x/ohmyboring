@@ -42,14 +42,38 @@ struct EmbeddingRow {
     embedding: Vec<f32>,
 }
 
+fn kinds() -> String {
+    texts(&["risk".to_owned(), "blocked".to_owned()])
+}
+
+fn claim_row_select() -> String {
+    format!(
+        "SELECT cid, source_path, subject, predicate, value, kind, valid_from_us, project \
+           FROM claim_row WHERE kind IN {} AND superseded_us = NONE AND origin != NONE",
+        kinds()
+    )
+}
+
+fn claim_select() -> String {
+    format!("SELECT cid, embedding FROM claim WHERE kind IN {}", kinds())
+}
+
+fn page_sql(select: &str, start: usize) -> String {
+    format!("{select} ORDER BY cid ASC LIMIT {PAGE} START {start};")
+}
+
+pub(super) fn recurrence_reads(cids: &[String]) -> Vec<String> {
+    [claim_row_select(), claim_select()]
+        .iter()
+        .flat_map(|select| (0..=cids.len() / PAGE).map(|page| page_sql(select, page * PAGE)))
+        .collect()
+}
+
 impl SurrealView<'_> {
     async fn pages<T: DeserializeOwned>(&self, select: &str) -> Result<Vec<T>> {
         let mut all = Vec::new();
         loop {
-            let sql = format!(
-                "{select} ORDER BY cid ASC LIMIT {PAGE} START {};",
-                all.len()
-            );
+            let sql = page_sql(select, all.len());
             let page: Vec<T> = self
                 .client
                 .rows(&sql)
@@ -69,20 +93,8 @@ impl SurrealView<'_> {
     /// copy, embedding from the `claim` copy (pg: `superseded_at IS NULL`, both `document` joins,
     /// `embedding IS NOT NULL`). A claim only one copy holds is not a pair end.
     pub(super) async fn recurrence_candidates(&self) -> Result<Vec<Candidate>> {
-        let kinds = texts(&["risk".to_owned(), "blocked".to_owned()]);
-        let texts_of: Vec<TextRow> = self
-            .pages(
-                &format!(
-                    "SELECT cid, source_path, subject, predicate, value, kind, valid_from_us, project \
-                       FROM claim_row WHERE kind IN {kinds} AND superseded_us = NONE AND origin != NONE"
-                ),
-            )
-            .await?;
-        let embeddings: Vec<EmbeddingRow> = self
-            .pages(&format!(
-                "SELECT cid, embedding FROM claim WHERE kind IN {kinds}"
-            ))
-            .await?;
+        let texts_of: Vec<TextRow> = self.pages(&claim_row_select()).await?;
+        let embeddings: Vec<EmbeddingRow> = self.pages(&claim_select()).await?;
         let mut by_cid: HashMap<String, Vec<f32>> = embeddings
             .into_iter()
             .map(|e| (e.cid, e.embedding))
