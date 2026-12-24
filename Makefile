@@ -234,7 +234,7 @@ backup-surreal: ## Export the Surreal side to data/backups/ (pairs with a pg dum
 	@mkdir -p data/backups
 	@./scripts/backup-surreal.sh
 
-restore-surreal: ## Import a Surreal dump into an EMPTY container (FILE= TARGET= PG_CONTAINER= PG_DSN= all required; no default target)
+restore-surreal: ## Import a Surreal dump into an EMPTY container (FILE= TARGET= required, pg pair dump beside FILE; no default target)
 	@./scripts/restore-surreal.sh
 
 compact: ## Run VACUUM/REINDEX/prune/orphan-GC against the pgvector DB

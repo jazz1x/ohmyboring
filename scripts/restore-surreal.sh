@@ -1,26 +1,25 @@
 #!/bin/sh
-# Import a Surreal dump into an EMPTY Surreal container, then make the next relates projection run Full.
+# Import a Surreal dump into an EMPTY Surreal container. The dump is streamed, so no copy stays in the container.
 # No default target: restore-db.sh's "latest dump into the live DB" is deliberately not copied here.
-#   make restore-surreal FILE=data/backups/ohmyboring_<TS>.surql TARGET=<surreal container> \
-#        PG_CONTAINER=<postgres container> PG_DSN=<dsn as that container sees it>
+#   make restore-surreal FILE=data/backups/ohmyboring_<TS>.surql TARGET=<surreal container>
+# Restore the pg dump of the same prefix as well. Its sync_state keeps the relates projection markers, so the next
+# sync visits the notes changed since that dump; `drudge link --full` visits every note.
 # Refuses (exit 1, nothing written) when an argument is missing, the dump has no pg pair of the same prefix,
 # boring.json is unreadable, or the target namespace/database is not empty.
 set -eu
 
 FILE="${FILE:-}"
 TARGET="${TARGET:-}"
-PG_CONTAINER="${PG_CONTAINER:-}"
-PG_DSN="${PG_DSN:-}"
 SURREAL_PASSWORD="${BORING_SURREAL_PASSWORD:-boring}"
 
 refuse() { echo "[restore-surreal] REFUSED: $1 — nothing written." >&2; exit 1; }
 
 [ -n "$FILE" ] || refuse "FILE (the .surql dump) is required"
 [ -n "$TARGET" ] || refuse "TARGET (surreal container to import into) is required; there is no default"
-[ -n "$PG_CONTAINER" ] || refuse "PG_CONTAINER (postgres container holding sync_state) is required; there is no default"
-[ -n "$PG_DSN" ] || refuse "PG_DSN (database to invalidate the projection marker in) is required; there is no default"
 [ -s "$FILE" ] || refuse "dump missing or empty: $FILE"
 case "$FILE" in *.surql) ;; *) refuse "FILE must be a .surql dump: $FILE" ;; esac
+case "$FILE" in /*) ;; *) FILE="$PWD/$FILE" ;; esac
+cd "$(dirname "$0")/.."
 
 PAIR="${FILE%.surql}.dump"
 [ -s "$PAIR" ] || refuse "no pg pair for this dump (expected $PAIR) — a Surreal dump alone is not a restore point"
@@ -82,15 +81,8 @@ case "$LIMIT" in
 esac
 
 echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
-docker cp "$FILE" "$TARGET:/tmp/restore.surql"
-$SURREAL import $CONN /tmp/restore.surql || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it." >&2; exit 1; }
-
-# Next relates projection must run Full: same DELETE as drudge/src/store/relates_projection.rs:503-507,
-# key = SURREAL_FULL_KEY (relates_projection.rs:25).
-docker exec -i "$PG_CONTAINER" psql "$PG_DSN" -v ON_ERROR_STOP=1 \
-  -c "DELETE FROM sync_state WHERE key = 'relates_projection_full_surreal';" \
-  || { echo "[restore-surreal] FAILED: imported, but the projection marker was NOT cleared — run the DELETE by hand before the next projection." >&2; exit 1; }
+$SURREAL import $CONN /dev/stdin < "$FILE" || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it." >&2; exit 1; }
 
 # E2 (11-16, v3.3.5): export carries the chunk/claim HNSW and BM25 index definitions; INFO FOR TABLE on the
 # restored db listed them. If a future version drops them, catch_up (vector_surreal.rs:2265) redefines them.
-echo "[restore-surreal] done — projection marker cleared."
+echo "[restore-surreal] done — restore $PAIR into Postgres too; the next sync visits the notes changed since it (every note: drudge link --full)."
