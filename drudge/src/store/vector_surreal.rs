@@ -3517,8 +3517,8 @@ mod neighbour_race {
         let ids: Vec<String> = (0..chunks).map(|i| format!("{path}#{i}")).collect();
         let embeddings: Vec<[f32; DIM]> = (0..chunks)
             .map(|i| {
-                let (row, column) = (f32::from(i / 16), f32::from(i % 16));
-                [1.0, off + 2e-3 * column, 2e-3 * row, 0.0]
+                let [x, y, z] = [i % 7, i / 7 % 7, i / 49].map(f32::from);
+                [1.0, off + 0.02 * x, 0.02 * y, 0.02 * z]
             })
             .collect();
         let chunks: Vec<NoteChunk<'_>> = ids
