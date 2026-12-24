@@ -82,6 +82,27 @@ mutdiff)
   V648_MODE=query V648_TAG=old "$old" v648_diff --ignored --exact
   python3 ci-verify/mutdiff.py
   ;;
+mutorigin)
+  surreal memory
+  python3 - <<'EOF'
+import pathlib
+import sys
+
+sys.path.insert(0, "ci-verify")
+from mutate import M648
+
+for name, path, old, new in M648:
+    if name == "declared keeps no origin":
+        file = pathlib.Path(path)
+        assert old in file.read_text()
+        file.write_text(file.read_text().replace(old, new))
+EOF
+  git diff --stat
+  cd drudge
+  cargo test --no-fail-fast --test surreal_reads --test surreal_claim_read_plans --test hermes_memory_parity \
+    --test hook_parity --test advice_write_parity -- --ignored --test-threads=1 2>&1 |
+    grep -E "^test |test result|panicked|Running" || true
+  ;;
 mutate653)
   surreal memory
   python3 ci-verify/mutate.py 653
