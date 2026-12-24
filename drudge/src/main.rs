@@ -1330,7 +1330,8 @@ async fn main() -> Result<()> {
             }
             anyhow::ensure!(
                 tables.iter().all(store::FillTable::same),
-                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름"
+                "vector-fill: pg 와 surreal 의 행 수 또는 id 집합 해시가 다름. 저장소는 아직 닫혀 있음(backend=surreal 의 \
+                 엔진이 뜨지 않음). vector-fill 을 다시 돌리고, 거듭 다르면 설정의 vector.backend 를 pgvector 로 둘 것"
             );
         }
         Cmd::CarryBack {
