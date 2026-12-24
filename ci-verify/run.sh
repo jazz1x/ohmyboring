@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+part=$1
+root=$PWD
+base=a3e1aa9
+
+surreal() {
+  docker rm -f surreal >/dev/null 2>&1 || true
+  mkdir -p "$RUNNER_TEMP/sdb"
+  docker run -d --name surreal -p 127.0.0.1:8000:8000 --user root -v "$RUNNER_TEMP/sdb:/data" \
+    surrealdb/surrealdb:v3.3.5@sha256:3db515b88e79737aa828c05fbf1515748004ba57495ff89a013851cc3f1ad4b9 \
+    start --user root --pass root --log warn "$1" >/dev/null
+  for _ in $(seq 1 60); do
+    curl -sf -m3 http://127.0.0.1:8000/health >/dev/null 2>&1 && break
+    sleep 1
+  done
+  curl -sf -m3 http://127.0.0.1:8000/health
+}
+
+driver() {
+  (cd "$1/drudge" && CARGO_TARGET_DIR="$2" cargo test --no-run --test zz_v648_diff --message-format=json) |
+    python3 -c 'import json,sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+        print(m["executable"])'
+}
+
+case $part in
+diff)
+  surreal memory
+  git worktree add -q "$RUNNER_TEMP/old" "$base"
+  cp drudge/tests/zz_v648_diff.rs "$RUNNER_TEMP/old/drudge/tests/"
+  old=$(driver "$RUNNER_TEMP/old" "$RUNNER_TEMP/old-target")
+  new=$(driver "$root" "$root/drudge/target")
+  mkdir -p "$RUNNER_TEMP/out"
+  export V648_OUT=$RUNNER_TEMP/out V648_FROM=0 V648_TO=6
+  V648_MODE=seed "$old" v648_diff --ignored --exact --nocapture
+  V648_MODE=query V648_TAG=old "$old" v648_diff --ignored --exact --nocapture
+  V648_MODE=query V648_TAG=new-noindex "$new" v648_diff --ignored --exact --nocapture
+  V648_MODE=catchup "$new" v648_diff --ignored --exact --nocapture
+  V648_MODE=query V648_TAG=new-index "$new" v648_diff --ignored --exact --nocapture
+  python3 ci-verify/compare.py
+  echo "== census"
+  python3 ci-verify/census.py http://127.0.0.1:8000 v648_5 d
+  ;;
+scale)
+  surreal rocksdb:/data/db
+  V648_BIN=$(driver "$root" "$root/drudge/target")
+  export V648_BIN
+  V648_MODE=seed V648_FROM=0 V648_TO=1 "$V648_BIN" v648_diff --ignored --exact
+  python3 ci-verify/scale.py 170000
+  ;;
+repeat)
+  cd drudge
+  cargo test --no-run --test surreal_claim_read_plans --test surreal_batch_read_plans --test surreal_reads
+  green=0
+  for i in $(seq 1 20); do
+    surreal memory >/dev/null
+    if cargo test -q --test surreal_claim_read_plans --test surreal_batch_read_plans -- --ignored --test-threads=1 >run.log 2>&1 &&
+      cargo test -q --test surreal_reads -- claim_reads_past --ignored --test-threads=1 >>run.log 2>&1; then
+      green=$((green + 1))
+      echo "run $i green"
+    else
+      echo "run $i RED"
+      tail -40 run.log
+    fi
+  done
+  echo "green $green/20"
+  ;;
+mutate648)
+  surreal memory
+  python3 ci-verify/mutate.py 648
+  ;;
+mutate653)
+  surreal memory
+  python3 ci-verify/mutate.py 653
+  ;;
+esac
