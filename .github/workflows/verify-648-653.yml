@@ -1,9 +1,9 @@
 name: verify-648-653
 
 on:
-  pull_request:
-    paths:
-      - "ci-verify/**"
+  push:
+    branches:
+      - verify/648-653-ci
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [repeat]
+        part: [priors, repeat]
     services:
       postgres:
         image: pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
@@ -46,4 +46,4 @@ jobs:
           BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
           BORING_SURREAL_PASSWORD: root
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
-        run: bash ci-verify/run.sh ${{ matrix.part }}
+        run: bash ci-verify/run655.sh ${{ matrix.part }}
