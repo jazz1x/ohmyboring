@@ -16,6 +16,20 @@ jobs:
       fail-fast: false
       matrix:
         part: [diff, mutate, repeat]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+        env:
+          POSTGRES_USER: boring
+          POSTGRES_PASSWORD: boring
+          POSTGRES_DB: boring
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U boring -d boring"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -27,6 +41,7 @@ jobs:
           shared-key: drudge
       - name: verify ${{ matrix.part }}
         env:
+          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
           BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
           BORING_SURREAL_PASSWORD: root
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson

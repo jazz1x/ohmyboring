@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -21,6 +22,28 @@ MUTATIONS = [
 ]
 
 
+def parts(line):
+    head, _, tail = line.partition("relations: [")
+    rows = [r.rstrip(" ,]}") for r in tail.split("CodeRelation {")[1:]]
+    keys = [
+        (
+            re.search(r"start_byte: (\d+)", r).group(1),
+            re.search(r'kind: "(\w+)"', r).group(1),
+            re.search(r"target_name: (.*?), start_byte", r).group(1),
+        )
+        for r in rows
+    ]
+    return head, rows, keys
+
+
+def sets(x, y):
+    a, b = parts(x), parts(y)
+    return (
+        f"same symbol {a[0] == b[0]}, same rows {sorted(a[1]) == sorted(b[1])} "
+        f"({len(a[1])}/{len(b[1])}), same sort-key order {a[2] == b[2]}"
+    )
+
+
 def compare():
     out = pathlib.Path(os.environ["V666_OUT"])
     for old in sorted(out.glob("old_*.txt")):
@@ -29,6 +52,8 @@ def compare():
         b = (out / f"new_{state}").read_text().splitlines()
         bad = [(x, y) for x, y in zip(a, b) if x != y]
         print(f"{state}: lines {len(a)}/{len(b)} differing {len(bad)}")
+        for x, y in bad:
+            print(f"  {x.split()[0]}: {sets(x, y)}")
         for x, y in bad[:4]:
             at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), 0)
             print("  old:", x[:30], "...", x[max(0, at - 80) : at + 160])
