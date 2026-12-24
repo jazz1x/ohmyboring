@@ -85,6 +85,79 @@ async fn context_card_returns_structured_sections() {
 }
 
 #[tokio::test]
+async fn context_card_glossary_adds_common_terms_after_the_projects_own() {
+    let Some(dsn) = test_dsn() else {
+        eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");
+        return;
+    };
+    let store = Store::open(&dsn, 1024).await.expect("open store");
+
+    let (project, path) = unique("ctx-terms");
+    let other = format!("{project}-other");
+    let other_path = format!("{path}-other");
+    let common_path = format!("{path}-common");
+    for (p, owner) in [
+        (&path, project.as_str()),
+        (&other_path, other.as_str()),
+        (&common_path, ""),
+    ] {
+        store
+            .upsert_document(&dummy_frontmatter(p, owner), "sha-terms", now())
+            .await
+            .expect("upsert doc");
+    }
+
+    let base = now() + std::time::Duration::from_hours(24);
+    for (word, at, p, kind) in [
+        ("own-old", 1, &path, "term"),
+        ("own-new", 2, &path, "term"),
+        ("elsewhere", 9, &other_path, "term"),
+        ("common-old", 3, &common_path, "term"),
+        ("common-new", 4, &common_path, "term"),
+        ("common-fact", 5, &common_path, "fact"),
+    ] {
+        store
+            .upsert_claim(
+                &format!("{project}-{word}"),
+                "meaning",
+                &format!("the meaning of the word {word}, long enough to rank"),
+                p,
+                base + std::time::Duration::from_secs(at),
+                &emb(),
+                kind,
+                "certain",
+            )
+            .await
+            .expect("upsert claim");
+    }
+
+    let words = |card: &drudge::ask::ContextCard| -> Vec<String> {
+        card.glossary
+            .iter()
+            .map(|c| {
+                c.subject
+                    .trim_start_matches(&format!("{project}-"))
+                    .to_owned()
+            })
+            .collect()
+    };
+    let card = context_card(&store, Some(&project), &[], 3, "ko")
+        .await
+        .expect("context card");
+    assert_eq!(words(&card), ["own-new", "own-old", "common-new"]);
+    assert!(card.facts.is_empty(), "other kinds stay project-only");
+
+    let full = context_card(&store, Some(&project), &[], 2, "ko")
+        .await
+        .expect("context card");
+    assert_eq!(words(&full), ["own-new", "own-old"]);
+
+    for p in [&path, &other_path, &common_path] {
+        store.delete_document(p).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
 async fn context_card_respects_max_items() {
     let Some(dsn) = test_dsn() else {
         eprintln!("SKIP: BORING_TEST_DATABASE_URL not set");

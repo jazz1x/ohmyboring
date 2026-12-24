@@ -312,6 +312,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_draft_prompt_asks_for_terms_and_bounds_what_a_term_is() {
+        let p = build_prompt("T", "personal", "repo", "ko", "evidence");
+        for wanted in [
+            "kind: one of fact, decision, assumption, risk, blocked, goal, next, term.",
+            "Use kind='term' ONLY for",
+            "Never a term: general technical vocabulary, a preference",
+            "predicate = \"meaning\"",
+            "do not count toward the 3-5",
+        ] {
+            assert!(p.contains(wanted), "missing {wanted:?}");
+        }
+    }
+
+    #[test]
     fn the_draft_prompt_names_the_language_and_ends_with_the_transcript() {
         let p = build_prompt("T", "personal", "repo", "ko", "evidence");
         assert!(p.contains("ALL fields except concepts MUST be in Korean"));

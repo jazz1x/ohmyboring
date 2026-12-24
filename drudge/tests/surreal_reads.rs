@@ -811,6 +811,74 @@ async fn stalled_and_north_star_reads_see_a_claim_only_surreal_holds() {
     assert_eq!(star.len(), 1);
 }
 
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn the_card_glossary_with_common_terms_equals_pg() {
+    let dsn = env("BORING_TEST_DATABASE_URL");
+    let pg = Store::open(&dsn, DIM).await.expect("open store");
+    let db = pg_client().await;
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
+    let n = nanos();
+    let project = format!("z2rt-{n}");
+    let other = format!("z2rt-other-{n}");
+    let emb = tilted(1, 0.9, 3);
+    let now = SystemTime::now();
+    for (i, (word, owner, age_h)) in [
+        ("own-old", project.as_str(), 30),
+        ("own-new", project.as_str(), 20),
+        ("elsewhere", other.as_str(), 1),
+        ("common-old", "", 10),
+        ("common-new", "", 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("/vault/wiki/z2rt-{n}-{i}.md");
+        pg.upsert_document(&front(&path, owner, "personal"), "sha", now)
+            .await
+            .unwrap();
+        pg.upsert_claim(
+            word,
+            "meaning",
+            &format!("the meaning of the word {word}, long enough to rank"),
+            &path,
+            now - Duration::from_hours(age_h),
+            &emb,
+            "term",
+            "certain",
+        )
+        .await
+        .unwrap();
+    }
+    let client = client_at(&format!("z2rt_{n}"));
+    client.fill_from(&pg).await.expect("fill");
+    let routed = Store::open(&dsn, DIM)
+        .await
+        .unwrap()
+        .with_vector_route(VectorRoute::Surreal(client));
+
+    let words = |card: drudge::ask::ContextCard| -> Vec<String> {
+        card.glossary.into_iter().map(|c| c.subject).collect()
+    };
+    let from_pg = words(
+        drudge::ask::context_card(&pg, Some(&project), &[], 3, "ko")
+            .await
+            .expect("pg card"),
+    );
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
+    let from_surreal = words(
+        drudge::ask::context_card(&routed, Some(&project), &[], 3, "ko")
+            .await
+            .expect("surreal card"),
+    );
+    assert_eq!(from_pg, ["own-new", "own-old", "common-new"]);
+    assert_eq!(from_surreal, from_pg);
+}
+
 /// One claim to seed: (note, subject, predicate, kind, age in hours, anchor+hash+symbol, said_by).
 type Seed<'a> = (
     usize,

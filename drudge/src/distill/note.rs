@@ -328,6 +328,21 @@ mod tests {
     }
 
     #[test]
+    fn only_an_answer_that_says_term_is_a_term() {
+        for kind in ["", "fact", "preference", "glossary", "vocabulary"] {
+            assert_ne!(
+                normalize_claim_kind(kind, "debounce", "meaning", "a word that means waiting"),
+                "term",
+                "kind {kind:?}"
+            );
+        }
+        assert_eq!(
+            normalize_claim_kind("term", "w", "meaning", "the owner decided it means x"),
+            "term"
+        );
+    }
+
+    #[test]
     fn a_fact_that_says_decided_becomes_a_decision() {
         assert_eq!(
             normalize_claim_kind("fact", "s", "decided", "x"),

@@ -522,6 +522,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_term_does_not_count_toward_the_minimum_claims() {
+        let note = serde_json::json!({
+            "title": "standard note",
+            "body": "## Problem\nx\n## Decision\ny\n## Result\nz",
+            "claims": [
+                {"subject": "x", "predicate": "y", "value": "z", "kind": "decision"},
+                {"subject": "w", "predicate": "meaning", "value": "the meaning", "kind": "term"},
+            ],
+        });
+        let report = verify_note_resolution(&note, "", Some("standard"), 1).unwrap();
+        assert!(
+            report.missing.contains(&"claims:min:2".to_owned()),
+            "missing was {:?}",
+            report.missing
+        );
+    }
+
+    #[test]
     fn the_token_pattern_compiles() {
         assert!(EVIDENCE_TOKEN_RE.compiles());
     }
