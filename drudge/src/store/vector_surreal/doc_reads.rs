@@ -18,12 +18,17 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 
+use super::claim_reads::author_reads;
+use super::claim_reads::sealed_reads;
+use super::projection_dirty::{changed_chunk_reads, changed_project_reads, edge_pair_reads};
 use super::reads::en_us_order;
+use super::recurrences::recurrence_reads;
 use super::{
-    NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, micros_to_time, now_micros,
-    records_by_cid, text, texts,
+    NOT_MENTIONS, NOT_USER_MEMORY_RE, SurrealClient, first_statement, index_batches,
+    micros_to_time, now_micros, records_by_cid, text, texts,
 };
 use crate::approved::EdgeRow;
+use crate::store::entity_reads::about_pair_reads;
 use crate::store::{
     Authorship, ConsumptionCounts, ContestedBy, GraphStats, Meta, RankFacts, RecentDoc,
     SemanticStats,
@@ -86,6 +91,8 @@ struct SessionNode {
 
 #[derive(Deserialize)]
 struct EdgeFull {
+    #[serde(default)]
+    cid: String,
     src: String,
     dst: String,
     kind: String,
@@ -142,7 +149,76 @@ fn by_count_then_name(a: &(String, i64), b: &(String, i64)) -> Ordering {
     b.1.cmp(&a.1).then_with(|| en_us_order(&a.0, &b.0))
 }
 
+fn edge_reads(field: &str, values: &[String], extra: &str) -> Vec<String> {
+    index_batches(values)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT cid, src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra});",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn doc_row_reads(paths: &[String]) -> Vec<String> {
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn content_reads(paths: &[String]) -> Vec<String> {
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
 impl SurrealClient {
+    #[doc(hidden)]
+    pub async fn explain_batched_reads(
+        &self,
+        values: &[String],
+    ) -> Result<Vec<(&'static str, String)>> {
+        let named = [
+            ("edges by src", edge_reads("src", values, "kind = 'about'")),
+            ("edges by dst", edge_reads("dst", values, "true")),
+            ("changed chunks", changed_chunk_reads(values)),
+            ("edge pairs by src", edge_pair_reads("src", values, "true")),
+            ("edge pairs by dst", edge_pair_reads("dst", values, "true")),
+            ("changed projects", changed_project_reads(values)),
+            ("recurrences", recurrence_reads(values)),
+            ("claim priors", sealed_reads(values)),
+            ("documents by path", doc_row_reads(values)),
+            ("chunk contents", content_reads(values)),
+            ("authors", author_reads(values)),
+            ("about pairs", about_pair_reads(values, &[])),
+        ];
+        let mut plans = Vec::new();
+        for (what, reads) in named {
+            for sql in reads {
+                let explain = format!("{} EXPLAIN;", sql.trim_end().trim_end_matches(';'));
+                let answers = self.run(&explain).await?;
+                plans.push((
+                    what,
+                    answers.last().map_or_else(String::new, ToString::to_string),
+                ));
+            }
+        }
+        Ok(plans)
+    }
+
     async fn doc_rows(&self, sql: &str) -> Result<Vec<DocRow>> {
         first_statement(sql, self.rows::<DocRow>(sql).await?)
     }
@@ -150,14 +226,13 @@ impl SurrealClient {
     /// The `document` rows of `paths`, keyed by path (a path with no row is absent).
     async fn docs_by_path(&self, paths: &[String]) -> Result<HashMap<String, DocRow>> {
         let mut found = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, project, tags, updated_us FROM document WHERE source_path IN {};",
-                texts(batch)
-            );
-            for d in self.doc_rows(&sql).await? {
-                found.insert(d.source_path.clone(), d);
-            }
+        for d in self
+            .rows_in_requests::<DocRow>(&doc_row_reads(paths))
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            found.insert(d.source_path.clone(), d);
         }
         Ok(found)
     }
@@ -166,17 +241,16 @@ impl SurrealClient {
     /// a path with no chunk is absent.
     async fn contents(&self, paths: &[String]) -> Result<HashMap<String, String>> {
         let mut parts: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for batch in paths.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT source_path, cid, content FROM chunk WHERE source_path IN {};",
-                texts(batch)
-            );
-            for c in first_statement(&sql, self.rows::<ChunkText>(&sql).await?)? {
-                parts
-                    .entry(c.source_path)
-                    .or_default()
-                    .push((index_of(&c.cid)?, c.content));
-            }
+        for c in self
+            .rows_in_requests::<ChunkText>(&content_reads(paths))
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            parts
+                .entry(c.source_path)
+                .or_default()
+                .push((index_of(&c.cid)?, c.content));
         }
         Ok(parts
             .into_iter()
@@ -191,14 +265,13 @@ impl SurrealClient {
     /// The `edge` rows whose `field` (`src` or `dst`) is one of `values` and that satisfy `extra`
     /// (a SurrealQL condition, `true` for none), in key order.
     async fn edges_by(&self, field: &str, values: &[String], extra: &str) -> Result<Vec<EdgeFull>> {
-        let mut found = Vec::new();
-        for batch in values.chunks(IN_BATCH) {
-            let sql = format!(
-                "SELECT src, dst, kind, judge FROM edge WHERE {field} IN {} AND ({extra}) ORDER BY cid;",
-                texts(batch)
-            );
-            found.extend(first_statement(&sql, self.rows::<EdgeFull>(&sql).await?)?);
-        }
+        let mut found: Vec<EdgeFull> = self
+            .rows_in_requests::<EdgeFull>(&edge_reads(field, values, extra))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        found.sort_by(|a, b| a.cid.cmp(&b.cid));
         Ok(found)
     }
 

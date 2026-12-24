@@ -21,9 +21,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **Surreal 증분 투영이 pg 가 표시하는 「뜻이 가까운」 노트를 빠짐없이 표시한다 (C-SUR-NEARREACH1)** — 바뀐 청크마다 HNSW 가 가장 가까운 약 2,020개만 돌려줘서, 그보다 가까운 청크가 많은 노트는 다음 전체 투영까지 새 노트와 이어지지 않았다. 이제 pg 처럼 모든 노트의 청크를 바뀐 청크 전부와 견준다(색인으로 후보를 고르지 않고, 경계값 동률은 1e-5 여유로 포함). 실크기 사본에서 빠진 노트 161/231·176/1,498 → 0/231·0/1,498·0/4,491. 바뀐 노트가 하나라도 있으면 전체 청크를 한 번 읽어, 작은 증분은 약 10초에서 약 20초로 느려진다.
 
-- **그래프 평가가 엔진이 쓰는 저장소에서 ground 를 읽는다 (C-SUR-EVALREAD1)** — `data/eval/run_eval.py` 가 늘 pg 의 `document`·`edge` 를 읽어 `vector.backend=surreal` 에서는 「0 document rows」로 잴 수 없었다. 이제 `surreal` 이면 SurrealDB 에서 읽고(`BORING_SURREAL_PASSWORD` 필요), pgvector 의 읽기는 그대로다.
+- **SurrealDB 의 claim 읽기가 표 전체를 훑지 않는다 (C-SUR-CLAIMREADS1)** — 규칙 주입, recall 의 노트별 claim, 결정·위험·다음 할 일 목록과 정체 목록이 `claim_row` 를 색인으로 읽는다. `kind` 색인을 더했고 이미 채운 저장소에는 다음 sync 가 만든다. 목록의 개수는 따로 세지 않고 한 번의 읽기에서 낸다. 답은 그대로이며 실크기 시간은 안 쟀다.
 
 - **SurrealDB 의 전체 스캔 두 곳을 줄였다 (C-SUR-SCANS1)** — 감사의 era 집계 4문을 1문으로, 개념 `about` 읽기를 500개씩에서 32개씩(색인을 탐)으로 바꿨다. 실크기 사본에서 era 30.6·61.6초 → 14.9·16.8초(값 4/4 같음), `about` 50.9·45.0초 → 3.5·2.7초(108,481/108,481쌍 같음).
+
+- **SurrealDB 의 32개를 넘는 묶음 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32)** — recall 의 edge 읽기와 증분 투영의 chunk·edge·document 읽기를 32개씩으로 바꾸고, recurrences 는 키를 한 번 읽은 뒤 400개씩 키로 조회한다. 답은 그대로이며 실크기 시간은 안 쟀다.
+
+- **SurrealDB 의 문서·작성자·about 쌍 읽기가 표 전체를 훑지 않는다 (C-SUR-CHUNK32B)** — `document`·`chunk`·`edge` 를, claim 의 이전 값(`claim_priors`)을 위한 `claim_row` 를 32개씩 색인으로 읽는다. 답은 그대로이며 실크기 시간은 안 쟀다.
+
+- **그래프 평가가 엔진이 쓰는 저장소에서 ground 를 읽는다 (C-SUR-EVALREAD1)** — `data/eval/run_eval.py` 가 늘 pg 의 `document`·`edge` 를 읽어 `vector.backend=surreal` 에서는 「0 document rows」로 잴 수 없었다. 이제 `surreal` 이면 SurrealDB 에서 읽고(`BORING_SURREAL_PASSWORD` 필요), pgvector 의 읽기는 그대로다.
 
 - **SurrealDB 의 code index 가 파일 지우기와 symbol 조회에서 저장소 전체를 읽지 않는다 (C-SUR-CODEIDX1)** — `code_relation`·`code_symbol` 에 `(repository_id, file_id)`, `code_relation` 에 `source_symbol_id` 색인을 더했다. 이미 채운 저장소에는 다음 `code-sync` 나 엔진의 sync 가 `CONCURRENTLY` 로 만든다. 지우기는 색인으로 고른 행을 지운다. 실크기 시간은 안 쟀다.
 
