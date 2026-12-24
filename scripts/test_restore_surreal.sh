@@ -19,13 +19,17 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   inspect*) [ "${STUB_ENV:-}" != unreadable ] || exit 1; printf 'PATH=/bin\n%s\n' "${STUB_ENV:-}" ;;
   *" sql "*) cat >/dev/null; echo '[{"tables": {}}]' ;;
-  *" import "*) cat > "$STUB_LOG.received"; exit "${STUB_IMPORT_RC:-0}" ;;
+  *" import "*) dd bs=1048576 count=1 of="$STUB_LOG.received" 2>/dev/null; exit "${STUB_IMPORT_RC:-0}" ;;
 esac
 STUB
 printf '#!/bin/sh\n[ -f pyproject.toml ] || exit 1\necho "boring boring"\n' > "$work/bin/uv"
 chmod +x "$work/bin/docker" "$work/bin/uv"
 printf 'pg' > "$work/d.dump"
-printf '0123456789' > "$work/d.surql" # 10 bytes
+finished() { # a dump that ends the way `surreal export` leaves vector_meta, the last table
+    printf '\n\n-- TABLE DATA: vector_meta\n-- ------------------------------\n\nINSERT [ { id: vector_meta:claim } ];\n\n'
+}
+finished > "$work/d.surql"
+size="$(wc -c < "$work/d.surql" | tr -d ' ')"
 
 restore() { # <container env line> [script]; sets rc, out
     : > "$work/calls"
@@ -37,18 +41,21 @@ uploaded() { grep -Eq '^cp | import ' "$work/calls"; }
 left_in_container() { grep -Eq '^cp ' "$work/calls"; }
 marker_touched() { grep -Eq 'psql|sync_state' "$work/calls"; }
 
-restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=9
+restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=$((size - 1))
 case "$rc:$out" in
-    "1:"*"REFUSED: dump is 10 bytes, t takes 9 "*) ! uploaded && pass "over the limit: refused before the upload" || fail "over the limit: uploaded first" ;;
+    "1:"*"REFUSED: dump is $size bytes, t takes $((size - 1)) "*) ! uploaded && pass "over the limit: refused before the upload" || fail "over the limit: uploaded first" ;;
     *) fail "over the limit — rc=$rc $out" ;;
 esac
-restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=10
+restore SURREAL_HTTP_MAX_IMPORT_BODY_SIZE=$size
 { [ "$rc" = 0 ] && uploaded && pass "at the limit: imported"; } || fail "at the limit — rc=$rc $out"
 restore ""
 { [ "$rc" = 0 ] && uploaded && pass "no limit set: judged by the default"; } || fail "no limit set — rc=$rc $out"
 # The default itself, one byte either side of 4 GiB (a sparse file: no bytes are written).
 mv "$work/d.surql" "$work/small"
-sparse() { dd if=/dev/zero of="$work/d.surql" bs=1 count=0 seek="$1" 2>/dev/null; }
+sparse() {
+    dd if=/dev/zero of="$work/d.surql" bs=1 count=0 seek="$(($1 - size))" 2>/dev/null
+    finished >> "$work/d.surql"
+}
 sparse 4294967297
 restore ""
 case "$rc:$out" in
@@ -81,9 +88,42 @@ restore ""
 { [ "$rc" = 1 ] && ! left_in_container && pass "a failed import leaves no copy in the container"; } \
     || fail "failed import — rc=$rc $out"
 unset STUB_IMPORT_RC
-FROM="$work" DUMP=d.surql restore ""
+mkdir "$work/elsewhere"
+FROM="$work/elsewhere" DUMP=../d.surql restore ""
 { [ "$rc" = 0 ] && cmp -s "$work/d.surql" "$work/calls.received" && pass "run from another folder with a relative FILE"; } \
     || fail "another folder — rc=$rc $out"
+sed '/^cd "\$(dirname/d' "$ROOT/scripts/restore-surreal.sh" > "$work/scripts/mutant.sh"
+FROM="$work/elsewhere" DUMP=../d.surql restore "" "$work/scripts/mutant.sh"
+{ [ "$rc" = 1 ] && ! uploaded && pass "mutation: without the cd the other folder is refused"; } || fail "cd mutation survived — rc=$rc $out"
+mv "$work/d.surql" "$work/whole"
+refused_as_cut() { # <name>: the dump now in d.surql must be refused before the upload
+    restore ""
+    case "$rc:$out" in
+        "1:"*"REFUSED: dump does not end like a finished export"*) ! uploaded && pass "$1: refused before the upload" || fail "$1: uploaded first" ;;
+        *) fail "$1 — rc=$rc $out" ;;
+    esac
+}
+lines="$(wc -l < "$work/whole" | tr -d ' ')"
+keep=1
+while [ "$keep" -lt "$lines" ]; do
+    head -n "$keep" "$work/whole" > "$work/d.surql"
+    refused_as_cut "cut after line $keep of $lines"
+    keep=$((keep + 1))
+done
+{ cat "$work/whole"; printf -- '-- ------------------------------\n-- TABLE DATA: zz\n-- ------------------------------\n\nINSERT [ 1'; } > "$work/d.surql"
+refused_as_cut "cut in the middle of a line"
+printf '\n\n-- TABLE DATA: edge\n-- ------------------------------\n\nINSERT [ { id: edge:a } ];\n\n' > "$work/d.surql"
+refused_as_cut "cut after a whole table that is not the last one"
+printf '\n\n-- TABLE DATA: vector_meta\n-- ------------------------------\n\n\n' > "$work/d.surql"
+restore ""
+{ [ "$rc" = 0 ] && uploaded && pass "a finished export whose last table is empty: imported"; } || fail "empty last table — rc=$rc $out"
+printf '\n\n-- TABLE DATA: edge\n-- ------------------------------\n\nINSERT [ 1 ];\n\n' > "$work/d.surql"
+sed 's/ || refuse "dump does not end like a finished export.*$/ || true/' "$ROOT/scripts/restore-surreal.sh" > "$work/scripts/mutant.sh"
+restore "" "$work/scripts/mutant.sh"
+{ [ "$rc" = 0 ] && uploaded && pass "mutation: without the ending check a cut dump goes in"; } || fail "ending mutation survived — rc=$rc $out"
+mv "$work/whole" "$work/d.surql"
+used="$(du -sk "$work" | cut -f1)"
+{ [ "$used" -lt 4096 ] && pass "the test keeps under 4 MiB on disk"; } || fail "the test left ${used} KiB on disk"
 
 limit="$(sed -n 's/^ *SURREAL_HTTP_MAX_IMPORT_BODY_SIZE: "\([0-9]*\)".*/\1/p' "$ROOT/docker-compose.yml")"
 { [ "${limit:-0}" -gt 4294967296 ] && pass "compose raises the limit above the default ($limit)"; } \

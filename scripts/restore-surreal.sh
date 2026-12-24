@@ -78,6 +78,16 @@ case "$LIMIT" in
   *) [ "$BYTES" -le "$LIMIT" ] || refuse "dump is $BYTES bytes, $TARGET takes $LIMIT (start it with SURREAL_HTTP_MAX_IMPORT_BODY_SIZE above the dump, as docker-compose.yml does)" ;;
 esac
 
+tail -n 5 "$FILE" | awk '
+{ line[NR] = $0 }
+END {
+  n = NR
+  head = "-- TABLE DATA: vector_meta"
+  rows = line[n] == "" && line[n-1] ~ /^INSERT .*;$/ && line[n-2] == "" && line[n-3] ~ /^-- -+$/ && line[n-4] == head
+  none = line[n] == "" && line[n-1] == "" && line[n-2] ~ /^-- -+$/ && line[n-3] == head
+  exit !(rows || none)
+}' || refuse "dump does not end like a finished export (the vector_meta table, the last one) — cut short?"
+
 echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
 $SURREAL import $CONN /dev/stdin < "$FILE" || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it." >&2; exit 1; }
 
