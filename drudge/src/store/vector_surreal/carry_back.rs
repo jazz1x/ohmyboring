@@ -267,6 +267,7 @@ struct Plan {
     changed_aliases: Vec<Alias>,
 }
 
+const NOT_ENGINE_WRITTEN: &str = "엔진이 쓰지 않은 행이 pg 와 다름: pg 것을 둠";
 const PG_WROTE: &str = "pg 가 되돌린 뒤 다시 씀";
 const NO_END: &str = "한쪽 끝 노드·문서가 없음";
 const SYNC_REREADS: &str = "pg 에 있는 문서의 내용이 다름: 볼트 sync 가 파일에서 다시 읽음";
@@ -432,9 +433,10 @@ impl Plan {
                     self.at("claim_row").carry += 1;
                     self.new_claims.push(row.clone());
                 }
-                Some(held) if held.state == ClaimState::of(row) || row.via.is_none() => {
+                Some(held) if held.state == ClaimState::of(row) => {
                     self.at("claim_row").already += 1;
                 }
+                Some(_) if row.via.is_none() => self.at("claim_row").keep(NOT_ENGINE_WRITTEN),
                 Some(held) if rewritten(held) => self.at("claim_row").keep(PG_WROTE),
                 Some(_) => {
                     self.at("claim_row").update += 1;
