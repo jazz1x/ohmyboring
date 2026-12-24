@@ -214,6 +214,16 @@ impl SurrealClient {
             .collect()
     }
 
+    #[must_use]
+    pub fn code_relations_query(repository: &str, symbol: &str) -> String {
+        format!(
+            "SELECT kind, target_symbol_id, target_name, start_byte, end_byte FROM code_relation \
+             WHERE repository_id = {} AND source_symbol_id = {};",
+            text(repository),
+            text(symbol)
+        )
+    }
+
     /// `CodeIndexStore::symbol`.
     ///
     /// # Errors
@@ -231,12 +241,7 @@ impl SurrealClient {
             return Ok(None);
         };
         let symbol = symbol_hit(row)?;
-        let sql = format!(
-            "SELECT kind, target_symbol_id, target_name, start_byte, end_byte FROM code_relation \
-             WHERE repository_id = {} AND source_symbol_id = {};",
-            text(&symbol.repository_id),
-            text(&symbol.id)
-        );
+        let sql = Self::code_relations_query(&symbol.repository_id, &symbol.id);
         let mut found: Vec<RelationRow> = first_statement(&sql, self.rows(&sql).await?)?;
         found.sort_by(|a, b| {
             a.start_byte

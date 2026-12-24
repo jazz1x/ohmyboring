@@ -243,7 +243,58 @@ const FILE_AND_SOURCE_INDEXES: [(&str, &str); 3] = [
     ("code_symbol", "code_symbol_file"),
 ];
 
-const PLANNED_READS: [(&str, &str); 3] = [
+fn explained(query: &str) -> String {
+    format!("{} EXPLAIN;", query.trim_end_matches(';'))
+}
+
+async fn symbol_answer(client: &SurrealClient, id: &str) -> String {
+    format!("{:?}", client.code_symbol(id).await.expect("code_symbol"))
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway surreal: see the run command in this file's header"]
+async fn a_symbol_answers_the_same_with_its_source_index_absent_building_or_ready() {
+    let client = surreal_client("codeidx_hint");
+    filled_without_the_indexes(&client).await;
+    let ids = client
+        .run(r#"SELECT VALUE cid FROM code_symbol WHERE repository_id = "plans" AND name = "a0";"#)
+        .await
+        .unwrap();
+    let id = ids[0][0].as_str().expect("symbol id").to_owned();
+
+    let absent = symbol_answer(&client, &id).await;
+    assert!(absent.contains("b0"), "{absent}");
+
+    client
+        .run(
+            r#"INSERT INTO code_relation array::range(0, 60000).map(|$i| { repository_id: "plans", file_id: "filler", source_symbol_id: "filler", kind: "calls", start_byte: 0, end_byte: 1 });
+               DEFINE INDEX code_relation_source ON code_relation FIELDS source_symbol_id CONCURRENTLY;"#,
+        )
+        .await
+        .unwrap();
+    let status = || async {
+        client
+            .run("INFO FOR INDEX code_relation_source ON code_relation;")
+            .await
+            .unwrap()[0]["building"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let before = status().await;
+    let building = symbol_answer(&client, &id).await;
+    let after = status().await;
+    println!("index status around the read: {before} -> {after}");
+    assert_ne!(before, "ready", "the read did not meet a building index");
+    assert_eq!(building, absent);
+
+    while status().await != "ready" {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(symbol_answer(&client, &id).await, absent);
+}
+
+const PLANNED_READS: [(&str, &str); 2] = [
     (
         r#"SELECT VALUE id FROM code_relation WHERE repository_id = "plans" AND file_id = "f""#,
         "code_relation_file",
@@ -251,10 +302,6 @@ const PLANNED_READS: [(&str, &str); 3] = [
     (
         r#"SELECT VALUE id FROM code_symbol WHERE repository_id = "plans" AND file_id = "f""#,
         "code_symbol_file",
-    ),
-    (
-        r#"SELECT kind, target_symbol_id, target_name, start_byte, end_byte FROM code_relation WHERE repository_id = "plans" AND source_symbol_id = "s""#,
-        "code_relation_source",
     ),
 ];
 
@@ -289,6 +336,12 @@ async fn assert_planned_on_the_indexes(client: &SurrealClient) {
     ] {
         let plan = client.run(&format!("{delete} EXPLAIN;")).await;
         println!("{delete}\n  {plan:?}");
+    }
+    let relations = SurrealClient::code_relations_query("plans", "s");
+    let plan = client.run(&explained(&relations)).await.unwrap()[0].to_string();
+    println!("{relations}\n  {plan}");
+    if plan.contains("code_relation_repo") || !plan.contains("code_relation_source") {
+        wrong.push(format!("the symbol read: {plan}"));
     }
     for (read, index) in PLANNED_READS {
         let plan = client.run(&format!("{read} EXPLAIN;")).await.unwrap()[0].to_string();
