@@ -11,6 +11,7 @@ TARGET="${TARGET:-}"
 SURREAL_PASSWORD="${BORING_SURREAL_PASSWORD:-boring}"
 
 refuse() { echo "[restore-surreal] REFUSED: $1 — nothing written." >&2; exit 1; }
+HOW_TO_EMPTY="to empty the compose SurrealDB: docker compose --profile surreal stop boring-surreal && mv data/surrealdata data/surrealdata.old && mkdir data/surrealdata && docker compose --profile surreal up -d boring-surreal"
 
 [ -n "$FILE" ] || refuse "FILE (the .surql dump) is required"
 [ -n "$TARGET" ] || refuse "TARGET (surreal container to import into) is required; there is no default"
@@ -21,6 +22,9 @@ cd "$(dirname "$0")/.."
 
 PAIR="${FILE%.surql}.dump"
 [ -s "$PAIR" ] || refuse "no pg pair for this dump (expected $PAIR) — a Surreal dump alone is not a restore point"
+
+ENGINE="$(docker ps -q --filter 'name=^boring-drudge$')" || refuse "cannot tell whether boring-drudge is running"
+[ -z "$ENGINE" ] || refuse "boring-drudge is running and would write while the dump goes in — stop it first: docker compose stop boring-drudge"
 
 NSDB="$(uv run --locked python -c '
 from ohmyboring import config
@@ -63,7 +67,7 @@ sys.exit(1 if t else 0)
 ' || EMPTY=$?
 case "$EMPTY" in
   0) ;;
-  1) refuse "$NS/$DB on $TARGET already has tables — import only into an empty fresh namespace/database" ;;
+  1) refuse "$NS/$DB on $TARGET already has tables — import only into an empty fresh namespace/database; $HOW_TO_EMPTY" ;;
   *) refuse "could not read the table list of $NS/$DB on $TARGET" ;;
 esac
 
@@ -89,8 +93,8 @@ END {
 }' || refuse "dump does not end like a finished export (the vector_meta table, the last one) — cut short?"
 
 echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
-$SURREAL import $CONN /dev/stdin < "$FILE" || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it." >&2; exit 1; }
+$SURREAL import $CONN /dev/stdin < "$FILE" || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it; $HOW_TO_EMPTY" >&2; exit 1; }
 
 # E2 (11-16, v3.3.5): export carries the chunk/claim HNSW and BM25 index definitions; INFO FOR TABLE on the
 # restored db listed them. If a future version drops them, catch_up (vector_surreal.rs:2265) redefines them.
-echo "[restore-surreal] done — restore $PAIR into Postgres too; the next sync visits the notes changed since it (every note: drudge link --full)."
+echo "[restore-surreal] done — restore $PAIR into Postgres too; the next sync visits the notes changed since it (every note: drudge link --full). Then: docker compose up -d boring-drudge"
