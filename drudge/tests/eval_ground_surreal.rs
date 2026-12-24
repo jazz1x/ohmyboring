@@ -1,10 +1,3 @@
-//! The graph eval reads its ground truth (`data/eval/run_eval.py`) from the store the engine
-//! writes: on `backend=surreal` the fixture notes are in SurrealDB only.
-//!
-//! Needs a throwaway pgvector and SurrealDB, and `python3`. Run:
-//!   BORING_TEST_DATABASE_URL=postgresql://boring:boring@127.0.0.1:<pg-port>/boring \
-//!   BORING_TEST_SURREAL_URL=http://127.0.0.1:<surreal-port> BORING_SURREAL_PASSWORD=root \
-//!   cargo test --test eval_ground_surreal -- --ignored --nocapture --test-threads=1
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Command;
@@ -53,7 +46,65 @@ async fn write(client: &SurrealClient, path: &str, updated_us: i64) {
         .expect("write note");
 }
 
+const VERDICT_WITH_ONE_PAIR_DOWN: &str = r#"
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import run_eval
+with open(run_eval.PAIRS, encoding="utf-8") as f:
+    heads = {p["query"]: f"eval-mh-{p['n']}" for p in json.load(f)["pairs"]}
+golden = {q["query"]: q["expect"][0] for q in run_eval.load_golden()["queries"]}
+def search(query, k, hops, *rest):
+    stem = heads.get(query)
+    names = [golden[query]] if stem is None else [f"{stem}-head"] + ([f"{stem}-target"] if hops else [])
+    return [{"source_path": f"{name}.md"} for name in names]
+def ground(head, target):
+    return "cannot measure: down" if head == sys.argv[2] else run_eval.Ground(2, 2, 1)
+print(run_eval.run_graph(search=search, ground=ground))
+"#;
+
+fn verdict(unreadable_head: &str) -> String {
+    let out = Command::new("python3")
+        .args(["-c", VERDICT_WITH_ONE_PAIR_DOWN])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/eval"))
+        .arg(unreadable_head)
+        .output()
+        .expect("python3");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .last()
+        .expect("exit code line")
+        .to_owned()
+}
+
+#[test]
+#[ignore = "needs python3 and data/eval requirements"]
+fn a_pair_that_cannot_be_read_fails_the_graph_eval() {
+    assert_eq!(verdict("none"), "0");
+    assert_eq!(verdict("eval-mh-1-head"), "1");
+}
+
+#[test]
+#[ignore = "needs python3 and BORING_SURREAL_PASSWORD"]
+fn a_store_that_refuses_the_connection_cannot_be_measured() {
+    let got = ground_at("http://127.0.0.1:9", "surreal", "unused", "a", "b");
+    assert!(
+        got.as_str()
+            .is_some_and(|m| m.starts_with("cannot measure") && m.contains("URLError")),
+        "{got}"
+    );
+}
+
 fn ground(backend: &str, namespace: &str, head: &str, target: &str) -> Value {
+    let url = env("BORING_TEST_SURREAL_URL");
+    ground_at(&url, backend, namespace, head, target)
+}
+
+fn ground_at(url: &str, backend: &str, namespace: &str, head: &str, target: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("boring.json");
     std::fs::write(
@@ -67,8 +118,11 @@ fn ground(backend: &str, namespace: &str, head: &str, target: &str) -> Value {
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/eval"))
         .args([head, target])
         .env("BORING_CONFIG", &config)
-        .env("BORING_SURREAL_URL", env("BORING_TEST_SURREAL_URL"))
-        .env("BORING_EVAL_PG_DSN", env("BORING_TEST_DATABASE_URL"))
+        .env("BORING_SURREAL_URL", url)
+        .env(
+            "BORING_EVAL_PG_DSN",
+            std::env::var("BORING_TEST_DATABASE_URL").unwrap_or_default(),
+        )
         .output()
         .expect("python3");
     assert!(
@@ -80,7 +134,7 @@ fn ground(backend: &str, namespace: &str, head: &str, target: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs throwaway pg+surreal and python3: see the run command in this file's header"]
+#[ignore = "needs throwaway pg+surreal and python3"]
 async fn the_graph_eval_reads_its_ground_from_the_store_the_engine_writes() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

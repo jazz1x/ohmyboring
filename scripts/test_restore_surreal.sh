@@ -19,7 +19,7 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   inspect*) [ "${STUB_ENV:-}" != unreadable ] || exit 1; printf 'PATH=/bin\n%s\n' "${STUB_ENV:-}" ;;
   ps\ *) [ "${STUB_ENGINE:-}" != unreadable ] || exit 1; printf '%s' "${STUB_ENGINE:-}" ;;
-  *" sql "*) cat >/dev/null; printf '[{"tables": {%s}}]\n' "${STUB_TABLES:-}" ;;
+  *" sql "*) in="$(cat)"; echo "$in" >> "$STUB_LOG.sql"; case "$in" in *UPSERT*) echo "${STUB_MARK-[[\"running\"]]}" ;; *) printf '[{"tables": {%s}}]\n' "${STUB_TABLES:-}" ;; esac ;;
   *" export "*) echo "-- dump" ;;
   *" import "*) dd bs=1048576 count=1 of="$STUB_LOG.received" 2>/dev/null; exit "${STUB_IMPORT_RC:-0}" ;;
 esac
@@ -37,7 +37,7 @@ restore() { # <container env line> [script]; sets rc, out
     : > "$work/calls"
     rc=0
     out="$(cd "${FROM:-$ROOT}" && PATH="$work/bin:$PATH" STUB_LOG="$work/calls" STUB_ENV="$1" \
-        FILE="${DUMP:-$work/d.surql}" TARGET=t sh "${2:-$ROOT/scripts/restore-surreal.sh}" 2>&1)" || rc=$?
+        FILE="${DUMP:-$work/d.surql}" TARGET="${CHECK_TARGET:-t}" sh "${2:-$ROOT/scripts/restore-surreal.sh}" 2>&1)" || rc=$?
 }
 uploaded() { grep -Eq '^cp | import ' "$work/calls"; }
 left_in_container() { grep -Eq '^cp ' "$work/calls"; }
@@ -131,19 +131,38 @@ for engine in 4f2a unreadable; do
     unset STUB_ENGINE
 done
 STUB_TABLES='"note": ""'; export STUB_TABLES
+CHECK_TARGET=boring-surreal
 restore ""
 case "$rc:$out" in
-    "1:"*"already has tables"*"data/surrealdata"*) ! uploaded && pass "a filled target: refused, with the way to empty it" || fail "filled target: uploaded" ;;
+    "1:"*"already has tables"*"data/surrealdata"*) ! uploaded && pass "a filled compose target: refused, with the way to empty it" || fail "filled target: uploaded" ;;
     *) fail "filled target — rc=$rc $out" ;;
+esac
+unset CHECK_TARGET
+restore ""
+case "$rc:$out" in
+    "1:"*"data/surrealdata"*) fail "another target is told to empty the compose SurrealDB" ;;
+    "1:"*"already has tables"*"t is not the compose SurrealDB"*) pass "another filled target: not told to empty the compose one" ;;
+    *) fail "another filled target — rc=$rc $out" ;;
 esac
 unset STUB_TABLES
 STUB_IMPORT_RC=1; export STUB_IMPORT_RC
+CHECK_TARGET=boring-surreal
 restore ""
 case "$rc:$out" in
     "1:"*"half-filled"*"data/surrealdata"*) pass "a failed import names the way to empty the target" ;;
     *) fail "failed import guide — rc=$rc $out" ;;
 esac
-unset STUB_IMPORT_RC
+unset CHECK_TARGET
+restore ""
+{ [ "$rc" = 1 ] && grep -q "state = 'running'" "$work/calls.sql" && ! echo "$out" | grep -q "data/surrealdata\|could not mark" \
+    && pass "a failed import leaves the fill marked unfinished"; } || fail "unfinished mark — rc=$rc $out"
+STUB_MARK='[["done"]]'; export STUB_MARK
+restore ""
+case "$rc:$out" in
+    "1:"*"could not mark t as unfinished"*) pass "a mark that did not take is said aloud" ;;
+    *) fail "mark not taken — rc=$rc $out" ;;
+esac
+unset STUB_MARK STUB_IMPORT_RC
 
 backups="$work/backups"
 backup() { # [PAIR]; runs backup-surreal against the stubs
