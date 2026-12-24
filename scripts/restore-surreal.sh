@@ -11,7 +11,11 @@ TARGET="${TARGET:-}"
 SURREAL_PASSWORD="${BORING_SURREAL_PASSWORD:-boring}"
 
 refuse() { echo "[restore-surreal] REFUSED: $1 — nothing written." >&2; exit 1; }
-HOW_TO_EMPTY="to empty the compose SurrealDB: docker compose --profile surreal stop boring-surreal && mv data/surrealdata data/surrealdata.old && mkdir data/surrealdata && docker compose --profile surreal up -d boring-surreal"
+if [ "$TARGET" = boring-surreal ]; then
+  HOW_TO_EMPTY="to empty the compose SurrealDB: docker compose --profile surreal stop boring-surreal && mv data/surrealdata data/surrealdata.old && mkdir data/surrealdata && docker compose --profile surreal up -d boring-surreal"
+else
+  HOW_TO_EMPTY="$TARGET is not the compose SurrealDB: start a fresh empty one in its place"
+fi
 
 [ -n "$FILE" ] || refuse "FILE (the .surql dump) is required"
 [ -n "$TARGET" ] || refuse "TARGET (surreal container to import into) is required; there is no default"
@@ -93,7 +97,15 @@ END {
 }' || refuse "dump does not end like a finished export (the vector_meta table, the last one) — cut short?"
 
 echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
-$SURREAL import $CONN /dev/stdin < "$FILE" || { echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it; $HOW_TO_EMPTY" >&2; exit 1; }
+$SURREAL import $CONN /dev/stdin < "$FILE" || {
+  MARK="$(echo "UPSERT vector_meta:fill SET state = 'running'; SELECT VALUE state FROM vector_meta:fill;" | $SURREAL sql $CONN --json --hide-welcome)" || MARK=
+  case "$MARK" in
+    *'["running"]'*) ;;
+    *) echo "[restore-surreal] could not mark $TARGET as unfinished — do NOT start boring-drudge on it." >&2 ;;
+  esac
+  echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it; $HOW_TO_EMPTY" >&2
+  exit 1
+}
 
 # E2 (11-16, v3.3.5): export carries the chunk/claim HNSW and BM25 index definitions; INFO FOR TABLE on the
 # restored db listed them. If a future version drops them, catch_up (vector_surreal.rs:2265) redefines them.
