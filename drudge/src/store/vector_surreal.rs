@@ -2841,7 +2841,36 @@ impl SurrealClient {
     /// Returns `(written, deleted)`, always `(0, 0)`.
     pub async fn catch_up(&self, store: &Store) -> Result<(usize, usize)> {
         self.ensure_all_hnsw(store).await?;
+        if self
+            .table_names()
+            .await?
+            .iter()
+            .any(|t| t == "code_relation")
+        {
+            self.ensure_code_tables().await?;
+        }
         Ok((0, 0))
+    }
+
+    pub(super) async fn ensure_field_index(
+        &self,
+        table: &str,
+        index: &str,
+        fields: &str,
+    ) -> Result<()> {
+        if self.settle(table, &format!("FIELDS {fields}")).await? {
+            return Ok(());
+        }
+        let (q_table, q_index) = (quote_ident(table), quote_ident(index));
+        self.define_when_reclaimed(
+            table,
+            &format!(
+                "DEFINE INDEX IF NOT EXISTS {q_index} ON {q_table} FIELDS {fields} CONCURRENTLY;"
+            ),
+        )
+        .await
+        .with_context(|| format!("{table} 의 {index} 인덱스 정의 실패"))?;
+        self.await_ready(&q_index, &q_table).await.map(drop)
     }
 
     /// `ensure_hnsw` on every vector table; each table that had none is logged with the time the

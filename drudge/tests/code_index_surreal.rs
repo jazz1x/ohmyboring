@@ -117,6 +117,12 @@ async fn sync_writes_skips_and_prunes_in_surreal_without_pg() {
     fs::remove_file(root.path().join("b.rs")).unwrap();
     let third = sync_repository(&mut store, &src).await.expect("third sync");
     assert_eq!((third.changed, third.deleted), (1, 1));
+    let after = store.status(Some("c0b2-sync")).await.unwrap();
+    assert_eq!(
+        (after[0].files, after[0].symbols),
+        (1, 1),
+        "the rows of the vanished and the rewritten file are gone"
+    );
     assert!(
         store
             .search("alpha", Some("c0b2-sync"))

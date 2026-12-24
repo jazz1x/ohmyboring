@@ -65,7 +65,7 @@ impl SurrealClient {
         Ok(())
     }
 
-    async fn ensure_code_tables(&self) -> Result<()> {
+    pub(super) async fn ensure_code_tables(&self) -> Result<()> {
         self.run(&format!(
             "DEFINE NAMESPACE IF NOT EXISTS {ns}; DEFINE DATABASE IF NOT EXISTS {db};
              DEFINE TABLE IF NOT EXISTS code_repository SCHEMALESS;
@@ -81,6 +81,17 @@ impl SurrealClient {
             db = self.database()
         ))
         .await?;
+        for (table, index, fields) in [
+            ("code_symbol", "code_symbol_file", "repository_id, file_id"),
+            (
+                "code_relation",
+                "code_relation_file",
+                "repository_id, file_id",
+            ),
+            ("code_relation", "code_relation_source", "source_symbol_id"),
+        ] {
+            self.ensure_field_index(table, index, fields).await?;
+        }
         Ok(())
     }
 }
