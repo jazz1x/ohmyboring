@@ -87,7 +87,7 @@ jobs:
           cd drudge
           PGPASSWORD=boring psql -h 127.0.0.1 -U boring -d boring -c "ALTER SYSTEM SET autovacuum = off" -c "ALTER DATABASE boring SET enable_seqscan = off" -c "SELECT pg_reload_conf()"
           cargo test --test pg_hnsw_short_answer leave_dead_rows -- --ignored --nocapture
-          cargo test --test surreal_reads chunk_and_claim_reads -- --ignored --nocapture
+          cargo test --test vector_surreal_adversarial -- --ignored --nocapture --test-threads=1 a_claim_whose_kind_changed a_note_that_became_a_brief
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal

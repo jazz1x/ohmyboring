@@ -75,7 +75,25 @@ async fn leave_dead_rows() {
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
     put(&pg, "dead", 2000, 0.95).await;
-    db.batch_execute("DELETE FROM document WHERE source_path LIKE '/dead/%';")
+    for i in 0..2000_usize {
+        let mut embedding = vec![0.0; DIM];
+        embedding[0] = 0.95;
+        embedding[1 + i % 1000] = (1.0_f32 - 0.95 * 0.95).sqrt();
+        embedding[1001 + i / 1000] = 0.001;
+        pg.upsert_claim(
+            &format!("dead-{i}"),
+            "observed",
+            "a long enough value for a dead claim",
+            &format!("/dead/{i}.md"),
+            SystemTime::now(),
+            &embedding,
+            "risk",
+            "certain",
+        )
+        .await
+        .unwrap();
+    }
+    db.batch_execute("DELETE FROM claim; DELETE FROM document WHERE source_path LIKE '/dead/%';")
         .await
         .unwrap();
 }
