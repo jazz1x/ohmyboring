@@ -33,6 +33,21 @@ permissions:
 
 jobs:
   ignored-suites:
+    name: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - base
+          - empty-fill-ignores-pg-notes
+          - empty-fill-ignores-wipe-loss
+          - sync-not-checked
+          - sha-not-held-back
+          - name-merge-not-counted
+          - done-before-compare
+          - empty-fill-mismatch-accepted
+          - chunk-always-rewritten
+          - chunk-compared-by-id-only
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -75,7 +90,9 @@ jobs:
       # --skip 한 시험 하나 더: tests/weekly_card_parity.rs 의 real_vault_windows_match_weekly_card_py. 소유자 볼트의 실제
       # daily-brief 로 주간 카드를 Python 과 대조한다. 러너에는 그 볼트와 Python 의존성이 없다.
       # 로컬: `WEEKLY_PARITY_VAULT=<볼트 디렉터리> cargo test --test weekly_card_parity real_vault -- --ignored`
-      - name: cargo test -- --ignored
+      - name: apply mutation
+        run: python3 -I .github/verify654/mutate.py "${{ matrix.variant }}"
+      - name: cargo test
         env:
           BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
           BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
@@ -83,13 +100,27 @@ jobs:
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: |
           cd drudge
-          cargo test --no-fail-fast -- --ignored --test-threads=1 \
-            --skip seal_the_older_note_of_each_pair \
-            --skip delete_notes_until_the_claim_count_is_gone \
-            --skip every_claude_transcript_reads_the_same \
-            --skip every_codex_transcript_reads_the_same \
-            --skip the_ledger_copy_scores_the_same_against_every_transcript \
-            --skip real_vault_windows_match_weekly_card_py
+          cargo test --no-fail-fast --test vector_fill_guard --test surreal_ingest_retry --test zz_chunk_diff --test zz_carry -- --ignored --test-threads=1 --nocapture
+      - name: repeat the new tests 20 times
+        if: matrix.variant == 'base'
+        env:
+          BORING_TEST_DATABASE_URL: postgresql://boring:boring@127.0.0.1:5432/boring
+          BORING_TEST_SURREAL_URL: http://127.0.0.1:8000
+          BORING_SURREAL_PASSWORD: root
+          BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
+        run: |
+          cd drudge
+          failed=0
+          for i in $(seq 1 20); do
+            if cargo test -q --no-fail-fast --test vector_fill_guard --test surreal_ingest_retry -- \
+              --ignored --test-threads=1 --exact a_fill_that_does_not_match_pg_does_not_open_the_store a_new_install_with_nothing_to_copy_starts_and_starts_again a_store_holding_rows_pg_lacks_is_not_filled_over_at_startup an_unreachable_surreal_is_named_as_the_startup_check pg_ingests_a_note_again_after_its_claim_step_failed surreal_a_note_that_keeps_failing_does_not_rewrite_its_chunks surreal_ingests_a_note_again_after_its_claim_step_failed sync_does_not_write_a_store_never_filled the_engine_does_not_start_on_a_store_never_filled_or_half_filled vector_check_compares_the_name_merges vector_fill_carries_a_name_merge_into_the_next_ingest vector_fill_refuses_a_name_merge_only_surreal_holds > rep.log 2>&1; then
+              echo "REP $i ok: $(grep -oE '[0-9]+ passed' rep.log | tr '\n' ' ')"
+            else
+              echo "REP $i FAILED"; cat rep.log; failed=$((failed+1))
+            fi
+          done
+          echo "REP failed=$failed"
+          test "$failed" = 0
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal

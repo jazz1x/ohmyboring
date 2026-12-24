@@ -1781,3 +1781,67 @@ async fn vector_fill_refuses_a_name_merge_only_surreal_holds() {
     assert!(merged_names(&rig).await.is_empty(), "the override");
     rig.done().await;
 }
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
+async fn zz_mismatch_message_and_way_out() {
+    let rig = Rig::new("zzdiffers").await;
+    let mut fill = rig
+        .command(&env("BORING_TEST_SURREAL_URL"), &["vector-fill"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let started = "SELECT VALUE state FROM vector_meta:fill;";
+    while !matches!(rig.surreal.run(started).await, Ok(v) if v[0][0] == "running") {
+        assert!(fill.try_wait().unwrap().is_none(), "ended before the copy");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.pg
+        .batch_execute("BEGIN; LOCK TABLE claim IN ACCESS EXCLUSIVE MODE;")
+        .await
+        .unwrap();
+    let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'claim'::regclass
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+    while rig
+        .pg
+        .query_one(waiting, &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(
+            fill.try_wait().unwrap().is_none(),
+            "the fill ended before the claims: nothing was tested"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    rig.surreal
+        .run("DELETE type::record('document', '/w/a.md');")
+        .await
+        .expect("lose a copied row");
+    rig.pg.batch_execute("COMMIT;").await.unwrap();
+    let out = fill.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && text.contains("DIFFERENT"),
+        "{text}"
+    );
+
+    let state = rig.surreal.run(started).await.unwrap();
+    assert_eq!(state[0][0], "running", "a mismatched copy is not complete");
+    let said = start_engine(&rig);
+    assert!(!said.ok, "{}", said.text);
+    println!("ZZ fill said: {text}");
+    println!("ZZ engine said: {}", said.text);
+    let check = rig.drudge(&["vector-check"]);
+    println!("ZZ check ok={} {}", check.ok, check.text);
+    rig.passes(&["vector-fill"]);
+    println!("ZZ after refill listening={}", start_engine(&rig).ok);
+    rig.done().await;
+}
