@@ -3412,7 +3412,11 @@ impl Store {
         Ok(())
     }
 
-    async fn recent_queries_pg(&self, limit: i64) -> Result<Vec<QueryLogRow>> {
+    /// Logged queries newest first, from pg on both backends.
+    ///
+    /// # Errors
+    /// The query failed.
+    pub async fn recent_queries(&self, limit: i64) -> Result<Vec<QueryLogRow>> {
         let rows = self.db().await?
                         .query(
                 "SELECT id, created_at, endpoint, query, hit_paths, hit_dists, hit_dist_kinds, sources, answer_snippet, latency_ms
@@ -3466,7 +3470,10 @@ impl Store {
     }
 
     /// Labels newest-first. The sampler reads these to skip pairs it has already judged.
-    async fn recent_recall_labels_pg(&self, limit: i64) -> Result<Vec<RecallLabelRow>> {
+    ///
+    /// # Errors
+    /// The query failed.
+    pub async fn recent_recall_labels(&self, limit: i64) -> Result<Vec<RecallLabelRow>> {
         let rows = self
             .db()
             .await?
@@ -3783,7 +3790,10 @@ impl Store {
 
     /// Per-judge verdict counts, plus how often the two judges agreed on hits both of them
     /// labelled. `unsure` is counted, never folded into either side — an abstention is not a vote.
-    async fn recall_label_stats_pg(&self) -> Result<(Vec<RecallLabelStats>, i64, i64)> {
+    ///
+    /// # Errors
+    /// The query failed.
+    pub async fn recall_label_stats(&self) -> Result<(Vec<RecallLabelStats>, i64, i64)> {
         let rows = self
             .db()
             .await?
@@ -3923,7 +3933,11 @@ impl Store {
         Ok(())
     }
 
-    async fn recent_events_pg(&self, filter: EventLogFilter<'_>) -> Result<Vec<EventLogRow>> {
+    /// Events newest first, filtered.
+    ///
+    /// # Errors
+    /// The query failed.
+    pub async fn recent_events(&self, filter: EventLogFilter<'_>) -> Result<Vec<EventLogRow>> {
         let rows = self
             .db()
             .await?
@@ -5348,7 +5362,11 @@ impl Store {
         .await
     }
 
-    async fn anchor_check_watermark_pg(&self) -> Result<Option<AnchorCheckWatermark>> {
+    /// The anchor-check watermark.
+    ///
+    /// # Errors
+    /// The query failed.
+    pub async fn anchor_check_watermark(&self) -> Result<Option<AnchorCheckWatermark>> {
         let row = self
             .db()
             .await?
