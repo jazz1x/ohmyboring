@@ -1336,8 +1336,10 @@ impl FillTable {
     }
 }
 
+mod carry_back;
 mod claim_reads;
 mod claim_tx;
+pub use carry_back::{CarryAsk, CarryBack, Tally};
 mod doc_reads;
 mod doc_tx;
 mod fill_guard;
