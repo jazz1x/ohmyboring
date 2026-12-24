@@ -15,4 +15,4 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - run: bash .verify/pg3.sh
+      - run: bash .verify/pg4.sh
