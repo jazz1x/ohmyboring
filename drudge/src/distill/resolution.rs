@@ -316,10 +316,10 @@ fn missing_text(title: &str, body: &str) -> Vec<String> {
 
 fn missing_claims(claims: &[&serde_json::Map<String, Value>], rule: &Rule) -> Vec<String> {
     let mut missing = Vec::new();
-    if claims.len() < rule.min_claims {
+    let kinds: Vec<String> = claims.iter().map(|c| kind_of(c)).collect();
+    if kinds.iter().filter(|k| *k != "term").count() < rule.min_claims {
         missing.push(format!("claims:min:{}", rule.min_claims));
     }
-    let kinds: Vec<String> = claims.iter().map(|c| kind_of(c)).collect();
     for kind in rule.claim_kinds {
         if !kinds.iter().any(|k| k == kind) {
             missing.push(format!("claim-kind:{kind}"));
