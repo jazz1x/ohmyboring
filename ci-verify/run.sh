@@ -41,6 +41,8 @@ diff)
   V648_MODE=catchup "$new" v648_diff --ignored --exact --nocapture
   V648_MODE=query V648_TAG=new-index "$new" v648_diff --ignored --exact --nocapture
   python3 ci-verify/compare.py
+  echo "== entity answers in the new-index run"
+  cat "$V648_OUT"/*new-index* | grep -E '^entity ' | grep -oE '"found":(true|false)|"considered_concepts":[1-9]|"co_occurring":\[\{|error [A-Za-z]+' | sort | uniq -c || true
   echo "== census"
   python3 ci-verify/census.py http://127.0.0.1:8000 v648_5 d
   ;;

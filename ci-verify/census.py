@@ -17,7 +17,10 @@ def run(sql):
             "Authorization": "Basic " + base64.b64encode(b"root:root").decode(),
         },
     )
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=60))
+    except urllib.error.HTTPError as e:
+        return [{"status": "ERR", "result": e.read().decode()}]
 
 
 def q(items):
