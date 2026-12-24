@@ -13,8 +13,9 @@ services:
   # Opt-in: wiki-first is the default, so pgvector comes up only with `--profile vector` (to try graph+vector).
   boring-postgres:
     profiles: ["vector"]
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
     container_name: boring-postgres
+    init: true
     restart: unless-stopped
     # Docker gives a container 64 MB of /dev/shm, and `REINDEX CONCURRENTLY claim` wants more:
     # the parallel build of the HNSW index over the claim embeddings asked for 61 MB in one
