@@ -137,7 +137,7 @@ async fn batched_reads_past_the_index_batch_walk_no_table() {
         let index = match *what {
             "edges by src" | "edge pairs by src" => "edge_src",
             "edges by dst" | "edge pairs by dst" => "edge_dst",
-            "changed chunks" => "chunk_source_path",
+            "changed chunks" => "IndexCountScan",
             "changed projects" => "document_source_path",
             _ => continue,
         };
