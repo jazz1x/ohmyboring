@@ -1,6 +1,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::SurrealConfig;
@@ -377,7 +380,10 @@ async fn after_pg_was_written_again_it_refuses_unless_told() {
     let rig = Rig::filled("late").await;
     rig.engine_works().await;
     rig.pg
-        .batch_execute("UPDATE document SET ingested_at = now() WHERE source_path = '/w/b.md';")
+        .batch_execute(
+            "UPDATE document SET ingested_at = now() WHERE source_path = '/w/b.md';
+             INSERT INTO edge (src, dst, kind) VALUES ('doc:/w/b.md', 'topic:later', 'tagged');",
+        )
         .await
         .unwrap();
     let before = rig.everything().await;
@@ -462,7 +468,6 @@ fn fake_llm() -> String {
 }
 
 fn answer(mut stream: std::net::TcpStream) {
-    use std::io::{BufRead, BufReader, Read, Write};
     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
     let (mut head, mut length) = (String::new(), 0);
     reader.read_line(&mut head).expect("request line");
@@ -697,6 +702,206 @@ async fn a_surreal_write_during_the_apply_calls_it_off() {
     rig.pg.batch_execute("COMMIT;").await.unwrap();
     let out = applying.wait_with_output().expect("wait");
     let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && text.contains("Surreal 이 바뀜"),
+        "{text}"
+    );
+    assert_eq!(rig.everything().await, before);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_note_pg_only_healed_is_not_one_it_read_again() {
+    let rig = Rig::empty("healed").await;
+    let vault = Vault::new(&rig);
+    vault.note("a", "alpha", &[("held-a", "g")], "body a");
+    vault.run(&rig, &rig.config, "sync");
+    let store = Store::open(&rig.dsn, DIM).await.expect("open");
+    rig.surreal.fill_from(&store).await.expect("fill");
+    let a = vault.path("a");
+    rig.surreal
+        .claim_slot_upsert(&ClaimWrite {
+            subject: "held-a",
+            predicate: "status",
+            value: "newer",
+            source_path: &a,
+            valid_from_us: 1_900_000_000_123_457,
+            embedding: &EMB,
+            kind: "decision",
+            confidence: "certain",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        })
+        .await
+        .expect("claim");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let graph = rig.column(GRAPH).await;
+    rig.pg
+        .batch_execute("DELETE FROM edge WHERE kind IN ('about', 'claims')")
+        .await
+        .unwrap();
+    let ingested = "SELECT ingested_at::text FROM document";
+    let before = rig.column(ingested).await;
+    vault.run(&rig, &rig.config, "sync");
+    assert_ne!(
+        rig.column(ingested).await,
+        before,
+        "the heal moves ingested_at"
+    );
+    assert!(
+        !rig.column(GRAPH)
+            .await
+            .contains(&"about a.md concept:alpha".to_owned())
+    );
+
+    let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);
+    assert_eq!(rig.column(GRAPH).await, graph, "{said}");
+    assert_eq!(
+        rig.column(CLAIMS).await,
+        ["held-a=g false", "held-a=newer true"],
+        "{said}"
+    );
+    assert!(said.contains("다시 읽지 않고 손본 노트 1건"), "{said}");
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn what_pg_removed_and_the_engine_never_wrote_stays_removed() {
+    let rig = Rig::filled("removed").await;
+    let store = Store::open(&rig.dsn, DIM)
+        .await
+        .expect("open")
+        .with_vector_route(VectorRoute::Surreal(rig.surreal.clone()));
+    store
+        .handover_in_tx("s1", "2026-01-01T00:00:00Z", &["/w/a.md".to_owned()])
+        .await
+        .expect("handed");
+    rig.surreal
+        .run("UPDATE claim_row SET via = 'surreal' WHERE subject = 'split_one';")
+        .await
+        .expect("mark");
+    rig.pg
+        .batch_execute(
+            "DELETE FROM claim WHERE source_path = '/w/b.md' OR subject = 'held-a';
+             DELETE FROM chunk WHERE source_path = '/w/b.md';
+             DELETE FROM document WHERE source_path = '/w/b.md';",
+        )
+        .await
+        .unwrap();
+    let held = [
+        "SELECT source_path FROM document ORDER BY 1",
+        "SELECT subject FROM claim ORDER BY 1",
+    ];
+    let mut before = Vec::new();
+    for sql in held {
+        before.push(rig.column(sql).await);
+    }
+    let said = rig.passes(&["carry-back", "--apply"]);
+    for (sql, was) in held.into_iter().zip(before) {
+        assert_eq!(rig.column(sql).await, was, "{said}");
+    }
+    rig.done().await;
+}
+
+fn surreal_client(name: &str) -> SurrealClient {
+    let config =
+        json!({"url": env("BORING_TEST_SURREAL_URL"), "namespace": name, "database": name});
+    let settings = serde_json::from_value::<SurrealConfig>(config)
+        .unwrap()
+        .settings(&|k| std::env::var(k).ok())
+        .unwrap();
+    SurrealClient::new(settings).unwrap()
+}
+
+fn write_as_the_second_claim_read_starts(name: String) -> (String, Arc<AtomicBool>) {
+    let upstream = env("BORING_TEST_SURREAL_URL")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let wrote = Arc::new(AtomicBool::new(false));
+    let fired = wrote.clone();
+    let first_pass_over = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (upstream, name) = (upstream.clone(), name.clone());
+            let (fired, first_pass_over) = (fired.clone(), first_pass_over.clone());
+            std::thread::spawn(move || {
+                let (head, body) = request(&stream);
+                let asked = String::from_utf8_lossy(&body);
+                if asked.contains("FROM claim_gone LIMIT") {
+                    first_pass_over.store(true, Ordering::SeqCst);
+                }
+                if asked.contains("embedding FROM claim_row")
+                    && first_pass_over.load(Ordering::SeqCst)
+                    && !fired.swap(true, Ordering::SeqCst)
+                {
+                    let late = GraphOp::edge("session:s1", "doc:/w/b.md", "used", Some("owner"));
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime")
+                        .block_on(surreal_client(&name).graph_write(&[late]))
+                        .expect("late verdict");
+                }
+                forward(stream, &upstream, &head, &body);
+            });
+        }
+    });
+    (url, wrote)
+}
+
+fn request(stream: &std::net::TcpStream) -> (String, Vec<u8>) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let (mut head, mut length) = (String::new(), 0);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("header");
+        if line.trim().is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(n) = lower.strip_prefix("content-length:") {
+            length = n.trim().parse().expect("length");
+        }
+        if !lower.starts_with("connection:") {
+            head.push_str(&line);
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("body");
+    (head, body)
+}
+
+fn forward(mut stream: std::net::TcpStream, upstream: &str, head: &str, body: &[u8]) {
+    let mut there = std::net::TcpStream::connect(upstream).expect("surreal");
+    write!(there, "{head}connection: close\r\n\r\n").expect("head");
+    there.write_all(body).expect("body");
+    let mut answer = Vec::new();
+    there.read_to_end(&mut answer).expect("answer");
+    stream.write_all(&answer).expect("reply");
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_verdict_written_while_the_second_read_runs_is_seen() {
+    let rig = Rig::filled("midread").await;
+    rig.engine_works().await;
+    let before = rig.everything().await;
+    let (url, wrote) = write_as_the_second_claim_read_starts(rig.name.clone());
+    let out = rig
+        .command(&["carry-back", "--apply"])
+        .env("BORING_SURREAL_URL", url)
+        .output()
+        .expect("run drudge");
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(wrote.load(Ordering::SeqCst), "the write was made: {text}");
     assert!(
         !out.status.success() && text.contains("Surreal 이 바뀜"),
         "{text}"

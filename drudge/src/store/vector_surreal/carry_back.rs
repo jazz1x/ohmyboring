@@ -236,6 +236,7 @@ struct PgSide {
     chunks: HashSet<String>,
     nodes: HashMap<String, (String, Option<String>)>,
     edges: HashMap<String, (Option<String>, Option<i64>)>,
+    rebuilt: HashMap<String, i64>,
     claims: HashMap<String, PgClaim>,
     aliases: HashMap<String, String>,
     marker: Option<String>,
@@ -280,12 +281,12 @@ const PG_DROPPED: &str = "pg 가 되돌린 뒤 다시 읽었거나 없앤 문서
 const PG_REMOVED: &str = "엔진이 쓰지 않은 행이 pg 에 없음: pg 가 없앤 것";
 const UPDATED_AT_ONLY: &str = "내용은 같고 updated_at 만 다름: pg 것을 둠";
 const SEEN_ONLY_THERE: &str = "처음 본 시각이 Surreal 에만 있음: 옮기지 않음";
-const STOP_ENGINE: &str =
-    "엔진(boring-drudge)을 멈춘 채 돌릴 것: 쓰기 직전 확인 뒤에 Surreal 에 쓰인 것은 안 가져옴";
+const STOP_ENGINE: &str = "엔진(boring-drudge)을 끝날 때까지 멈춰야 함: 쓰기 직전에 다시 읽지만 그 읽기가 지나간 자리에 쓴 것은 안 가져옴";
 const NO_END: &str = "한쪽 끝 노드·문서가 없음";
 const SYNC_REREADS: &str = "pg 에 있는 문서의 내용이 다름: 볼트 sync 가 파일에서 다시 읽음";
 const CARRIED_BEFORE: &str = "이미 한 번 가져온 상태: 남은 차이는 pg 가 그 뒤 바꾼 것";
 
+const REBUILT_KINDS: [&str; 3] = ["about", "tagged", "uses"];
 const RECORD_KINDS: [&str; 6] = [
     "used",
     "contested",
@@ -310,15 +311,32 @@ const DERIVED_KINDS: [&str; 10] = [
 struct Lineage<'a> {
     settled: HashSet<&'a str>,
     claimers: HashMap<String, Vec<&'a str>>,
+    touched: usize,
 }
 
 impl<'a> Lineage<'a> {
     fn of(surreal: &'a SurrealSide, pg: &'a PgSide, since: i64) -> Self {
-        let reread = pg
+        let shas: HashMap<&str, &str> = surreal
+            .documents
+            .iter()
+            .map(|d| (d.source_path.as_str(), d.sha.as_str()))
+            .collect();
+        let read_again = |path: &str, held: &PgDocument| match pg.rebuilt.get(path) {
+            Some(newest) => *newest > since,
+            None => shas
+                .get(path)
+                .is_none_or(|sha| !sha.is_empty() && *sha != held.sha),
+        };
+        let (reread, healed): (Vec<_>, Vec<_>) = pg
             .documents
             .iter()
             .filter(|(_, held)| held.ingested_us > since)
-            .map(|(path, _)| path.as_str());
+            .partition(|(path, held)| read_again(path, held));
+        let reread = reread.into_iter().map(|(path, _)| path.as_str());
+        let touched = healed
+            .iter()
+            .filter(|(path, _)| shas.contains_key(path.as_str()))
+            .count();
         let gone = surreal
             .documents
             .iter()
@@ -339,6 +357,7 @@ impl<'a> Lineage<'a> {
         Self {
             settled: reread.chain(gone).collect(),
             claimers,
+            touched,
         }
     }
 
@@ -401,7 +420,7 @@ impl Plan {
         }
     }
 
-    fn documents_of(&mut self, surreal: &SurrealSide, pg: &PgSide, since: i64) {
+    fn documents_of(&mut self, surreal: &SurrealSide, pg: &PgSide, lineage: &Lineage<'_>) {
         for doc in &surreal.documents {
             match pg.documents.get(&doc.source_path) {
                 None if doc.via.is_none() => self.at("document").keep(PG_REMOVED),
@@ -413,7 +432,10 @@ impl Plan {
                     self.at("document").already += 1;
                 }
                 Some(held) if held.sha == doc.sha => self.at("document").keep(UPDATED_AT_ONLY),
-                Some(held) if doc.sha.is_empty() && held.ingested_us <= since => {
+                Some(_)
+                    if doc.sha.is_empty()
+                        && !lineage.settled.contains(doc.source_path.as_str()) =>
+                {
                     self.at("document").update += 1;
                     self.blank_sha.push(doc.source_path.clone());
                 }
@@ -531,9 +553,7 @@ impl Plan {
 
     fn claims_of(&mut self, surreal: &SurrealSide, pg: &PgSide, lineage: &Lineage<'_>, since: i64) {
         let rewritten = |c: &PgClaim| {
-            pg.documents
-                .get(&c.state.source_path)
-                .is_some_and(|held| held.ingested_us > since)
+            lineage.settled.contains(c.state.source_path.as_str())
                 || [
                     Some(c.valid_from_us),
                     c.state.superseded_us,
@@ -620,7 +640,13 @@ impl Plan {
     fn of(surreal: &SurrealSide, pg: &PgSide, since: i64, pg_wrote: bool) -> Self {
         let mut plan = Self::default();
         let lineage = Lineage::of(surreal, pg, since);
-        plan.documents_of(surreal, pg, since);
+        plan.documents_of(surreal, pg, &lineage);
+        if lineage.touched > 0 {
+            plan.notes.push(format!(
+                "pg 가 다시 읽지 않고 손본 노트 {}건(가를 수 없는 것 포함): 그 노트의 claim·파생 간선은 가져옴",
+                lineage.touched
+            ));
+        }
         plan.graph_of(surreal, pg, &lineage, pg_wrote);
         plan.claims_of(surreal, pg, &lineage, since);
         plan.aliases_of(surreal, pg, pg_wrote);
@@ -708,12 +734,6 @@ impl SurrealClient {
                 .read_table(have, "document", "SELECT * OMIT id FROM document")
                 .await?,
             chunk_ids: self.table_keys("chunk").await?,
-            nodes: self
-                .read_table(have, "node", "SELECT * OMIT id FROM node")
-                .await?,
-            edges: self
-                .read_table(have, "edge", "SELECT * OMIT id FROM edge")
-                .await?,
             claims: self
                 .read_table(
                     have,
@@ -730,6 +750,12 @@ impl SurrealClient {
                     "subject_alias",
                     "SELECT group_key, representative FROM subject_alias",
                 )
+                .await?,
+            nodes: self
+                .read_table(have, "node", "SELECT * OMIT id FROM node")
+                .await?,
+            edges: self
+                .read_table(have, "edge", "SELECT * OMIT id FROM edge")
                 .await?,
         })
     }
@@ -949,8 +975,16 @@ async fn pg_side(tx: &Transaction<'_>) -> Result<PgSide> {
     ))
     .await?
     {
-        let key = edge_key(r.get(0), r.get(1), r.get(2));
-        pg.edges.insert(key, (r.get(3), r.get(4)));
+        let (src, dst, kind): (&str, &str, &str) = (r.get(0), r.get(1), r.get(2));
+        let first_seen: Option<i64> = r.get(4);
+        if let Some(path) = src.strip_prefix("doc:")
+            && REBUILT_KINDS.contains(&kind)
+        {
+            let newest = pg.rebuilt.entry(path.to_owned()).or_default();
+            *newest = first_seen.unwrap_or(0).max(*newest);
+        }
+        pg.edges
+            .insert(edge_key(src, dst, kind), (r.get(3), first_seen));
     }
     let claims = format!(
         "SELECT subject, predicate, {valid}, value, source_path, {sealed}, kind, confidence, anchor,

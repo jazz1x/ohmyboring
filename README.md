@@ -100,6 +100,7 @@ make doctor     # stack, hooks/MCP, worker/queue and latest ingest in one view
   2. Set `vector.backend` to `pgvector`.
   3. `docker compose run --rm boring-drudge drudge carry-back` counts, per kind, what it would carry, what is already the same and what it leaves with the reason, and writes nothing. Then add `--apply` to write it in one transaction.
   4. `docker compose up -d boring-drudge`.
+  **Keep the engine stopped until `carry-back` ends.** It reads SurrealDB again just before it writes, but something written behind that last read is not carried and the run still ends as written.
   If pgvector was already written again, `--apply` refuses; `--over-pg-writes` leaves out the rows pgvector rewrote and the claims and derived edges of notes it reread or removed; verdict, use, handover, gap and supersedes records are carried for those notes too. Of the things deleted in SurrealDB, only claims removed by a name merge are deleted in pgvector: a sync removes notes whose files are gone, and `code-sync` rebuilds the code index from disk.
 - **The fill is a copy; step 3 is the switch.** Up to step 2 pgvector is the original. From step 3 on SurrealDB is, and pgvector stays as it was at the fill.
 - The SurrealDB query candidate list `ef` defaults to **2000**.
