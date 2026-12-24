@@ -447,9 +447,7 @@ async fn replace_file(
     Ok(())
 }
 
-/// File ids per delete request for files that left the repository (a 64-char id is ~70 bytes in a
-/// request, and the request body is capped near 1 MiB).
-const VANISHED_PER_TX: usize = 2000;
+const VANISHED_PER_TX: usize = 500;
 
 fn micros_now() -> anyhow::Result<i64> {
     let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
@@ -506,10 +504,7 @@ fn file_tx_bodies(
             "start_byte": r.start_byte, "end_byte": r.end_byte,
         })
     }));
-    let delete_old = format!(
-        "DELETE code_relation WHERE repository_id = {repo} AND file_id = {fid}; \
-         DELETE code_symbol WHERE repository_id = {repo} AND file_id = {fid}; "
-    );
+    let delete_old = delete_file_rows(&repo, &fid);
     let real_sha = code_upsert_stmt("code_file", &[file_row(&file.collected.sha256)]);
     let row_bytes: usize = symbols.iter().chain(&relations).map(|r| r.len() + 1).sum();
     if delete_old.len() + real_sha.len() + row_bytes <= ROW_BYTES_PER_TX {
@@ -553,12 +548,20 @@ fn rows_under_cap(rows: &[String]) -> impl Iterator<Item = &[String]> {
 /// Delete the rows of files that are no longer in the repository.
 fn vanished_tx_body(repository_id: &str, file_ids: &[&str]) -> anyhow::Result<String> {
     let repo = serde_json::to_string(repository_id)?;
-    let ids = serde_json::to_string(file_ids)?;
-    Ok(format!(
-        "DELETE code_relation WHERE repository_id = {repo} AND file_id INSIDE {ids}; \
-         DELETE code_symbol WHERE repository_id = {repo} AND file_id INSIDE {ids}; \
-         DELETE code_file WHERE repository_id = {repo} AND cid INSIDE {ids};"
-    ))
+    let mut body = String::new();
+    for file_id in file_ids {
+        let fid = serde_json::to_string(file_id)?;
+        let rows = delete_file_rows(&repo, &fid);
+        body.extend([&rows, "DELETE type::record('code_file', ", &fid, "); "]);
+    }
+    Ok(body)
+}
+
+fn delete_file_rows(repo: &str, fid: &str) -> String {
+    format!(
+        "DELETE (SELECT VALUE id FROM code_relation WHERE repository_id = {repo} AND file_id = {fid}); \
+         DELETE (SELECT VALUE id FROM code_symbol WHERE repository_id = {repo} AND file_id = {fid}); "
+    )
 }
 
 /// `replace_repository` on Surreal. HTTP carries no open transaction and a request body is capped

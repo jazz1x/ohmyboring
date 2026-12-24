@@ -25,6 +25,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 - **SurrealDB 의 전체 스캔 두 곳을 줄였다 (C-SUR-SCANS1)** — 감사의 era 집계 4문을 1문으로, 개념 `about` 읽기를 500개씩에서 32개씩(색인을 탐)으로 바꿨다. 실크기 사본에서 era 30.6·61.6초 → 14.9·16.8초(값 4/4 같음), `about` 50.9·45.0초 → 3.5·2.7초(108,481/108,481쌍 같음).
 
+- **SurrealDB 의 code index 가 파일 지우기와 symbol 조회에서 저장소 전체를 읽지 않는다 (C-SUR-CODEIDX1)** — `code_relation`·`code_symbol` 에 `(repository_id, file_id)`, `code_relation` 에 `source_symbol_id` 색인을 더했다. 이미 채운 저장소에는 다음 `code-sync` 나 엔진의 sync 가 `CONCURRENTLY` 로 만든다. 지우기는 색인으로 고른 행을 지운다. 실크기 시간은 안 쟀다.
+
 - **안내대로 뜬 백업이 되살아나고, `surreal` 복원 중에 엔진이 뜨지 않는다 (C-SUR-RESTOREGUIDE1)** — README 와 `vector-fill`·`vector-check` 안내가 `make backup-db` 뒤 `make backup-surreal PAIR=` 를 말한다. 짝 없는 `.surql` 은 pg 덤프를 보존 개수에서 밀어내지 않는다. `vector.backend=surreal`(또는 못 읽음)이면 `restore-db` 가 엔진을 멈춘 채 두고, `restore-surreal` 은 엔진이 떠 있으면 거절하며 SurrealDB 를 비우는 명령을 알려 준다.
 
 - **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다. 증분을 포기하는 바뀐 청크 상한은 500 에서 20,000 으로 올렸다(약 5만 노트 실측의 손익분기 약 44,000 청크의 절반 아래).
