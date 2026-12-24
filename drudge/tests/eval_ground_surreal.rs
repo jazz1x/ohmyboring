@@ -55,18 +55,21 @@ with open(run_eval.PAIRS, encoding="utf-8") as f:
 golden = {q["query"]: q["expect"][0] for q in run_eval.load_golden()["queries"]}
 def search(query, k, hops, *rest):
     stem = heads.get(query)
+    if stem == "eval-mh-1" and sys.argv[2] == ("on search" if hops else "off search"):
+        return None
     names = [golden[query]] if stem is None else [f"{stem}-head"] + ([f"{stem}-target"] if hops else [])
     return [{"source_path": f"{name}.md"} for name in names]
 def ground(head, target):
-    return "cannot measure: down" if head == sys.argv[2] else run_eval.Ground(2, 2, 1)
+    down = sys.argv[2] == "ground" and head == "eval-mh-1-head"
+    return "cannot measure: down" if down else run_eval.Ground(2, 2, 1)
 print(run_eval.run_graph(search=search, ground=ground))
 "#;
 
-fn verdict(unreadable_head: &str) -> String {
+fn verdict(down: &str) -> String {
     let out = Command::new("python3")
         .args(["-c", VERDICT_WITH_ONE_PAIR_DOWN])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/eval"))
-        .arg(unreadable_head)
+        .arg(down)
         .output()
         .expect("python3");
     assert!(
@@ -85,7 +88,9 @@ fn verdict(unreadable_head: &str) -> String {
 #[ignore = "needs python3 and data/eval requirements"]
 fn a_pair_that_cannot_be_read_fails_the_graph_eval() {
     assert_eq!(verdict("none"), "0");
-    assert_eq!(verdict("eval-mh-1-head"), "1");
+    for down in ["ground", "off search", "on search"] {
+        assert_eq!(verdict(down), "1", "{down}");
+    }
 }
 
 #[test]

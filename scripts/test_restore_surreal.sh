@@ -19,22 +19,24 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   inspect*) [ "${STUB_ENV:-}" != unreadable ] || exit 1; printf 'PATH=/bin\n%s\n' "${STUB_ENV:-}" ;;
   ps\ *) [ "${STUB_ENGINE:-}" != unreadable ] || exit 1; printf '%s' "${STUB_ENGINE:-}" ;;
-  *" sql "*) in="$(cat)"; echo "$in" >> "$STUB_LOG.sql"; case "$in" in *UPSERT*) echo "${STUB_MARK-[[\"running\"]]}" ;; *) printf '[{"tables": {%s}}]\n' "${STUB_TABLES:-}" ;; esac ;;
+  *" sql "*) in="$(cat)"; echo "$in" >> "$STUB_LOG.sql"; case "$in" in *"state = 'done'"*) echo '[["done"]]' ;; DELETE*) echo '[[]]' ;; *UPSERT*) echo "${STUB_MARK-[[\"running\"]]}" ;; *) printf '[{"tables": {%s}}]\n' "${STUB_TABLES:-}" ;; esac ;;
   *" export "*) echo "-- dump" ;;
-  *" import "*) dd bs=1048576 count=1 of="$STUB_LOG.received" 2>/dev/null; exit "${STUB_IMPORT_RC:-0}" ;;
+  *" import "*) head -c 1048576 > "$STUB_LOG.received"; cat >/dev/null; exit "${STUB_IMPORT_RC:-0}" ;;
 esac
 STUB
 printf '#!/bin/sh\n[ -f pyproject.toml ] || exit 1\necho "boring boring"\n' > "$work/bin/uv"
 chmod +x "$work/bin/docker" "$work/bin/uv"
 printf 'pg' > "$work/d.dump"
 finished() { # a dump that ends the way `surreal export` leaves vector_meta, the last table
-    printf '\n\n-- TABLE DATA: vector_meta\n-- ------------------------------\n\nINSERT [ { id: vector_meta:claim } ];\n\n'
+    printf '\n\n-- TABLE DATA: vector_meta\n-- ------------------------------\n\nINSERT [ { id: vector_meta:claim }, { id: vector_meta:fill, state: '\''done'\'' } ];\n\n'
 }
+sent() { sed 's/^INSERT \[ { id: vector_meta:claim/INSERT IGNORE [ { id: vector_meta:claim/' "$work/d.surql" | cmp -s - "$work/calls.received"; }
 finished > "$work/d.surql"
 size="$(wc -c < "$work/d.surql" | tr -d ' ')"
 
 restore() { # <container env line> [script]; sets rc, out
     : > "$work/calls"
+    : > "$work/calls.sql"
     rc=0
     out="$(cd "${FROM:-$ROOT}" && PATH="$work/bin:$PATH" STUB_LOG="$work/calls" STUB_ENV="$1" \
         FILE="${DUMP:-$work/d.surql}" TARGET="${CHECK_TARGET:-t}" sh "${2:-$ROOT/scripts/restore-surreal.sh}" 2>&1)" || rc=$?
@@ -81,7 +83,7 @@ restore unreadable
 { [ "$rc" = 1 ] && ! uploaded && pass "container cannot be inspected: refused"; } || fail "unreadable — rc=$rc $out"
 
 restore ""
-{ [ "$rc" = 0 ] && cmp -s "$work/d.surql" "$work/calls.received" && ! left_in_container \
+{ [ "$rc" = 0 ] && sent && ! left_in_container \
     && pass "the dump is streamed in whole and no copy stays in the container"; } || fail "streamed import — rc=$rc $out"
 { [ "$rc" = 0 ] && ! marker_touched && pass "a paired restore leaves the projection markers alone"; } \
     || fail "markers — rc=$rc $(cat "$work/calls")"
@@ -92,7 +94,7 @@ restore ""
 unset STUB_IMPORT_RC
 mkdir "$work/elsewhere"
 FROM="$work/elsewhere" DUMP=../d.surql restore ""
-{ [ "$rc" = 0 ] && cmp -s "$work/d.surql" "$work/calls.received" && pass "run from another folder with a relative FILE"; } \
+{ [ "$rc" = 0 ] && sent && pass "run from another folder with a relative FILE"; } \
     || fail "another folder — rc=$rc $out"
 sed '/^cd "\$(dirname/d' "$ROOT/scripts/restore-surreal.sh" > "$work/scripts/mutant.sh"
 FROM="$work/elsewhere" DUMP=../d.surql restore "" "$work/scripts/mutant.sh"
@@ -154,15 +156,16 @@ case "$rc:$out" in
 esac
 unset CHECK_TARGET
 restore ""
-{ [ "$rc" = 1 ] && grep -q "state = 'running'" "$work/calls.sql" && ! echo "$out" | grep -q "data/surrealdata\|could not mark" \
+{ [ "$rc" = 1 ] && grep -q "state = 'running'" "$work/calls.sql" && ! grep -q "state = 'done'" "$work/calls.sql" \
     && pass "a failed import leaves the fill marked unfinished"; } || fail "unfinished mark — rc=$rc $out"
+unset STUB_IMPORT_RC
 STUB_MARK='[["done"]]'; export STUB_MARK
 restore ""
 case "$rc:$out" in
-    "1:"*"could not mark t as unfinished"*) pass "a mark that did not take is said aloud" ;;
+    "1:"*"could not mark t as unfinished, so nothing was imported"*) ! uploaded && pass "a mark that did not take: nothing is imported" || fail "mark not taken: imported anyway" ;;
     *) fail "mark not taken — rc=$rc $out" ;;
 esac
-unset STUB_MARK STUB_IMPORT_RC
+unset STUB_MARK
 
 backups="$work/backups"
 backup() { # [PAIR]; runs backup-surreal against the stubs

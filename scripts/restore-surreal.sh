@@ -96,16 +96,46 @@ END {
   exit !(rows || none)
 }' || refuse "dump does not end like a finished export (the vector_meta table, the last one) — cut short?"
 
-echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
-$SURREAL import $CONN /dev/stdin < "$FILE" || {
-  MARK="$(echo "UPSERT vector_meta:fill SET state = 'running'; SELECT VALUE state FROM vector_meta:fill;" | $SURREAL sql $CONN --json --hide-welcome)" || MARK=
-  case "$MARK" in
-    *'["running"]'*) ;;
-    *) echo "[restore-surreal] could not mark $TARGET as unfinished — do NOT start boring-drudge on it." >&2 ;;
+mark_is() {
+  MARK="$(echo "$1 SELECT VALUE state FROM vector_meta:fill;" | $SURREAL sql $CONN --json --hide-welcome)" || return 1
+  case "$MARK" in *"$2"*) ;; *) return 1 ;; esac
+}
+LAST="$(tail -n 2 "$FILE" | head -n 1)"
+dump_stream() {
+  case "$LAST" in
+    "INSERT "*)
+      head -c "$((BYTES - $(tail -n 2 "$FILE" | wc -c)))" "$FILE" && tail -n 2 "$FILE" | sed 's/^INSERT /INSERT IGNORE /' ;;
+    *) cat "$FILE" ;;
   esac
-  echo "[restore-surreal] FAILED: surreal import returned an error; $TARGET may be half-filled — discard it; $HOW_TO_EMPTY" >&2
+}
+
+mark_is "UPSERT vector_meta:fill SET state = 'running';" '["running"]' || {
+  echo "[restore-surreal] FAILED: could not mark $TARGET as unfinished, so nothing was imported; do NOT start boring-drudge on it — $HOW_TO_EMPTY" >&2
   exit 1
 }
+
+FLAGS="$(mktemp -d)"
+trap 'rm -rf "$FLAGS"' EXIT
+trap 'exit 1' HUP INT TERM
+HALF="$TARGET may be half-filled and stays marked unfinished — discard it; $HOW_TO_EMPTY"
+
+echo "[restore-surreal] importing $FILE into $TARGET ($NS/$DB), pg pair $PAIR ..."
+{ dump_stream || : > "$FLAGS/cut"; } | $SURREAL import $CONN /dev/stdin || {
+  echo "[restore-surreal] FAILED: surreal import returned an error; $HALF" >&2
+  exit 1
+}
+[ ! -e "$FLAGS/cut" ] || { echo "[restore-surreal] FAILED: the dump could not be read to its end; $HALF" >&2; exit 1; }
+
+case "$LAST" in
+  *"id: vector_meta:fill, state: 'done'"*)
+    mark_is "UPSERT vector_meta:fill SET state = 'done';" '["done"]' \
+      || { echo "[restore-surreal] FAILED: imported, but could not mark it finished; $HALF" >&2; exit 1; } ;;
+  *"id: vector_meta:fill,"*)
+    echo "[restore-surreal] the dump was taken during an unfinished fill: the engine will not start on $TARGET." >&2 ;;
+  *)
+    mark_is "DELETE vector_meta:fill;" '[]' \
+      || { echo "[restore-surreal] FAILED: imported, but could not lift the unfinished mark; $HALF" >&2; exit 1; } ;;
+esac
 
 # E2 (11-16, v3.3.5): export carries the chunk/claim HNSW and BM25 index definitions; INFO FOR TABLE on the
 # restored db listed them. If a future version drops them, catch_up (vector_surreal.rs:2265) redefines them.

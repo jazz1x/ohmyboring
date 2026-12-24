@@ -54,18 +54,56 @@ read ans
 in_pg() { $COMPOSE --profile vector exec -T boring-postgres "$@"; }
 admin_sql() { in_pg psql -U boring -d postgres -v ON_ERROR_STOP=1 -qtA "$@" </dev/null; }
 
-ENGINE="$(docker ps -q --filter 'name=^boring-drudge$')" || { echo "[restore] ABORT: cannot tell whether boring-drudge is running — nothing touched."; exit 1; }
-SWAPPED=no
+count_of() {
+  in_pg psql -U boring -d "$1" -v ON_ERROR_STOP=1 -qtAc 'SELECT count(*) FROM document' </dev/null 2>/dev/null || echo unreadable
+}
+has_db() {
+  found="$(admin_sql -c "SELECT count(*) FROM pg_database WHERE datname = '$1'")" \
+    || { echo "[restore] ABORT: cannot read the database names."; exit 1; }
+  [ "$found" = 1 ]
+}
+ways_out() {
+  echo "[restore] once checked, free the space: docker compose --profile vector exec -T boring-postgres dropdb -U boring boring_prev"
+  echo "[restore] to go back instead: docker compose stop boring-drudge && docker compose --profile vector exec -T boring-postgres psql -U boring -d postgres -1 -c \"ALTER DATABASE boring RENAME TO boring_bad_\$(date +%s)\" -c 'ALTER DATABASE boring_prev RENAME TO boring'"
+}
 
+ENGINE="$(docker ps -q --filter 'name=^boring-drudge$')" || { echo "[restore] ABORT: cannot tell whether boring-drudge is running — nothing touched."; exit 1; }
+
+if has_db boring_prev; then
+  echo "[restore] ABORT: an earlier restore set a database aside and this script never deletes it — nothing touched."
+  echo "[restore] boring_prev ($(count_of boring_prev) documents), boring ($(count_of boring) documents)."
+  ways_out
+  exit 1
+fi
+
+NEW=
+HAD_LIVE=no
 back_out() {
   rc=$?
   trap - EXIT
-  [ "$SWAPPED" = no ] && [ "$rc" != 0 ] || exit "$rc"
-  in_pg dropdb -U boring --if-exists --force boring_restore </dev/null || echo "[restore] could not drop boring_restore; drop it by hand." >&2
-  if [ -n "$ENGINE" ]; then
-    $COMPOSE --profile vector start boring-drudge || echo "[restore] could not start boring-drudge; start it by hand." >&2
+  [ "$rc" != 0 ] || exit 0
+  trap '' HUP INT TERM
+  name=
+  if [ -n "$NEW" ]; then
+    name="$(admin_sql -c "SELECT datname FROM pg_database WHERE oid = $NEW")" || name=unknown
   fi
-  echo "[restore] FAILED — the database 'boring' was not replaced." >&2
+  case "$name" in
+    boring)
+      echo "[restore] FAILED after the swap — the database 'boring' WAS replaced by the backup. boring-drudge is left stopped." >&2
+      [ "$HAD_LIVE" = no ] || ways_out >&2
+      ;;
+    unknown)
+      echo "[restore] FAILED — cannot read the database names, so whether 'boring' was replaced is unknown. boring-drudge is left stopped." >&2
+      echo "[restore] look before starting it: docker compose --profile vector exec -T boring-postgres psql -U boring -d postgres -l" >&2
+      ;;
+    *)
+      in_pg dropdb -U boring --if-exists --force boring_restore </dev/null || echo "[restore] could not drop boring_restore; drop it by hand." >&2
+      if [ -n "$ENGINE" ]; then
+        $COMPOSE --profile vector start boring-drudge || echo "[restore] could not start boring-drudge; start it by hand." >&2
+      fi
+      echo "[restore] FAILED — the database 'boring' was not replaced." >&2
+      ;;
+  esac
   exit "$rc"
 }
 trap back_out EXIT
@@ -77,27 +115,32 @@ $COMPOSE --profile vector stop boring-drudge
 echo "[restore] restoring from $BACKUP into boring_restore ..."
 in_pg dropdb -U boring --if-exists --force boring_restore </dev/null
 in_pg createdb -U boring boring_restore </dev/null
+NEW="$(admin_sql -c "SELECT oid FROM pg_database WHERE datname = 'boring_restore'")"
 in_pg pg_restore -U boring -d boring_restore -Fc --exit-on-error < "$BACKUP"
 
-DOCS="$(in_pg psql -U boring -d boring_restore -v ON_ERROR_STOP=1 -qtAc 'SELECT count(*) FROM document' </dev/null)"
+DOCS="$(count_of boring_restore)"
 case "$DOCS" in
-  ''|0|*[!0-9]*) echo "[restore] ABORT: the restored backup holds no documents (count: '$DOCS')."; exit 1 ;;
+  ''|*[!0-9]*) echo "[restore] ABORT: the restored backup has no readable document table."; exit 1 ;;
 esac
+if has_db boring; then
+  HAD_LIVE=yes
+  NOW="$(count_of boring)"
+else
+  NOW=no
+fi
+printf "[restore] now: %s documents · backup: %s documents. Replace 'boring' with the backup? [y/N] " "$NOW" "$DOCS"
+read ans
+[ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "aborted."; exit 1; }
 
-echo "[restore] swapping in $DOCS documents ..."
-if [ "$(admin_sql -c "SELECT count(*) FROM pg_database WHERE datname = 'boring'")" = 1 ]; then
-  in_pg dropdb -U boring --if-exists --force boring_prev </dev/null
+if [ "$HAD_LIVE" = yes ]; then
   admin_sql --single-transaction \
     -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname IN ('boring', 'boring_restore') AND pid <> pg_backend_pid()" \
     -c "ALTER DATABASE boring RENAME TO boring_prev" \
     -c "ALTER DATABASE boring_restore RENAME TO boring" >/dev/null
-  SWAPPED=yes
-  echo "[restore] the database from before is kept as boring_prev (the disk now holds both). The next restore replaces it."
-  echo "[restore] once checked, free the space: docker compose --profile vector exec -T boring-postgres dropdb -U boring boring_prev"
-  echo "[restore] to go back instead: docker compose stop boring-drudge && docker compose --profile vector exec -T boring-postgres psql -U boring -d postgres -1 -c 'ALTER DATABASE boring RENAME TO boring_bad' -c 'ALTER DATABASE boring_prev RENAME TO boring'"
+  echo "[restore] the database from before is kept as boring_prev (the disk now holds both). The next restore refuses to run until it is gone."
+  ways_out
 else
   admin_sql -c "ALTER DATABASE boring_restore RENAME TO boring"
-  SWAPPED=yes
 fi
 
 case "$BACKEND" in
