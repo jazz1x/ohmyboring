@@ -69,7 +69,7 @@ fn chunk_row(w: &NoteWrite<'_>, c: &NoteChunk<'_>) -> String {
 }
 
 /// The dirty bump of one table: its stale rows (`$gone<i>`) plus the rows written now.
-fn dirty_bump(table: &str, i: usize, written: usize) -> String {
+fn dirty_bump(table: &str, i: usize, written: &str) -> String {
     format!(
         "UPSERT type::record('vector_meta', {t}) SET dirty = (dirty ?? 0) + {written} + array::len($gone{i});",
         t = text(table)
@@ -81,7 +81,7 @@ fn dirty_bump(table: &str, i: usize, written: usize) -> String {
 /// its `cid`): `DELETE .. WHERE source_path = .. AND !(cid INSIDE ..)` is a scan of the whole table
 /// on v3.3.5 (4.3 seconds on the 71,533-row `chunk` for a note that has nothing to delete), while
 /// the `SELECT` beside it reads the `source_path` index.
-fn table_sql(table: &str, i: usize, path: &str, written: usize) -> String {
+fn table_sql(table: &str, i: usize, path: &str, written: &str) -> String {
     let q = quote_ident(table);
     format!(
         "LET $gone{i} = (SELECT VALUE cid FROM {q} WHERE source_path = {path} AND !(cid INSIDE $keep));
@@ -130,7 +130,7 @@ fn note_sql(w: &NoteWrite<'_>, own: Option<&ProjectTable>, tables: &[String]) ->
     let p = text(w.path);
     let keep: Vec<String> = w.chunks.iter().map(|c| c.id.to_owned()).collect();
     let rows: Vec<String> = w.chunks.iter().map(|c| chunk_row(w, c)).collect();
-    let written = rows.len();
+    let written = "array::len($new)";
     let title = w
         .title
         .map_or_else(String::new, |t| format!("title: {},", text(t)));
@@ -148,7 +148,9 @@ fn note_sql(w: &NoteWrite<'_>, own: Option<&ProjectTable>, tables: &[String]) ->
          UPSERT type::record('document', {p}) CONTENT {{cid: {p}, source_path: {p}, origin: {o}, \
          project: {pr}, kind: {k}, {title} tags: {tags}, sha: {sha}, extracted_sha: ($old ?? ''), \
          updated_us: {us}, author: {au}, via: 'surreal', ingested_us: time::micros(time::now())}};
-         FOR $r IN [{rows}] {{ UPSERT type::record('chunk', $r.cid) CONTENT $r; {own_upsert} }};
+         LET $new = array::complement([{rows}], (SELECT cid, source_path, project, doc_updated_us, \
+         content, origin, embedding FROM array::map($keep, |$c| type::record('chunk', $c))));
+         FOR $r IN $new {{ UPSERT type::record('chunk', $r.cid) CONTENT $r; {own_upsert} }};
          {chunk_level}",
         leaving = leaving_sql(&p, Some(w.project), tables),
         keep = texts(&keep),
@@ -173,7 +175,7 @@ fn note_sql(w: &NoteWrite<'_>, own: Option<&ProjectTable>, tables: &[String]) ->
                  DELETE {q} WHERE source_path = {p};
                  {bump}",
                 n = i + 1,
-                bump = dirty_bump(table, i + 1, 0)
+                bump = dirty_bump(table, i + 1, "0")
             );
         }
     }
@@ -190,7 +192,7 @@ fn delete_sql(path: &str, tables: &[String]) -> String {
          DELETE chunk WHERE source_path = {p};
          {bump}",
         leaving = leaving_sql(&p, None, tables),
-        bump = dirty_bump("chunk", 0, 0)
+        bump = dirty_bump("chunk", 0, "0")
     );
     for (i, table) in tables.iter().enumerate() {
         let q = quote_ident(table);
@@ -199,7 +201,7 @@ fn delete_sql(path: &str, tables: &[String]) -> String {
             "{sql}\nLET $gone{n} = (SELECT VALUE cid FROM {q} WHERE source_path = {p});
              DELETE {q} WHERE source_path = {p};
              {bump}",
-            bump = dirty_bump(table, n, 0)
+            bump = dirty_bump(table, n, "0")
         );
     }
     format!("{sql}\n{}", delete_claims_sql(path))
