@@ -101,7 +101,7 @@ make doctor     # 스택·훅/MCP·워커/큐·최근 적재를 한 화면에
   3. `docker compose run --rm boring-drudge drudge carry-back` 은 종류별로 가져올 것, 이미 같은 것, 안 가져오는 것과 이유를 세고 아무것도 쓰지 않습니다. 확인한 뒤 `--apply` 를 붙여 한 트랜잭션으로 씁니다.
   4. `docker compose up -d boring-drudge`.
   **`carry-back` 이 끝날 때까지 엔진을 멈춰 두어야 합니다.** 쓰기 직전에 SurrealDB 를 다시 읽지만, 그 읽기가 지나간 자리에 쓴 것은 가져오지 않고도 「썼음」으로 끝날 수 있습니다.
-  순서를 어겨 pgvector 가 이미 다시 쓰였으면 `--apply` 는 거절합니다. `--over-pg-writes` 는 pgvector 가 다시 쓴 행과, pgvector 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 빼고 가져옵니다. 판정·사용·건넴·gap·supersedes 기록은 그 노트도 가져옵니다. SurrealDB 에서 지운 것 가운데 pgvector 에도 적용하는 것은 이름 합치기가 지운 claim 뿐입니다. 볼트에서 파일이 없어진 노트의 pgvector 행은 sync 가 지우지 않고 남기며, 코드 색인은 `code-sync` 가 디스크에서 다시 만듭니다.
+  순서를 어겨 pgvector 가 이미 다시 쓰였으면 `--apply` 는 거절합니다. `--over-pg-writes` 는 pgvector 가 다시 쓴 행과, pgvector 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 빼고 가져옵니다. 판정·사용·건넴·gap·supersedes 기록은 그 노트도 가져옵니다. 다시 읽었는지 가를 수 없는 노트는 pgvector 것을 두고, 출력에 노트 경로를 냅니다. SurrealDB 에서 지운 것 가운데 pgvector 에도 적용하는 것은 이름 합치기가 지운 claim 뿐입니다. 볼트에서 파일이 없어진 노트의 pgvector 행은 sync 가 지우지 않고 남기며, 코드 색인은 `code-sync` 가 디스크에서 다시 만듭니다.
 - **채우기는 복사이고, 바뀌는 때는 3번입니다.** 2번까지는 pgvector 가 원본입니다. 3번부터는 SurrealDB 가 원본이고, pgvector 는 채울 때의 모습 그대로 남습니다.
 - SurrealDB 검색 후보 수 `ef` 의 기본값은 **2000** 입니다.
 

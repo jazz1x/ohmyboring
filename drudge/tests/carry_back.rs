@@ -909,3 +909,151 @@ async fn a_verdict_written_while_the_second_read_runs_is_seen() {
     assert_eq!(rig.everything().await, before);
     rig.done().await;
 }
+
+const OPEN: &str = "SELECT regexp_replace(source_path, '.*/', '') || ' ' || subject || '=' || value
+       FROM claim WHERE superseded_at IS NULL ORDER BY 1";
+
+impl Vault {
+    fn bare(&self, name: &str, subject: &str, value: &str, body: &str) {
+        let text = format!(
+            "---\norigin: personal\nproject: carry\ndate: 2026-10-01\nkind: note\ntitle: {name}\n\
+             claims:\n  - subject: {subject}\n    predicate: status\n    value: {value}\n    kind: decision\n---\n{body}\n"
+        );
+        std::fs::write(self.dir.join("wiki").join(format!("{name}.md")), text).expect("note");
+    }
+}
+
+async fn filled_vault(rig: &Rig, names: &[&str]) -> Vault {
+    let vault = Vault::new(rig);
+    for name in names {
+        vault.bare(name, &format!("held-{name}"), "one", "body");
+    }
+    vault.run(rig, &rig.config, "sync");
+    let store = Store::open(&rig.dsn, DIM).await.expect("open");
+    rig.surreal.fill_from(&store).await.expect("fill");
+    pause().await;
+    vault
+}
+
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+}
+
+async fn blank_on_surreal(rig: &Rig) {
+    rig.surreal
+        .run("UPDATE document SET sha = '', via = 'surreal';")
+        .await
+        .expect("blank");
+}
+
+async fn carried_keeps_open(rig: &Rig, vault: &Vault, open: &[String]) -> String {
+    let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);
+    assert_eq!(rig.column(OPEN).await, open, "{said}");
+    vault.run(rig, &rig.config, "sync");
+    vault.run(rig, &rig.config, "gc");
+    assert_eq!(rig.column(OPEN).await, open, "after sync and gc: {said}");
+    said
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_claims_only_note_read_again_keeps_one_open_row_per_value() {
+    let rig = Rig::empty("same_value").await;
+    let vault = filled_vault(&rig, &["p", "q"]).await;
+    for name in ["p", "q"] {
+        vault.bare(name, &format!("held-{name}"), "two", "body");
+    }
+    vault.run(&rig, &vault.on_surreal, "sync");
+    pause().await;
+    vault.bare("p", "held-p", "two", "body, one more line");
+    vault.run(&rig, &vault.on_surreal, "sync");
+    pause().await;
+    vault.bare("q", "other-q", "z", "body after going back");
+    vault.run(&rig, &rig.config, "sync");
+    vault.run(&rig, &rig.config, "sync");
+    let open = rig.column(OPEN).await;
+    assert_eq!(
+        open,
+        ["p.md held-p=two", "q.md held-q=one", "q.md other-q=z"]
+    );
+    carried_keeps_open(&rig, &vault, &open).await;
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_blanked_note_pg_read_again_keeps_what_pg_read() {
+    let rig = Rig::empty("blanked").await;
+    let vault = filled_vault(&rig, &["p"]).await;
+    vault.bare("p", "held-p", "two", "body");
+    vault.run(&rig, &vault.on_surreal, "sync");
+    blank_on_surreal(&rig).await;
+    pause().await;
+    vault.bare("p", "other-p", "z", "body after going back");
+    vault.run(&rig, &rig.config, "sync");
+    let open = rig.column(OPEN).await;
+    assert_eq!(open, ["p.md held-p=one", "p.md other-p=z"]);
+    carried_keeps_open(&rig, &vault, &open).await;
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_note_that_cannot_be_told_apart_keeps_pg_and_is_named() {
+    let rig = Rig::empty("unsure").await;
+    let vault = filled_vault(&rig, &["p"]).await;
+    vault.bare("p", "held-p", "two", "body");
+    vault.run(&rig, &vault.on_surreal, "sync");
+    blank_on_surreal(&rig).await;
+    pause().await;
+    rig.pg
+        .batch_execute(
+            "UPDATE document SET updated_at = updated_at - interval '1 day', ingested_at = now();",
+        )
+        .await
+        .unwrap();
+    let open = rig.column(OPEN).await;
+    let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);
+    assert_eq!(rig.column(OPEN).await, open, "{said}");
+    assert!(said.contains("가를 수 없는 노트 1건"), "{said}");
+    assert!(said.contains("p.md"), "{said}");
+    assert_eq!(rig.column("SELECT sha FROM document").await, [""], "{said}");
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_claims_only_note_pg_only_healed_takes_what_the_engine_wrote() {
+    let rig = Rig::empty("bare_healed").await;
+    let vault = filled_vault(&rig, &["p"]).await;
+    let p = vault.path("p");
+    rig.surreal
+        .claim_slot_upsert(&ClaimWrite {
+            subject: "held-p",
+            predicate: "status",
+            value: "newer",
+            source_path: &p,
+            valid_from_us: 1_900_000_000_123_457,
+            embedding: &EMB,
+            kind: "decision",
+            confidence: "certain",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        })
+        .await
+        .expect("claim");
+    pause().await;
+    rig.pg
+        .batch_execute("DELETE FROM edge WHERE kind = 'claims'")
+        .await
+        .unwrap();
+    vault.run(&rig, &rig.config, "sync");
+    let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);
+    assert_eq!(rig.column(OPEN).await, ["p.md held-p=newer"], "{said}");
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}

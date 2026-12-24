@@ -16,6 +16,7 @@ use crate::store::Store;
 
 const MARKER: &str = "surreal_carry_back";
 const BATCH: usize = 200;
+const UNSURE_NAMED: usize = 20;
 
 const CARRIED: [&str; 7] = [
     "document",
@@ -278,6 +279,7 @@ struct Plan {
 const NOT_ENGINE_WRITTEN: &str = "엔진이 쓰지 않은 행이 pg 와 다름: pg 것을 둠";
 const PG_WROTE: &str = "pg 가 되돌린 뒤 다시 씀";
 const PG_DROPPED: &str = "pg 가 되돌린 뒤 다시 읽었거나 없앤 문서에서 나온 것";
+const SAME_OPEN: &str = "pg 에 같은 노트·주제·술어·값의 열린 행이 있음";
 const PG_REMOVED: &str = "엔진이 쓰지 않은 행이 pg 에 없음: pg 가 없앤 것";
 const UPDATED_AT_ONLY: &str = "내용은 같고 updated_at 만 다름: pg 것을 둠";
 const SEEN_ONLY_THERE: &str = "처음 본 시각이 Surreal 에만 있음: 옮기지 않음";
@@ -312,31 +314,41 @@ struct Lineage<'a> {
     settled: HashSet<&'a str>,
     claimers: HashMap<String, Vec<&'a str>>,
     touched: usize,
+    unsure: Vec<&'a str>,
 }
 
 impl<'a> Lineage<'a> {
     fn of(surreal: &'a SurrealSide, pg: &'a PgSide, since: i64) -> Self {
-        let shas: HashMap<&str, &str> = surreal
+        let theirs: HashMap<&str, &Document> = surreal
             .documents
             .iter()
-            .map(|d| (d.source_path.as_str(), d.sha.as_str()))
+            .map(|d| (d.source_path.as_str(), d))
             .collect();
-        let read_again = |path: &str, held: &PgDocument| match pg.rebuilt.get(path) {
-            Some(newest) => *newest > since,
-            None => shas
-                .get(path)
-                .is_none_or(|sha| !sha.is_empty() && *sha != held.sha),
-        };
-        let (reread, healed): (Vec<_>, Vec<_>) = pg
-            .documents
-            .iter()
-            .filter(|(_, held)| held.ingested_us > since)
-            .partition(|(path, held)| read_again(path, held));
-        let reread = reread.into_iter().map(|(path, _)| path.as_str());
-        let touched = healed
-            .iter()
-            .filter(|(path, _)| shas.contains_key(path.as_str()))
-            .count();
+        let (mut reread, mut unsure, mut touched) = (Vec::new(), Vec::new(), 0);
+        for (path, held) in pg.documents.iter().filter(|(_, h)| h.ingested_us > since) {
+            let path = path.as_str();
+            let Some(doc) = theirs.get(path) else {
+                reread.push(path);
+                continue;
+            };
+            let read_again = match pg.rebuilt.get(path) {
+                Some(newest) => *newest > since,
+                None => {
+                    held.updated_us > doc.updated_us || (!doc.sha.is_empty() && doc.sha != held.sha)
+                }
+            };
+            if read_again {
+                reread.push(path);
+            } else if !pg.rebuilt.contains_key(path)
+                && doc.sha.is_empty()
+                && held.updated_us < doc.updated_us
+            {
+                unsure.push(path);
+            } else {
+                touched += 1;
+            }
+        }
+        unsure.sort_unstable();
         let gone = surreal
             .documents
             .iter()
@@ -355,9 +367,14 @@ impl<'a> Lineage<'a> {
                 .push(&row.source_path);
         }
         Self {
-            settled: reread.chain(gone).collect(),
+            settled: reread
+                .into_iter()
+                .chain(unsure.iter().copied())
+                .chain(gone)
+                .collect(),
             claimers,
             touched,
+            unsure,
         }
     }
 
@@ -434,7 +451,8 @@ impl Plan {
                 Some(held) if held.sha == doc.sha => self.at("document").keep(UPDATED_AT_ONLY),
                 Some(_)
                     if doc.sha.is_empty()
-                        && !lineage.settled.contains(doc.source_path.as_str()) =>
+                        && (!lineage.settled.contains(doc.source_path.as_str())
+                            || lineage.unsure.contains(&doc.source_path.as_str())) =>
                 {
                     self.at("document").update += 1;
                     self.blank_sha.push(doc.source_path.clone());
@@ -569,10 +587,33 @@ impl Plan {
             .filter(|c| rewritten(c))
             .map(|c| (c.subject.as_str(), c.predicate.as_str()))
             .collect();
+        let open: HashSet<(&str, &str, &str, &str)> = pg
+            .claims
+            .values()
+            .filter(|c| c.state.superseded_us.is_none())
+            .map(|c| {
+                (
+                    c.state.source_path.as_str(),
+                    c.subject.as_str(),
+                    c.predicate.as_str(),
+                    c.state.value.as_str(),
+                )
+            })
+            .collect();
         for row in &surreal.claims {
             match pg.claims.get(&row.cid) {
                 None if lineage.settled.contains(row.source_path.as_str()) => {
                     self.at("claim_row").keep(PG_DROPPED);
+                }
+                None if row.superseded_us.is_none()
+                    && open.contains(&(
+                        row.source_path.as_str(),
+                        row.subject.as_str(),
+                        row.predicate.as_str(),
+                        row.value.as_str(),
+                    )) =>
+                {
+                    self.at("claim_row").keep(SAME_OPEN);
                 }
                 None if row.via.is_none() => self.at("claim_row").keep(PG_REMOVED),
                 None if slots.contains(&(row.subject.as_str(), row.predicate.as_str())) => {
@@ -645,6 +686,14 @@ impl Plan {
             plan.notes.push(format!(
                 "pg 가 다시 읽지 않고 손본 노트 {}건(가를 수 없는 것 포함): 그 노트의 claim·파생 간선은 가져옴",
                 lineage.touched
+            ));
+        }
+        if !lineage.unsure.is_empty() {
+            let named: Vec<&str> = lineage.unsure.iter().take(UNSURE_NAMED).copied().collect();
+            plan.notes.push(format!(
+                "pg 가 다시 읽었는지 가를 수 없는 노트 {}건: 그 노트의 claim·파생 간선은 가져오지 않고 pg 것을 둠. pg 의 sha 를 비우므로 다음 sync 가 파일에서 다시 읽음. 그 뒤 claim 을 확인할 것: {}",
+                lineage.unsure.len(),
+                named.join(", ")
             ));
         }
         plan.graph_of(surreal, pg, &lineage, pg_wrote);
