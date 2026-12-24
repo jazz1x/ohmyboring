@@ -51,11 +51,9 @@ fn client_at(namespace: &str) -> SurrealClient {
 }
 
 async fn seed(pg: &Store, db: &tokio_postgres::Client, rows: &[Value]) {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let mut noted = std::collections::HashSet::new();
     for row in rows {
         let (Some(origin), path) = (row["origin"].as_str(), row["source_path"].as_str().unwrap())

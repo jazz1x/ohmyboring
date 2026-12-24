@@ -841,11 +841,9 @@ async fn claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rb-{n}");
     let other = format!("z2rb-other-{n}");

@@ -75,7 +75,7 @@ async fn fixture(namespace: &str) -> Fixture {
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let tables = client.fill_from(&pg).await.expect("fill of an empty pg");
@@ -783,7 +783,7 @@ async fn a_dead_surreal_is_an_error_that_does_not_say_pg_has_it() {
         .with_vector_route(VectorRoute::Surreal(dead));
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let nanos = SystemTime::now()

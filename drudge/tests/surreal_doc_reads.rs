@@ -114,11 +114,9 @@ fn naive_ago(hours: i64) -> String {
 /// topic nodes and edges between them, `supersedes` between two notes, and sessions with `used` /
 /// `contested` / `handed` edges whose labels are RFC 3339, naive, old and not a time at all.
 async fn seed(pg: &Store, db: &tokio_postgres::Client) {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let now = SystemTime::now();
     // (project, origin, author, age in hours)
     let notes: [(&str, &str, Author, u64); 7] = [
@@ -488,7 +486,7 @@ async fn futures_sha(store: &Store, paths: &[String]) -> Vec<Option<String>> {
 #[ignore = "needs throwaway pg+surreal: see the run command in this file's header"]
 async fn reads_see_documents_and_edges_only_surreal_holds() {
     let (_pg, sur, db, _client) = pair("c0a_only").await;
-    db.batch_execute("DELETE FROM edge; DELETE FROM node; DELETE FROM document;")
+    db.batch_execute("TRUNCATE edge, node, document CASCADE;")
         .await
         .unwrap();
     let in_pg: i64 = db
