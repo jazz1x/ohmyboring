@@ -52,7 +52,7 @@ async fn lay_tables(namespace: &str) {
             .await
             .expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     client(namespace, drudge::store::TX_RETRIES)

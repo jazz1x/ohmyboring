@@ -47,11 +47,9 @@ fn slug(label: &str) -> String {
 }
 
 async fn seed(db: &tokio_postgres::Client, pg: &Store) {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     for (i, labels) in NOTES.iter().enumerate() {
         let path = format!("/cs/note-{i}.md");
         let front = FrontMatter {

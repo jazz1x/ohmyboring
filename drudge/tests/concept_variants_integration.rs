@@ -69,11 +69,9 @@ fn note_text(i: usize, path: &Path) -> String {
 
 /// Writes the vault, seeds pg and returns the note paths.
 async fn seed(vault: &Path, db: &tokio_postgres::Client, pg: &Store) -> Vec<PathBuf> {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     std::fs::create_dir_all(vault.join("wiki")).unwrap();
     let mut paths = Vec::new();
     for i in 0..NOTES.len() {
