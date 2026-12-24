@@ -6,9 +6,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 ## [Unreleased]
 
 - **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
+
+- **SurrealDB 에서 `compact` 가 끝난다 (C-SUR-COMPACT1)** — `supersedes` 간선마다 봉인을 돌려(사실 claim 이 있는 옛 노트 4,039개, 한 번에 수십 초) 끝까지 며칠이 걸렸다. 이제 한 번 읽어 바꿀 것이 있는 간선만 돌린다(열린 행, 어긋난 슬롯, 벡터 표에서 빠진 행). 실크기 사본에서 12,821개 중 1개, 전체 159초, 두 번째 실행은 59초에 변화 0. 폐기 노트를 찾는 질의는 32개씩 나눠 색인을 탄다.
+
 - **Surreal 증분 투영이 pg 가 표시하는 「뜻이 가까운」 노트를 빠짐없이 표시한다 (C-SUR-NEARREACH1)** — 바뀐 청크마다 HNSW 가 가장 가까운 약 2,020개만 돌려줘서, 그보다 가까운 청크가 많은 노트는 다음 전체 투영까지 새 노트와 이어지지 않았다. 이제 pg 처럼 모든 노트의 청크를 바뀐 청크 전부와 견준다(색인으로 후보를 고르지 않고, 경계값 동률은 1e-5 여유로 포함). 실크기 사본에서 빠진 노트 161/231·176/1,498 → 0/231·0/1,498·0/4,491. 바뀐 노트가 하나라도 있으면 전체 청크를 한 번 읽어, 작은 증분은 약 10초에서 약 20초로 느려진다.
 
+- **SurrealDB 의 전체 스캔 두 곳을 줄였다 (C-SUR-SCANS1)** — 감사의 era 집계 4문을 1문으로, 개념 `about` 읽기를 500개씩에서 32개씩(색인을 탐)으로 바꿨다. 실크기 사본에서 era 30.6·61.6초 → 14.9·16.8초(값 4/4 같음), `about` 50.9·45.0초 → 3.5·2.7초(108,481/108,481쌍 같음).
+
 - **Surreal 전환 뒤 첫 동기화가 전체 투영 대신 바뀐 노트만 본다 (C-SUR-FIRSTSYNC1)** — `vector-fill` 이 성공하면 pg 의 `relates_to` 원장을 Surreal 에 넘기고(`document.ingested_us` = pg `ingested_at`, 워터마크 = pg 워터마크), Surreal 투영이 원장을 고친 뒤이거나 pg 투영 기록·원장이 없거나 채우기가 죽으면 넘기지 않는다. `claim`·`document` 의 `source_path` 인덱스를 더했다. 증분을 포기하는 바뀐 청크 상한은 500 에서 20,000 으로 올렸다(약 5만 노트 실측의 손익분기 약 44,000 청크의 절반 아래).
+
+- **`make restore-surreal` 이 설명대로 동작한다 (C-SUR-RESTORE1)** — 덤프를 표준 입력으로 흘려 넣어 컨테이너에 사본(실크기 8.55GB)이 남지 않고, 중간에 잘린 덤프(끝이 마지막 표 `vector_meta` 가 아닌 것)는 넣기 전에 거절하며, 저장소 루트가 아닌 폴더에서 불러도 돈다. 투영 표식은 더 이상 지우지 않는다(짝 pg 덤프의 표식을 따라 덤프 뒤에 바뀐 노트만 다시 계산, 전체는 `drudge link --full`). `PG_CONTAINER`·`PG_DSN` 인자는 없어졌다.
 
 ### Added
 
@@ -33,6 +40,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 - **카드 크론 넷이 Rust 카드 입구(`run-*.sh` → `drudge card run`)를 부른다 (C-PORT-S9-6)** — 기본 크론(`morning-card` · `weekly-card`)의 `script` 와 설치기가 `~/.hermes/scripts` 로 복사하는 목록이 `.py` 에서 `.sh` 로. 설치기는 `.sh` 입구의 import 를 읽지 않는다. 옛 `run-*.py` 는 되돌리기용으로 남긴다. 배달은 S9 날.
 
 ### Fixed
+
+- **Postgres 컨테이너를 다시 만들어도 DB 버전이 저절로 바뀌지 않는다 (C-PG-PIN1)** — 이미지 `pgvector/pgvector:pg16` 은 움직이는 태그라, 다시 만들면 Debian 12 → 13(glibc 2.36 → 2.41), pgvector 0.8.2 → 1.0.0 으로 함께 넘어갔다. glibc 가 바뀌면 글자 정렬이 달라져 기존 글자 색인이 어긋날 수 있다. compose·CI·`make test-db`·스키마 대조를 지금 운영이 쓰는 다이제스트로 고정한다. 올릴 때는 다이제스트를 함께 바꾸고 색인을 다시 만든다.
+
+- **상태 검사가 늦어져도 Postgres 가 통째로 다시 뜨지 않는다 (C-PG-INIT1)** — `boring-postgres` 에 `init: true` 를 넣었다. 부하로 `pg_isready` 가 3초를 넘기면 버려진 검사 프로세스가 PID 1 인 postmaster 에게 넘어가고, 그 종료 코드 2 를 pg 가 자기 세션의 비정상 종료로 보아 모든 연결을 끊고 복구를 돌렸다. 이미 떠 있는 컨테이너는 다시 만들어야 적용된다.
 
 - **pgvector 길의 `gc_orphans` 가 운영 크기에서 몇 분 걸리던 것을 1초 아래로 줄인다 (C-GC1)** — 낡은 claim 노드와 외톨이 tool·concept 노드를 고르는 `NOT IN (SELECT …)` 가 해시되지 않아 행마다 하위 결과를 훑었다. `NOT EXISTS` 로 바꿨고 지우는 행은 같다(세 열 모두 `NOT NULL`). 운영 크기 사본(노드 201,006 · 간선 914,331 · claim 169,998), 트랜잭션 안에서 지울 행을 만든 뒤 고르는 질의만 잰 값: claim 노드 227.8초 → 0.23초(2,971행), tool 19.8초 → 0.013초(200행), concept 88.1초 → 0.053초(200행). 고른 id 는 세 갈래 모두 건수·해시가 같고 한쪽에만 있는 행은 0. Surreal 길은 바꾸지 않았다.
 

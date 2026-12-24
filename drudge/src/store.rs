@@ -4441,29 +4441,31 @@ impl Store {
                 .await
                 .context("list supersedes edges")?,
         };
-        let mut total = 0_usize;
-        for (src, dst) in edges {
-            let (Some(newer), Some(older)) = (
-                src.strip_prefix("doc:").map(str::to_owned),
-                dst.strip_prefix("doc:").map(str::to_owned),
-            ) else {
-                continue;
-            };
-            // One transaction per edge: a failure at edge N keeps the seals of edges before it.
-            total += match &self.vector_route {
-                VectorRoute::Pgvector => {
+        let pairs: Vec<(String, String)> = edges
+            .iter()
+            .filter_map(|(src, dst)| {
+                Some((
+                    src.strip_prefix("doc:")?.to_owned(),
+                    dst.strip_prefix("doc:")?.to_owned(),
+                ))
+            })
+            .collect();
+        // One transaction per edge: a failure at edge N keeps the seals of edges before it.
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                let mut total = 0_usize;
+                for (newer, older) in pairs {
                     let mut conn = self.db().await?;
                     let tx = conn.transaction().await.context("begin seal transaction")?;
-                    let sealed = Self::seal_superseded_claims(&tx, &newer, &older).await?;
+                    total += Self::seal_superseded_claims(&tx, &newer, &older).await?;
                     tx.commit().await.context("commit seal transaction")?;
-                    sealed
                 }
-                // backend=surreal: the seal runs on Surreal's rows, in one transaction with the
-                // guards of every slot the note holds (`SurrealClient::seal_note`).
-                VectorRoute::Surreal(client) => client.seal_note(&newer, &older).await?,
-            };
+                Ok(total)
+            }
+            // backend=surreal: the seal runs on Surreal's rows, in one transaction with the
+            // guards of every slot the note holds (`SurrealClient::seal_note`).
+            VectorRoute::Surreal(client) => client.seal_edges(&pairs).await,
         }
-        Ok(total)
     }
 
     /// A pooled connection for a caller that opens its own request transaction

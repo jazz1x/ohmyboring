@@ -166,6 +166,8 @@ uv run --locked --extra memory python src/ohmyboring/search/test_redact.py
 echo "6) shell destructive-path guardrails (restore-db)…"
 sh scripts/test_restore_db.sh
 sh scripts/test_restore_surreal.sh
+sh scripts/test_compose_postgres_init.sh
+sh scripts/test_postgres_image_pin.sh
 echo "7) shell readiness gate guardrails (doctor --strict)…"
 sh scripts/test_doctor.sh
 sh scripts/test_drudge_health_readiness.sh
