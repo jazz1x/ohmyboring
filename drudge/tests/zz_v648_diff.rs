@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use drudge::config::SurrealConfig;
+use drudge::entity::{self, Ask};
 use drudge::store::{ChangedDocs, RegisterAsk, Store, SurrealClient, VectorRoute};
 use drudge::vector::VectorIndex;
 use serde_json::json;
@@ -474,6 +475,54 @@ async fn query(ns: &str, seed: u64, state: usize) -> String {
                 .await
                 .expect("rec");
             writeln!(out, "recur {days} {project:?} n={}: {v:?}", v.len()).unwrap();
+        }
+    }
+    let hidden = vec!["company".to_string()];
+    for size in [0usize, 1, 2, 31, 32, 33, 63, 64, 65, 160, 501, 1100] {
+        let size = size.min(docs + 3);
+        let list: Vec<String> = (0..size).map(path).collect();
+        let v = routed
+            .entity_about_pairs(&list, &hidden)
+            .await
+            .expect("pairs");
+        let set: BTreeSet<&(String, String)> = v.iter().collect();
+        writeln!(out, "pairs-set {size}: {} {set:?}", v.len()).unwrap();
+        writeln!(out, "pairs-order {size}: {v:?}").unwrap();
+        let v = c
+            .recent_docs(size as i64, &hidden, None, None)
+            .await
+            .expect("recent");
+        let v: Vec<String> = v.into_iter().map(|d| format!("{d:?}")).collect();
+        writeln!(out, "recent-docs {size}: {v:?}").unwrap();
+    }
+    for i in 0..docs.min(20) {
+        for size in [1i64, 32, 33, 64, 65, 500] {
+            let v = c
+                .related_doc_content(&path(i), size)
+                .await
+                .expect("content");
+            let v: Vec<String> = v.into_iter().map(|d| format!("{d:?}")).collect();
+            writeln!(out, "doc-content {i} {size}: {v:?}").unwrap();
+        }
+    }
+    for su in &subjects {
+        let v = c.claim_source_rows(su).await.expect("source");
+        writeln!(out, "source-rows {su}: {v:?}").unwrap();
+    }
+    for p in PREDS {
+        let v = c.claim_source_list_rows(p).await.expect("list");
+        writeln!(out, "source-list {p}: {v:?}").unwrap();
+    }
+    let mut asks: Vec<Ask> = (0..12).map(|i| Ask::Find(format!("c{i}"))).collect();
+    asks.push(Ask::Find("c".into()));
+    asks.extend((0..docs.min(12)).map(|i| Ask::Propose(path(i))));
+    for ask in &asks {
+        for ex in [&excl[0], &hidden] {
+            let v = entity::answer(&routed, ask, 40, ex)
+                .await
+                .map(|v| v.to_string())
+                .unwrap_or_else(|e| format!("error {e:?}"));
+            writeln!(out, "entity {ask:?} {}: {v}", ex.len()).unwrap();
         }
     }
     out
