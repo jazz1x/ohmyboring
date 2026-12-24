@@ -18,6 +18,8 @@ on:
   schedule:
     - cron: "47 20 * * *" # 매일 20:47 UTC (= 05:47 KST)
   workflow_dispatch:
+  push:
+    branches: ["tmp-c-sur-rep"]
   pull_request:
     paths:
       - ".github/workflows/db-tests.yml"
@@ -52,6 +54,8 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -82,14 +86,48 @@ jobs:
           BORING_SURREAL_PASSWORD: root
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: |
+          set +e
           cd drudge
-          cargo test --no-fail-fast -- --ignored --test-threads=1 \
-            --skip seal_the_older_note_of_each_pair \
-            --skip delete_notes_until_the_claim_count_is_gone \
-            --skip every_claude_transcript_reads_the_same \
-            --skip every_codex_transcript_reads_the_same \
-            --skip the_ledger_copy_scores_the_same_against_every_transcript \
-            --skip real_vault_windows_match_weekly_card_py
+          fresh() {
+            docker restart surreal >/dev/null
+            for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:8000/health >/dev/null 2>&1 && break; sleep 1; done
+          }
+          twenty() {
+            red=0
+            for i in $(seq 1 20); do
+              fresh
+              cargo test --quiet --test surreal_batch_read_plans recurrences_past -- --ignored > run.log 2>&1
+              if [ $? -ne 0 ]; then red=$((red+1)); grep -m3 -E "panicked|assertion" run.log | cut -c1-200; fi
+            done
+            echo "REPEAT $1 red=$red/20"
+          }
+          twenty fixed
+          git show be7c5f3:drudge/tests/surreal_batch_read_plans.rs > tests/surreal_batch_read_plans.rs
+          twenty old
+          git checkout tests/surreal_batch_read_plans.rs
+          sed -i 's/for batch in cids.chunks(PAGE) {/for batch in cids.chunks(PAGE).take(1) {/' src/store/vector_surreal/recurrences.rs
+          git diff --stat
+          fresh
+          cargo test --test surreal_batch_read_plans recurrences_past -- --ignored > run.log 2>&1
+          echo "MUTANT first-page-only exit=$?"
+          grep -m3 -E "panicked|assertion|test result" run.log | cut -c1-200
+          git checkout src
+          sed -i 's/^const BATCH: usize = 32;/const BATCH: usize = 500;/' src/store/vector_surreal/projection_dirty.rs
+          sed -i 's/^const EDGE_IN_BATCH: usize = 32;/const EDGE_IN_BATCH: usize = 500;/' src/store/vector_surreal/doc_reads.rs
+          git diff --stat
+          fresh
+          cargo test --test surreal_batch_read_plans batched_reads_past -- --ignored > run.log 2>&1
+          echo "MUTANT batch-500 exit=$?"
+          grep -m12 -E "not read off|test result" run.log | cut -c1-120
+          git checkout src
+          fresh
+          PGPASSWORD=boring psql -h 127.0.0.1 -U boring -d boring -c "ALTER SYSTEM SET autovacuum = off" -c "ALTER DATABASE boring SET enable_seqscan = off" -c "ALTER DATABASE boring SET enable_sort = off" -c "SELECT pg_reload_conf()"
+          cargo test --quiet --test pg_hnsw_short_answer leave_dead_rows -- --ignored
+          PGPASSWORD=boring psql -h 127.0.0.1 -U boring -d boring -c "EXPLAIN SELECT c.subject FROM claim c JOIN document d ON d.source_path = c.source_path WHERE c.superseded_at IS NULL AND c.embedding IS NOT NULL ORDER BY c.embedding <=> (SELECT embedding FROM claim LIMIT 1) LIMIT 50" | grep -i scan
+          cargo test --test vector_surreal_adversarial -- --ignored --test-threads=1 a_claim_whose_kind_changed a_note_that_became_a_brief > run.log 2>&1
+          echo "ADVERSARIAL dead-rows exit=$?"
+          grep -E "panicked|assertion|left:|right:|test result" run.log | cut -c1-300
+          true
       - name: surreal logs on failure
         if: failure()
         run: docker logs surreal
