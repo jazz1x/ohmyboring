@@ -1057,3 +1057,68 @@ async fn a_claims_only_note_pg_only_healed_takes_what_the_engine_wrote() {
     let _ = std::fs::remove_dir_all(&vault.dir);
     rig.done().await;
 }
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_value_the_engine_wrote_again_stays_open() {
+    let rig = Rig::empty("asserted_again").await;
+    let vault = filled_vault(&rig, &["p"]).await;
+    let p = vault.path("p");
+    rig.surreal
+        .claim_slot_upsert(&ClaimWrite {
+            subject: "held-p",
+            predicate: "status",
+            value: "one",
+            source_path: &p,
+            valid_from_us: 1_900_000_000_123_457,
+            embedding: &EMB,
+            kind: "decision",
+            confidence: "certain",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        })
+        .await
+        .expect("claim");
+    let said = rig.passes(&["carry-back", "--apply"]);
+    assert_eq!(rig.column(OPEN).await, ["p.md held-p=one"], "{said}");
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}
+
+#[tokio::test]
+#[ignore = "needs throwaway pg+surreal: BORING_TEST_DATABASE_URL, BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+async fn a_row_a_merge_deleted_and_the_engine_wrote_again_stays_open() {
+    let rig = Rig::empty("merged_again").await;
+    let vault = filled_vault(&rig, &["p"]).await;
+    rig.surreal
+        .run(
+            "FOR $row IN SELECT VALUE cid FROM claim_row {
+                 UPSERT type::record('claim_gone', $row) SET cid = $row, via = 'surreal';
+             };
+             DELETE claim_row; DELETE claim;",
+        )
+        .await
+        .expect("gone");
+    let p = vault.path("p");
+    rig.surreal
+        .claim_slot_upsert(&ClaimWrite {
+            subject: "held-p",
+            predicate: "status",
+            value: "one",
+            source_path: &p,
+            valid_from_us: 1_900_000_000_123_457,
+            embedding: &EMB,
+            kind: "decision",
+            confidence: "certain",
+            anchor: None,
+            anchor_hash: None,
+            anchor_symbol: None,
+        })
+        .await
+        .expect("claim");
+    let said = rig.passes(&["carry-back", "--apply"]);
+    assert_eq!(rig.column(OPEN).await, ["p.md held-p=one"], "{said}");
+    let _ = std::fs::remove_dir_all(&vault.dir);
+    rig.done().await;
+}

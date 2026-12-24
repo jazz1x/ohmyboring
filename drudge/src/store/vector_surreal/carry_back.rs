@@ -587,11 +587,26 @@ impl Plan {
             .filter(|c| rewritten(c))
             .map(|c| (c.subject.as_str(), c.predicate.as_str()))
             .collect();
+        let back: HashSet<&str> = surreal.claims.iter().map(|c| c.cid.as_str()).collect();
+        let sealed = surreal
+            .claims
+            .iter()
+            .filter(|row| row.via.is_some() && row.superseded_us.is_some())
+            .map(|row| row.cid.as_str());
+        let deleted = surreal
+            .gone
+            .iter()
+            .map(|gone| gone.cid.as_str())
+            .filter(|cid| !back.contains(cid));
+        let closing: HashSet<&str> = sealed
+            .chain(deleted)
+            .filter(|cid| pg.claims.get(*cid).is_some_and(|held| !rewritten(held)))
+            .collect();
         let open: HashSet<(&str, &str, &str, &str)> = pg
             .claims
-            .values()
-            .filter(|c| c.state.superseded_us.is_none())
-            .map(|c| {
+            .iter()
+            .filter(|(cid, c)| c.state.superseded_us.is_none() && !closing.contains(cid.as_str()))
+            .map(|(_, c)| {
                 (
                     c.state.source_path.as_str(),
                     c.subject.as_str(),
@@ -634,7 +649,6 @@ impl Plan {
                 }
             }
         }
-        let back: HashSet<&str> = surreal.claims.iter().map(|c| c.cid.as_str()).collect();
         for gone in &surreal.gone {
             match pg.claims.get(&gone.cid) {
                 _ if back.contains(gone.cid.as_str()) => {
