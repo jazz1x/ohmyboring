@@ -973,8 +973,15 @@ async fn ingest_steps<C: Chunker, G: GraphExtractor, E: Embed>(
     // DO UPDATE, so overwriting them in place keeps the document with a full chunk set throughout —
     // a concurrent ask/recall never sees an empty/half-deleted window during a re-ingest. The stale
     // tail (when the new version has fewer chunks) is pruned only AFTER the new chunks are in place.
+    let sha_waits = store.surreal_client().is_some();
     store
-        .write_note_on(tx, &front, &sha, mtime, embedded)
+        .write_note_on(
+            tx,
+            &front,
+            if sha_waits { "" } else { &sha },
+            mtime,
+            embedded,
+        )
         .await?;
     stats.chunks += pieces.len();
 
@@ -982,6 +989,9 @@ async fn ingest_steps<C: Chunker, G: GraphExtractor, E: Embed>(
     G::default()
         .extract(store, tx, llm, cfg, &front, &body, stats)
         .await?;
+    if sha_waits {
+        store.set_doc_sha_via(tx, path, &sha).await?;
+    }
 
     if prev.is_some() {
         stats.updated += 1;
