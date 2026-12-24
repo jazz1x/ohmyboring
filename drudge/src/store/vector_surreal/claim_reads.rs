@@ -20,7 +20,7 @@ use serde::Deserialize;
 use super::reads::en_us_order;
 use super::{
     Count, INFORMATIVE_VALUE_CHARS, RegisterAsk, SurrealClient, TAUTOLOGICAL_PREDICATES,
-    first_statement, micros_to_time, now_micros, register_where, text, texts,
+    first_statement, index_batches, micros_to_time, now_micros, register_where, text, texts,
 };
 use crate::claim_priors::{ClaimPrior, prior_of};
 use crate::claim_source::{ClaimRow, ListRow};
@@ -35,10 +35,15 @@ use crate::store::{
 const DAY_US: i64 = 86_400_000_000;
 
 pub(super) fn author_reads(paths: &[String]) -> Vec<String> {
-    vec![format!(
-        "SELECT source_path, author FROM document WHERE source_path IN {};",
-        texts(paths)
-    )]
+    index_batches(paths)
+        .iter()
+        .map(|batch| {
+            format!(
+                "SELECT source_path, author FROM document WHERE source_path IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
 }
 
 /// One `claim_row` of a register-shaped read: `register_select`'s columns plus the note it came from.
@@ -349,10 +354,13 @@ impl SurrealClient {
     /// `coalesce`).
     async fn authors(&self, paths: &[String]) -> Result<HashMap<String, String>> {
         let mut found = HashMap::new();
-        for sql in author_reads(paths) {
-            for a in first_statement(&sql, self.rows::<Author>(&sql).await?)? {
-                found.insert(a.source_path, a.author);
-            }
+        for a in self
+            .rows_in_requests::<Author>(&author_reads(paths))
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            found.insert(a.source_path, a.author);
         }
         Ok(found)
     }

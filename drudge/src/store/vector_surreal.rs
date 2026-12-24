@@ -35,7 +35,7 @@
 //! record of every candidate for any other. The rest is checked on the rows that come back, and a
 //! walk that leaves fewer rows than asked is followed by an exact read (`nearest_claims`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -620,6 +620,21 @@ pub(super) fn texts(items: &[String]) -> String {
     format!("[{}]", inner.join(","))
 }
 
+const INDEX_IN_BATCH: usize = 32;
+
+pub(super) fn index_batches(values: &[String]) -> Vec<Vec<String>> {
+    let distinct: Vec<String> = values
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    distinct
+        .chunks(INDEX_IN_BATCH)
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
 /// The records of `table` with these `cid`s, as a `FROM` source: every table's record id is its
 /// `cid`, so this is a key lookup. `WHERE cid IN [...]` has no index and reads the whole table.
 /// A `cid` with no record gives no row.
@@ -939,7 +954,7 @@ impl SurrealClient {
     /// The answers of these statements, as `rows` gives them for one request, sent in as few
     /// requests as keep each under `REQUEST_BYTES` and `REQUEST_STATEMENTS` (each statement
     /// answers up to 2,000 rows, and the server holds a request's answers whole).
-    async fn rows_in_requests<T: DeserializeOwned>(
+    pub(super) async fn rows_in_requests<T: DeserializeOwned>(
         &self,
         statements: &[String],
     ) -> Result<Vec<Vec<T>>> {
