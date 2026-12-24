@@ -1,6 +1,6 @@
 #!/bin/sh
-# restore-surreal.sh must refuse a dump the target server cannot take BEFORE it uploads anything, stream the dump
-# without leaving a copy, keep the projection markers, run from any folder, and docker-compose.yml must give boring-surreal a limit above the server's 4 GiB default (a 28k-note
+# restore-surreal.sh must refuse a dump the target server cannot take BEFORE it uploads anything, and
+# docker-compose.yml must give boring-surreal a limit above the server's 4 GiB default (a 28k-note
 # dump is 4.9 GB). Offline: stub `docker` and `uv`; the stub records every docker call.
 set -eu
 

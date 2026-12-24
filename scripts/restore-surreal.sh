@@ -1,9 +1,7 @@
 #!/bin/sh
-# Import a Surreal dump into an EMPTY Surreal container. The dump is streamed, so no copy stays in the container.
+# Import a Surreal dump into an EMPTY Surreal container.
 # No default target: restore-db.sh's "latest dump into the live DB" is deliberately not copied here.
 #   make restore-surreal FILE=data/backups/ohmyboring_<TS>.surql TARGET=<surreal container>
-# Restore the pg dump of the same prefix as well. Its sync_state keeps the relates projection markers, so the next
-# sync visits the notes changed since that dump; `drudge link --full` visits every note.
 # Refuses (exit 1, nothing written) when an argument is missing, the dump has no pg pair of the same prefix,
 # boring.json is unreadable, or the target namespace/database is not empty.
 set -eu
