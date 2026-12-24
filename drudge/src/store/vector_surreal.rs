@@ -3493,8 +3493,30 @@ mod neighbour_race {
             .neighbour_chunks(&asked, 1.0, 4)
             .await
             .expect("search");
-        assert!(paths(&found).iter().all(|path| *path == "/n/big.md"));
-        assert!(found.cut_off, "one note at most, and more rows were there");
+        assert_eq!(paths(&found), ["/n/big.md"]);
+        assert!(found.cut_off, "one note of four, and more rows were there");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a throwaway surreal: BORING_TEST_SURREAL_URL, BORING_SURREAL_PASSWORD"]
+    async fn a_search_that_read_the_whole_store_does_not_say_it_was_cut_off() {
+        let client = store("whole").await;
+        let own = [1.0_f32, 0.0, 0.0, 0.0];
+        write(&client, "/n/a.md", &own).await;
+        write(&client, "/n/b.md", &[1.0, 0.1, 0.0, 0.0]).await;
+        write(&client, "/n/c.md", &[1.0, 0.2, 0.0, 0.0]).await;
+
+        let asked = [("/n/a.md", own.as_slice())];
+        let found = client
+            .neighbour_chunks(&asked, 1.0, 4)
+            .await
+            .expect("search");
+        assert_eq!(paths(&found), ["/n/b.md", "/n/c.md"]);
+        assert!(found.widened > 0, "no look reached past the bound");
+        assert!(
+            !found.cut_off,
+            "two places of four, and nothing left to read"
+        );
     }
 
     async fn five_notes(client: &SurrealClient) {
