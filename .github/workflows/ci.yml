@@ -163,6 +163,15 @@ jobs:
           BORING_EVENT_ISOLATED_LOG: ${{ runner.temp }}/boring-ci-events.ndjson
         run: ./scripts/guard-db.sh
 
+  restore-db-live:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: restore-db against a throwaway postgres
+        run: sh scripts/check_restore_db_live.sh
+
   gitleaks:
     runs-on: ubuntu-latest
     steps:
