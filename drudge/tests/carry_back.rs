@@ -357,6 +357,7 @@ async fn after_pg_was_written_again_it_refuses_unless_told() {
         "{}",
         refused.text
     );
+    assert!(!refused.text.contains("--apply 로 씀"), "{}", refused.text);
     assert_eq!(rig.everything().await, before);
 
     let said = rig.passes(&["carry-back", "--apply", "--over-pg-writes"]);

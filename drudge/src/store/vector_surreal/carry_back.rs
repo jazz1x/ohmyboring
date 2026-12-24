@@ -536,6 +536,8 @@ impl CarryBack {
         }
         let done = if self.applied {
             "썼음"
+        } else if self.refused.is_some() {
+            "아무것도 안 씀"
         } else {
             "미리 보기: 아무것도 안 씀 (--apply 로 씀)"
         };
