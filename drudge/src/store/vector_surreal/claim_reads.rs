@@ -17,12 +17,11 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use super::claim_tx::{fact_slots_select, unseal_select};
+use super::claim_tx::{fact_slots_select, slot_filters, unseal_select};
 use super::reads::en_us_order;
 use super::{
     Count, INFORMATIVE_VALUE_CHARS, RegisterAsk, SurrealClient, TAUTOLOGICAL_PREDICATES,
-    first_statement, micros_to_time, now_micros, register_count, register_select, register_where,
-    text, texts,
+    first_statement, micros_to_time, now_micros, register_matching, register_where, text, texts,
 };
 use crate::claim_priors::{ClaimPrior, prior_of};
 use crate::claim_source::{ClaimRow, ListRow};
@@ -30,7 +29,7 @@ use crate::frontmatter::Claim;
 use crate::rules::RuleRow;
 use crate::split_subjects::{SAMPLE_LIMIT, SAMPLE_VALUE_CHARS, Sample};
 use crate::store::{
-    AnchorCheckRow, AnchorCheckWatermark, ClaimEraCounts, RegisterRow, RegisterRows,
+    AnchorCheckRow, AnchorCheckWatermark, CLAIM_BATCH, ClaimEraCounts, RegisterRow, RegisterRows,
     STALE_HORIZON_DAYS, UnpinnedAnchorRow,
 };
 
@@ -61,6 +60,13 @@ impl NoteClaim {
             self.project,
         ))
     }
+}
+
+#[derive(Deserialize)]
+struct HeldClaim {
+    cid: String,
+    #[serde(flatten)]
+    claim: NoteClaim,
 }
 
 #[derive(Default, Deserialize)]
@@ -241,12 +247,14 @@ impl SurrealClient {
             .collect();
         let dsts: HashSet<String> = edges.iter().map(|e| e.dst.clone()).collect();
         let dst_list: Vec<String> = dsts.into_iter().collect();
-        let claims: Vec<NoteClaim> = self
-            .rows_in_requests::<NoteClaim>(&declared_claim_reads(&dst_list))
+        let mut held: Vec<HeldClaim> = self
+            .rows_in_requests::<HeldClaim>(&declared_claim_reads(&dst_list))
             .await?
             .into_iter()
             .flatten()
             .collect();
+        held.sort_by(|a, b| a.cid.cmp(&b.cid));
+        let claims: Vec<NoteClaim> = held.into_iter().map(|h| h.claim).collect();
         let mut by_node: HashMap<String, Vec<&NoteClaim>> = HashMap::new();
         for c in &claims {
             by_node
@@ -613,9 +621,10 @@ impl SurrealClient {
     }
 }
 
-const RULE_SQL: &str = "SELECT subject, predicate, value, source_path, valid_from_us FROM claim_row
+const RULE_SQL: &str =
+    "SELECT cid, subject, predicate, value, source_path, valid_from_us FROM claim_row
                     WHERE kind = 'rule' AND superseded_us = NONE
-                    ORDER BY valid_from_us DESC, predicate ASC, source_path ASC;";
+                    ORDER BY valid_from_us DESC, predicate ASC, source_path ASC, cid ASC;";
 
 fn north_star_sql(subject: &str, predicates: &[String], exclude_origins: &[String]) -> String {
     let ask = RegisterAsk {
@@ -625,10 +634,10 @@ fn north_star_sql(subject: &str, predicates: &[String], exclude_origins: &[Strin
         exclude_origins,
     };
     format!(
-        "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
-           FROM claim_row
+        "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+           FROM claim_row WITH INDEX claim_row_slot
           WHERE {} AND kind = 'decision' AND subject = {} AND predicate IN {}
-          ORDER BY predicate ASC, valid_from_us DESC;",
+          ORDER BY predicate ASC, valid_from_us DESC, cid ASC;",
         register_where(&ask),
         text(subject),
         texts(predicates),
@@ -637,10 +646,10 @@ fn north_star_sql(subject: &str, predicates: &[String], exclude_origins: &[Strin
 
 fn stalled_sql(ask: &RegisterAsk<'_>, older_than_days: i64, now: i64) -> String {
     format!(
-        "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+        "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
            FROM claim_row
           WHERE {} AND valid_from_us < {} AND valid_from_us >= {}
-          ORDER BY valid_from_us ASC, source_path ASC, subject ASC, predicate ASC;",
+          ORDER BY valid_from_us ASC, source_path ASC, subject ASC, predicate ASC, cid ASC;",
         register_where(ask),
         now - older_than_days.saturating_mul(DAY_US),
         now - STALE_HORIZON_DAYS * DAY_US,
@@ -648,21 +657,40 @@ fn stalled_sql(ask: &RegisterAsk<'_>, older_than_days: i64, now: i64) -> String 
 }
 
 fn declared_edge_reads(doc_ids: &[String]) -> Vec<String> {
-    vec![format!(
-        "SELECT src, dst FROM edge WHERE kind = 'claims' AND src IN {};",
-        texts(doc_ids)
-    )]
+    doc_ids
+        .chunks(CLAIM_BATCH)
+        .map(|batch| {
+            format!(
+                "SELECT src, dst FROM edge WHERE kind = 'claims' AND src IN {};",
+                texts(batch)
+            )
+        })
+        .collect()
+}
+
+fn slot_candidates(node: &str) -> impl Iterator<Item = (&str, &str)> {
+    node.strip_prefix("claim:").into_iter().flat_map(|rest| {
+        rest.match_indices(':')
+            .map(move |(at, _)| (&rest[..at], &rest[at + 1..]))
+    })
 }
 
 fn declared_claim_reads(dsts: &[String]) -> Vec<String> {
+    let slots: Vec<(&str, &str)> = dsts.iter().flat_map(|d| slot_candidates(d)).collect();
+    if slots.is_empty() {
+        return Vec::new();
+    }
     // `origin != NONE` is pg's inner join on the note the claim was read from
-    vec![format!(
-        "SELECT subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
-           FROM claim_row
-          WHERE superseded_us = NONE AND origin != NONE
-            AND string::concat('claim:', subject, ':', predicate) IN {};",
-        texts(dsts),
-    )]
+    slot_filters(slots)
+        .iter()
+        .map(|slot| {
+            format!(
+                "SELECT cid, subject, predicate, value, kind, confidence, valid_from_us, project ?? '' AS project, source_path
+                   FROM claim_row
+                  WHERE ({slot}) AND superseded_us = NONE AND origin != NONE;"
+            )
+        })
+        .collect()
 }
 
 impl SurrealClient {
@@ -678,8 +706,7 @@ impl SurrealClient {
         let predicates = ["goal".to_owned(), "check".to_owned()];
         let mut reads = vec![
             ("rules", RULE_SQL.to_owned()),
-            ("register", register_select(ask)),
-            ("register", register_count(ask)),
+            ("register", register_matching(ask)),
             ("stalled", stalled_sql(ask, 7, now)),
             (
                 "north star",
