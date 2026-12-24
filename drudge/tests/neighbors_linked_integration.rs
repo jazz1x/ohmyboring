@@ -118,11 +118,9 @@ async fn pg_store() -> (Store, Raw) {
     // Notes of other tests would be a second vector top-1.
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     (store, Raw::Pg(db))
 }
 

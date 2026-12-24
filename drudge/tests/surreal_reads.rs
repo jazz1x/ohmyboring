@@ -462,7 +462,7 @@ async fn chunk_and_claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2r_hits_{}", nanos()));
@@ -652,7 +652,7 @@ async fn a_claim_written_only_into_surreal_is_read_back_without_pg() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2r_only_{}", nanos()));
@@ -724,7 +724,7 @@ async fn stalled_and_north_star_reads_see_a_claim_only_surreal_holds() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     let client = client_at(&format!("z2rb_only_{}", nanos()));
@@ -841,11 +841,9 @@ async fn claim_reads_equal_pg_over_the_same_rows() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rb-{n}");
     let other = format!("z2rb-other-{n}");
@@ -1325,11 +1323,9 @@ async fn claim_reads_past_the_index_batch_equal_pg() {
     let dsn = env("BORING_TEST_DATABASE_URL");
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let db = pg_client().await;
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let n = nanos();
     let project = format!("z2rc-{n}");
     let paths: Vec<String> = (0..33)

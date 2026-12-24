@@ -295,11 +295,9 @@ async fn recurrences_past_a_page_equal_pg() {
     let pg = Store::open(&dsn, DIM).await.expect("open store");
     let (db, conn) = tokio_postgres::connect(&dsn, NoTls).await.expect("connect");
     tokio::spawn(conn);
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let project = "batch-recurrences";
     let now = SystemTime::now();
     let notes: Vec<String> = (0..3).map(path).collect();

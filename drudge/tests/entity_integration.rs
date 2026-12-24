@@ -72,11 +72,9 @@ fn notes() -> Vec<Note> {
 }
 
 async fn seed(pg: &Store, db: &tokio_postgres::Client) {
-    db.batch_execute(
-        "DELETE FROM claim; DELETE FROM edge; DELETE FROM node; DELETE FROM document;",
-    )
-    .await
-    .unwrap();
+    db.batch_execute("TRUNCATE claim, edge, node, document CASCADE;")
+        .await
+        .unwrap();
     let now = SystemTime::now();
     for (name, origin, age, chunks) in notes() {
         let front = FrontMatter {

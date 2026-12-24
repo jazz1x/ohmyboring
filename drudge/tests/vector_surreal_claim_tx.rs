@@ -67,7 +67,7 @@ async fn client(namespace: &str) -> SurrealClient {
             .await
             .expect("connect");
     tokio::spawn(conn);
-    db.batch_execute("DELETE FROM claim; DELETE FROM document;")
+    db.batch_execute("TRUNCATE claim, document CASCADE;")
         .await
         .unwrap();
     client.fill_from(&store).await.expect("fill of an empty pg");
