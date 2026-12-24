@@ -268,8 +268,8 @@ async fn a_symbol_answers_the_same_with_its_source_index_absent_building_or_read
     let plan = client.run(&explained(&relations)).await.unwrap();
     println!("with no source index: {plan:?}");
 
-    let filler = r#"INSERT INTO code_relation array::range(0, 20000).map(|$i| { repository_id: "plans", file_id: "filler", source_symbol_id: "filler", kind: "calls", start_byte: 0, end_byte: 1 });"#;
-    for _ in 0..3 {
+    let filler = r#"INSERT INTO code_relation array::range(0, 5000).map(|$i| { repository_id: "plans", file_id: "filler", source_symbol_id: "filler", kind: "calls", start_byte: 0, end_byte: 1 });"#;
+    for _ in 0..12 {
         client.run(filler).await.unwrap();
     }
     client
