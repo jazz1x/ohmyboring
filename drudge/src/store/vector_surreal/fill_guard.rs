@@ -341,7 +341,7 @@ impl SurrealClient {
         Ok(running > 0)
     }
 
-    /// Passes a filled store, and marks one as filled when pg holds no note to copy.
+    /// Passes a filled store, and fills one nobody has written when pg holds no note.
     ///
     /// # Errors
     /// The store was never filled or a fill did not finish, or a read failed.
@@ -364,13 +364,8 @@ impl SurrealClient {
                     .await
                     .context("look for notes in pgvector")?
                     .get(0);
-                if !has_notes {
-                    return self
-                        .run_retrying(&format!(
-                            "DEFINE TABLE IF NOT EXISTS vector_meta SCHEMALESS; {FILL_DONE}"
-                        ))
-                        .await
-                        .map(drop);
+                if !has_notes && !self.wipe_loss(store).await?.blocks() {
+                    return self.fill_with(store, Wipe::Unwritten).await.map(drop);
                 }
                 "없음"
             }

@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
-- **채운 적 없거나 채우다 만 SurrealDB 위에서는 엔진이 뜨지 않는다 (C-SUR-SAFE4)** — `backend=surreal` 의 `serve`·`sync` 는 `vector_meta:fill` 이 `done` 이 아니면 푸는 명령을 적고 끝난다. pg 에 노트가 하나도 없는 새 설치는 `done` 표시를 남기고 뜬다. SurrealDB 에 닿지 않아도 이제 뜨지 않는다.
+- **채운 적 없거나 채우다 만 SurrealDB 위에서는 엔진이 뜨지 않는다 (C-SUR-SAFE4)** — `backend=surreal` 의 `serve`·`sync` 는 `vector_meta:fill` 이 `done` 이 아니면 푸는 명령을 적고 끝난다. pg 에 노트가 하나도 없고 SurrealDB 에도 쓴 것이 없는 새 설치는 빈 채우기를 스스로 하고 뜬다(전에는 뜨기는 해도 표가 없어 노트 쓰기가 실패했다). SurrealDB 에 닿지 않아도 이제 뜨지 않는다.
 
 - **Surreal 증분 투영이 pg 가 표시하는 「뜻이 가까운」 노트를 빠짐없이 표시한다 (C-SUR-NEARREACH1)** — 바뀐 청크마다 HNSW 가 가장 가까운 약 2,020개만 돌려줘서, 그보다 가까운 청크가 많은 노트는 다음 전체 투영까지 새 노트와 이어지지 않았다. 이제 pg 처럼 모든 노트의 청크를 바뀐 청크 전부와 견준다(색인으로 후보를 고르지 않고, 경계값 동률은 1e-5 여유로 포함). 실크기 사본에서 빠진 노트 161/231·176/1,498 → 0/231·0/1,498·0/4,491. 바뀐 노트가 하나라도 있으면 전체 청크를 한 번 읽어, 작은 증분은 약 10초에서 약 20초로 느려진다.
 
