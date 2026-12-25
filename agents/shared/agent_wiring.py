@@ -785,6 +785,7 @@ _HERMES_ENTRY_SCRIPT_NAMES = (
     "run-weekly-card.sh",
     "run-repair-judge.sh",
     "run-advice-write.sh",
+    "run-curate.sh",
 )
 
 #: Entries with an installer of their own further down. Copying them here as well would run
@@ -1161,6 +1162,9 @@ def _sync_hermes_cron_jobs() -> dict:
     if _ensure_memory_ingest_worker(jobs, tz, now, BORING_HOME):
         changed = True
 
+    if _ensure_script_job(jobs, now, "memory-curate", "run-curate.sh", 20):
+        changed = True
+
     if _retire_codex_memory_ingest_worker(jobs):
         changed = True
 
@@ -1185,10 +1189,20 @@ def _ensure_memory_ingest_worker(
     shared distill queue and drains it through the LangGraph engine itself, so hermes must
     never call a model for it — not even when the script exits non-zero.
     """
-    script = "ingest-worker.py"
-    minutes = _schedule().ingest_tick_minutes
+    return _ensure_script_job(
+        jobs, now, "memory-ingest-worker", "ingest-worker.py", _schedule().ingest_tick_minutes
+    )
+
+
+def _ensure_script_job(
+    jobs: list[dict],
+    now: datetime.datetime,
+    name: str,
+    script: str,
+    minutes: int,
+) -> bool:
     desired_schedule = {"kind": "interval", "minutes": minutes, "display": f"every {minutes}m"}
-    existing = next((j for j in jobs if j.get("name") == "memory-ingest-worker"), None)
+    existing = next((j for j in jobs if j.get("name") == name), None)
     if existing:
         needs_update = (
             existing.get("script") != script
@@ -1216,7 +1230,7 @@ def _ensure_memory_ingest_worker(
     jobs.append(
         {
             "id": secrets.token_hex(8),
-            "name": "memory-ingest-worker",
+            "name": name,
             "prompt": "",
             "skills": [],
             "skill": None,

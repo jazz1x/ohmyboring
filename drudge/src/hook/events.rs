@@ -301,6 +301,29 @@ async fn store_in_engine(env: &Env, row: &J, out: &mut Outcome) -> std::io::Resu
     })
 }
 
+pub(crate) async fn send_to_engine(
+    client: &reqwest::Client,
+    url: &str,
+    (component, event, status): (&str, &str, &str),
+    fields: &[(&str, Value)],
+    wait: Duration,
+) -> Result<(), String> {
+    let row = payload(component, event, status, fields, Utc::now());
+    let reply = client
+        .post(url)
+        .timeout(wait)
+        .header("content-type", "application/json")
+        .body(dumps(&row, false, false))
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if reply.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", reply.status().as_u16()))
+    }
+}
+
 /// `float(os.environ.get("BORING_EVENT_SINK_TIMEOUT") or "0.5")`: text that is not a number is the
 /// `ValueError` Python raises there; a number that cannot be a timeout falls back to 0.5.
 pub(crate) fn sink_timeout(env: &Env) -> Result<f64, String> {

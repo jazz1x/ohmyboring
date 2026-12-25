@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **새 노트마다 붙일 엔티티와 같은 뜻 이름을 기록만 한다 (C-CURATE-RECORD1)** — `drudge curate`(크론 `memory-curate`, 20분)가 로컬 모델로 고른 것을 `event_log` 에 적고 `scripts/curate-report.py` 로 본다. 맞은 비율을 재기 전이라 노트·그래프·카드는 바꾸지 않는다.
+
 - **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
 
 - **SurrealDB 에서 pgvector 로 돌아올 때 SurrealDB 에만 적힌 기록을 되가져오는 `drudge carry-back` 을 더했다 (C-SUR-CARRYBACK1)** — 기본은 종류별로 세기만 하는 미리 보기이고 `--apply` 가 한 트랜잭션으로 쓴다. 판정·사용·건넴·gap·supersedes 간선과 그 노드, 주제 별칭, claim 의 봉인 상태를 옮기고, 이름 합치기가 지운 claim 은 pg 에서도 지운다. pg 가 이미 다시 쓰였으면 거절한다(`--over-pg-writes` 는 다시 쓴 행과, pg 가 다시 읽었거나 없앤 노트에서 나온 claim·파생 간선을 뺀다).

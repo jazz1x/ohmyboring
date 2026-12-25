@@ -154,6 +154,13 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// For each new wiki note, record which established concepts would be attached and which new
+    /// names mean an existing one. Notes, graph and cards are not changed
+    Curate {
+        /// notes to look at in one run
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Add the concepts a model picked (JSONL {source_path, picked:[slug]}) to each note's
     /// frontmatter `concepts:`, recording them under `concepts_proposed:`. The next sync reads the
     /// edges; the graph is not written here
@@ -1055,6 +1062,10 @@ async fn main() -> Result<()> {
             let code = label_judge::run(args, &cfg, &drudge::hook::Env::from_process()).await?;
             std::process::exit(code);
         }
+        Cmd::Curate { limit } => {
+            let env = drudge::hook::Env::from_process();
+            finish(&drudge::curate::run(&env, &cfg, limit).await);
+        }
         Cmd::EntityApply {
             picks,
             vault,
@@ -1415,6 +1426,7 @@ async fn main() -> Result<()> {
         | Cmd::Retention { .. }
         | Cmd::Steward { .. }
         | Cmd::LabelJudge { .. }
+        | Cmd::Curate { .. }
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }

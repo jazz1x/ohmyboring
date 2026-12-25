@@ -19,9 +19,13 @@ pub struct Tick {
 /// Take the tick. `Ok(Err(why))`: another tick holds it, and this one must do nothing. `Err`: the
 /// lock could not be asked for at all, which is not "held" and must not be read as it.
 pub fn acquire(env: &Env) -> Result<Result<Tick, String>, Crash> {
+    acquire_file(env, "ingest-worker.lock")
+}
+
+pub(crate) fn acquire_file(env: &Env, name: &str) -> Result<Result<Tick, String>, Crash> {
     let dir = markers::mark_dir(env);
     std::fs::create_dir_all(&dir).map_err(|e| Crash(format!("OSError: {e}")))?;
-    let path = dir.join("ingest-worker.lock");
+    let path = dir.join(name);
     let file = File::options()
         .create(true)
         .append(true)
