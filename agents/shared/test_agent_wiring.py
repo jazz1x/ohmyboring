@@ -973,6 +973,83 @@ def test_hermes_wiring_check_does_not_ask_the_agent_about_the_plugins():
         assert _check(cfg) == "plugins"
 
 
+def test_hermes_rollback_works_on_commented_and_one_line_lists():
+    ours = "    - boring-card\n    - boring-memory\n"
+    cases = [
+        ("plugins:  # mine\n  enabled:\n    - orca\n", "plugins:  # mine\n  enabled:\n    - orca\n" + ours),
+        ("plugins:\n  enabled:  # mine\n    - orca\n", "plugins:\n  enabled:  # mine\n    - orca\n" + ours),
+        ("plugins:\n  enabled: [orca]\n", "plugins:\n  enabled:\n    - orca\n" + ours),
+        (
+            "plugins:\n  enabled: ['a b', orca]  # mine\n",
+            "plugins:\n  enabled:  # mine\n    - 'a b'\n    - orca\n" + ours,
+        ),
+        ("plugins:\n  enabled: []  # mine\n", "plugins:\n  enabled:  # mine\n" + ours),
+    ]
+    for before, after in cases:
+        with _hermes(before + _HOOKS_BLOCK, forced="plugins") as (cfg, run, _allowlist):
+            run()
+            text = cfg.read_text(encoding="utf-8")
+            assert text.startswith(after), (before, text)
+            assert _HOOKS_BLOCK not in text and _check(cfg) == "plugins", text
+
+
+def test_enable_hermes_plugin_knows_a_quoted_name():
+    for listed in ("    - 'boring-card'\n", '    - "boring-card"  # x\n'):
+        text = "plugins:\n  enabled:\n" + listed
+        assert agent_wiring._enable_hermes_plugin(text, "boring-card") == (text, False)
+
+
+def test_hermes_rollback_says_what_to_fix_on_a_one_line_plugins_mapping():
+    config = "plugins: {enabled: [orca]}\n" + _HOOKS_BLOCK
+    with _hermes(config, forced="plugins") as (cfg, run, _allowlist):
+        try:
+            run()
+        except ValueError as exc:
+            assert "make it an indented block" in str(exc), exc
+        else:
+            raise AssertionError("a one-line plugins mapping cannot be edited")
+        assert cfg.read_text(encoding="utf-8") == config
+
+
+def test_hermes_document_end_marker_falls_back_to_the_plugins():
+    config = _live_config() + "...\n"
+    with _hermes(config) as (cfg, run, allowlist):
+        said = run()
+        assert cfg.read_text(encoding="utf-8") == config
+        assert not allowlist.exists() and "stay on the Python plugins" in said, said
+
+
+def test_hermes_edit_that_would_change_the_meaning_is_not_written():
+    # The name sits on the line under its dash: dropping that line would leave a null item.
+    config = _live_config("    - orca-status\n    -\n      boring-card\n    - boring-memory\n")
+    with _hermes(config) as (cfg, run, allowlist):
+        try:
+            run()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("neither wiring can edit this layout, so the install must fail")
+        assert cfg.read_text(encoding="utf-8") == config
+        assert not allowlist.exists()
+
+
+def test_hermes_hooked_config_that_cannot_be_completed_fails_instead_of_switching_back():
+    config = (
+        _live_config("    - orca-status\n")
+        + _HOOKS_BLOCK.split("  pre_llm_call:")[0]
+        + "  pre_llm_call: [{command: /opt/data/theirs.sh}]\n"
+    )
+    with _hermes(config) as (cfg, run, allowlist):
+        try:
+            run()
+        except ValueError as exc:
+            assert "pre_llm_call" in str(exc), exc
+        else:
+            raise AssertionError("a half-wired config the installer cannot complete must fail")
+        assert cfg.read_text(encoding="utf-8") == config
+        assert not allowlist.exists()
+
+
 def _stub_host_binary(omb):
     binary = omb / "drudge" / "target" / "release" / "drudge"
     binary.parent.mkdir(parents=True)

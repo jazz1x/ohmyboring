@@ -1225,20 +1225,25 @@ def _hermes_config_after(data: dict, target: str) -> dict:
 
 
 def _edit_hermes_config(text: str, target: str) -> str:
+    import yaml
+
     data = _load_hermes_yaml(text)
     if data is None:
         raise ValueError("config.yaml does not parse as YAML")
     new = text
-    if target == "hooks":
-        new = _disable_hermes_plugins(new)
-        # reversed: a new event goes at the top of hooks:, so the file reads card, then memory
-        for event, command, timeout in reversed(HERMES_SHELL_HOOKS):
-            new = _add_hermes_shell_hook(new, event, command, timeout)
-    else:
-        for event, command, _timeout in HERMES_SHELL_HOOKS:
-            new = _remove_hermes_shell_hook(new, event, command)
-        for name in HERMES_PLUGINS:
-            new, _ = _enable_hermes_plugin(new, name)
+    try:
+        if target == "hooks":
+            new = _disable_hermes_plugins(new)
+            # reversed: a new event goes at the top of hooks:, so the file reads card, then memory
+            for event, command, timeout in reversed(HERMES_SHELL_HOOKS):
+                new = _add_hermes_shell_hook(new, event, command, timeout)
+        else:
+            for event, command, _timeout in HERMES_SHELL_HOOKS:
+                new = _remove_hermes_shell_hook(new, event, command)
+            for name in HERMES_PLUGINS:
+                new, _ = _enable_hermes_plugin(new, name)
+    except yaml.YAMLError as exc:  # an edit left text the next step cannot read (a `...` ending)
+        raise ValueError("cannot edit this config.yaml layout; check how the file ends") from exc
     got = _load_hermes_yaml(new)
     if got is None or _comparable_hermes_config(got) != _comparable_hermes_config(
         _hermes_config_after(data, target)
@@ -1383,8 +1388,10 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
     list survives byte-for-byte.
     """
     lines = text.splitlines()
-    plugins_idx = next((i for i, line in enumerate(lines) if line.rstrip() == "plugins:"), None)
+    plugins_idx = next((i for i, line in enumerate(lines) if re.match(r"plugins:\s*(#|$)", line)), None)
     if plugins_idx is None:
+        if any(line.startswith("plugins:") for line in lines):
+            raise ValueError("config.yaml writes plugins: on one line; make it an indented block")
         out = lines + ["plugins:", "  enabled:", f"    - {name}"]
         return "\n".join(out) + "\n", True
     block_end = len(lines)
@@ -1393,14 +1400,28 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
             block_end = j
             break
     enabled_idx = next(
-        (j for j in range(plugins_idx + 1, block_end) if lines[j].strip() in ("enabled:", "enabled: []")),
+        (j for j in range(plugins_idx + 1, block_end) if re.match(r"\s+enabled:\s*($|#|\[)", lines[j])),
         None,
     )
     if enabled_idx is None:
         lines[plugins_idx + 1 : plugins_idx + 1] = ["  enabled:", f"    - {name}"]
         return "\n".join(lines) + "\n", True
-    if lines[enabled_idx].strip() == "enabled: []":
-        lines[enabled_idx] = "  enabled:"
+    head, value = lines[enabled_idx].split("enabled:", 1)
+    value = value.strip()
+    if value.startswith("["):  # a one-line list becomes one name per line, spelled as before
+        import yaml
+
+        try:
+            seq = yaml.compose(value)
+        except yaml.YAMLError as exc:
+            raise ValueError("plugins.enabled is not a list on one line; make it one name per line") from exc
+        if any(item.value == name for item in seq.value):
+            return text, False
+        rest = value[seq.end_mark.index :].strip()
+        lines[enabled_idx : enabled_idx + 1] = [f"{head}enabled:" + (f"  {rest}" if rest else "")] + [
+            f"{head}  - {value[item.start_mark.index : item.end_mark.index]}" for item in seq.value
+        ]
+        block_end += len(seq.value)
     item_indent: int | None = None
     insert_at = enabled_idx + 1
     for j in range(enabled_idx + 1, block_end):
@@ -1413,7 +1434,7 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
         if stripped.startswith("- "):
             if item_indent is None:
                 item_indent = indent
-            item = stripped[2:].split(" #", 1)[0].strip()
+            item = stripped[2:].split(" #", 1)[0].strip().strip("'\"")
             if item == name:
                 return text, False
             insert_at = j + 1

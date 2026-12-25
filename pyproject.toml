@@ -12,6 +12,8 @@ dependencies = [
   "langchain_core>=1.5.3",
   "langchain_ollama>=1.1.0",
   "pydantic>=2.13.4",
+  # agents/shared/agent_wiring.py reads hermes' config.yaml to check its text edits.
+  "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
