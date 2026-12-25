@@ -1048,6 +1048,7 @@ mod tests {
     fn a_blank_search_session_records_no_handover() {
         let mut req = super::SearchReq {
             query: "q".to_owned(),
+            repo: None,
             max_results: 3,
             max_tokens: 100,
             project: None,
@@ -1266,9 +1267,11 @@ pub(crate) struct AskResp {
     pub(crate) injected_claims: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct SearchReq {
     pub(crate) query: String,
+    #[serde(default)]
+    pub(crate) repo: Option<String>,
     #[serde(default = "default_max_results")]
     pub(crate) max_results: usize,
     #[serde(default = "default_max_tokens")]
@@ -1307,6 +1310,13 @@ impl SearchReq {
     /// caller gets today, byte for byte; the hook relies on that until the freeze lifts.
     pub(crate) fn claims(&self) -> u32 {
         self.claims.unwrap_or(0).min(SEARCH_MAX_CLAIMS)
+    }
+
+    pub(crate) fn repo(&self) -> Option<&str> {
+        self.repo
+            .as_deref()
+            .map(search_route::py_strip)
+            .filter(|r| !r.is_empty())
     }
 
     /// The session to record the handover for — trimmed, and blank means "no session", so
@@ -1871,7 +1881,10 @@ pub(crate) const MCP_MAX_TOKENS: usize = 16_384;
 /// not dozens, so a runaway `claims=N` cannot turn a search hit into a register dump.
 pub(crate) const SEARCH_MAX_CLAIMS: u32 = 10;
 
-pub async fn run(store: Option<Store>, llm: Llm, cfg: config::BoringConfig) -> Result<()> {
+pub async fn run(store: Option<Store>, llm: Llm, mut cfg: config::BoringConfig) -> Result<()> {
+    cfg.recall_ranking =
+        config::RecallRanking::parse(config::env_set("BORING_RECALL_RANKING").as_deref())?;
+
     let vault_dir: Option<PathBuf> = config::env_set("BORING_VAULT_DIR").map(PathBuf::from);
 
     let cfg_path = config::discover_path();

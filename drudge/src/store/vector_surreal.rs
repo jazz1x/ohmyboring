@@ -816,11 +816,34 @@ impl SurrealView<'_> {
         project: Option<&str>,
         since_hours: Option<i32>,
     ) -> Result<Vec<Hit>> {
+        self.text_search_matching("@0@", query, k, project, since_hours)
+            .await
+    }
+
+    pub(super) async fn text_search_any_word(
+        &self,
+        query: &str,
+        k: usize,
+        project: Option<&str>,
+        since_hours: Option<i32>,
+    ) -> Result<Vec<Hit>> {
+        self.text_search_matching("@0,OR@", query, k, project, since_hours)
+            .await
+    }
+
+    async fn text_search_matching(
+        &self,
+        matches: &str,
+        query: &str,
+        k: usize,
+        project: Option<&str>,
+        since_hours: Option<i32>,
+    ) -> Result<Vec<Hit>> {
         let terms = text_terms(query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conds = vec![format!("content @0@ {}", text(&terms))];
+        let mut conds = vec![format!("content {matches} {}", text(&terms))];
         if let Some(p) = project {
             conds.push(format!("project = {}", text(p)));
         }

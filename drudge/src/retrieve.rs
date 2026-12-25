@@ -110,12 +110,11 @@ fn fold_feedback(
 /// origin-filtered, but not yet truncated.
 async fn merge_hits(
     store: &Store,
-    vec_hits: Vec<Hit>,
-    txt_hits: Vec<Hit>,
+    lists: Vec<Vec<Hit>>,
     exclude_origins: &[String],
     read: FeedbackRead,
 ) -> Result<Vec<Scored>> {
-    let (mut fused, byid) = fuse_rrf(vec_hits, txt_hits)?;
+    let (mut fused, byid) = fuse_rrf(lists)?;
     let nets = apply_feedback(store, &mut fused, &byid, read).await?;
 
     let mut merged: Vec<Scored> = byid
@@ -130,19 +129,14 @@ async fn merge_hits(
     Ok(merged)
 }
 
-fn fuse_rrf(
-    vec_hits: Vec<Hit>,
-    txt_hits: Vec<Hit>,
-) -> Result<(HashMap<String, f64>, HashMap<String, Hit>)> {
+fn fuse_rrf(lists: Vec<Vec<Hit>>) -> Result<(HashMap<String, f64>, HashMap<String, Hit>)> {
     let mut fused: HashMap<String, f64> = HashMap::new();
     let mut byid: HashMap<String, Hit> = HashMap::new();
-    for (rank, h) in vec_hits.into_iter().enumerate() {
-        *fused.entry(h.id.clone()).or_insert(0.0) += rrf_term(rank + 1)?;
-        byid.entry(h.id.clone()).or_insert(h);
-    }
-    for (rank, h) in txt_hits.into_iter().enumerate() {
-        *fused.entry(h.id.clone()).or_insert(0.0) += rrf_term(rank + 1)?;
-        byid.entry(h.id.clone()).or_insert(h);
+    for list in lists {
+        for (rank, h) in list.into_iter().enumerate() {
+            *fused.entry(h.id.clone()).or_insert(0.0) += rrf_term(rank + 1)?;
+            byid.entry(h.id.clone()).or_insert(h);
+        }
     }
     Ok((fused, byid))
 }
@@ -348,8 +342,7 @@ pub async fn retrieve(
         .await?;
     let merged = merge_hits(
         store,
-        vec_hits,
-        txt_hits,
+        vec![vec_hits, txt_hits],
         exclude_origins,
         FeedbackRead::Lenient,
     )
@@ -386,9 +379,16 @@ pub async fn retrieve_budget(
         project,
         since_hours,
         FeedbackRead::Lenient,
+        Ranking::Current,
     )
     .await
     .map_err(|staged| staged.error)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ranking<'a> {
+    Current,
+    AnyWordAndRepo(&'a str),
 }
 
 #[allow(clippy::too_many_arguments)] // same surface as `retrieve_budget`.
@@ -403,6 +403,7 @@ pub async fn retrieve_budget_staged(
     project: Option<&str>,
     since_hours: Option<i32>,
     read: FeedbackRead,
+    ranking: Ranking<'_>,
 ) -> Result<Vec<Hit>, Staged> {
     if max_results == 0 || max_chars == 0 {
         return Ok(Vec::new());
@@ -413,11 +414,31 @@ pub async fn retrieve_budget_staged(
         .vector_search_filtered(&qe, pool, project, since_hours)
         .await
         .map_err(stage("vector"))?;
-    let txt_hits = store
-        .text_search_filtered(query, pool, project, since_hours)
-        .await
-        .map_err(stage("text"))?;
-    let merged = merge_hits(store, vec_hits, txt_hits, exclude_origins, read)
+    let lists = match ranking {
+        Ranking::Current => {
+            let txt_hits = store
+                .text_search_filtered(query, pool, project, since_hours)
+                .await
+                .map_err(stage("text"))?;
+            vec![vec_hits, txt_hits]
+        }
+        Ranking::AnyWordAndRepo(repo) => {
+            let txt_hits = store
+                .text_search_any_word(query, pool, project, since_hours)
+                .await
+                .map_err(stage("text"))?;
+            let repo_hits = if project.is_none_or(|p| p == repo) {
+                store
+                    .vector_search_filtered(&qe, pool, Some(repo), since_hours)
+                    .await
+                    .map_err(stage("repo_vector"))?
+            } else {
+                Vec::new()
+            };
+            vec![vec_hits, txt_hits, repo_hits]
+        }
+    };
+    let merged = merge_hits(store, lists, exclude_origins, read)
         .await
         .map_err(stage("feedback"))?;
     budget_ranked(merged, max_results, max_chars, |paths| async move {
@@ -578,7 +599,7 @@ mod tests {
         txt_hits: Vec<Hit>,
         nets: &HashMap<String, i64>,
     ) -> Vec<String> {
-        let (mut fused, byid) = fuse_rrf(vec_hits, txt_hits).unwrap();
+        let (mut fused, byid) = fuse_rrf(vec![vec_hits, txt_hits]).unwrap();
         for (path, net) in nets {
             apply_net(&mut fused, &byid, path, *net);
         }
@@ -596,7 +617,7 @@ mod tests {
     #[test]
     fn one_verdict_breaks_the_exact_tie_toward_the_verdict() {
         let fixture = || vec![hit("a#0", "/a.md"), hit("b#0", "/b.md")];
-        let (mut fused, byid) = fuse_rrf(fixture(), Vec::new()).unwrap();
+        let (mut fused, byid) = fuse_rrf(vec![fixture(), Vec::new()]).unwrap();
         let nets = HashMap::from([("/b.md".to_owned(), net_feedback(1, 0))]);
         for (path, net) in &nets {
             apply_net(&mut fused, &byid, path, *net);

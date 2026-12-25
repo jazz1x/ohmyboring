@@ -3344,6 +3344,36 @@ impl Store {
             .collect())
     }
 
+    async fn pg_text_search_any_word(
+        &self,
+        query: &str,
+        k: usize,
+        project: Option<&str>,
+        since_hours: Option<i32>,
+    ) -> Result<Vec<Hit>> {
+        let k_i64 = i64::try_from(k).unwrap_or(i64::MAX);
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT c.id, c.content, c.origin, c.project, c.source_path,
+                        ts_rank(c.tsv, replace(plainto_tsquery('simple', $1)::text, ' & ', ' | ')::tsquery, 1)::float4 AS dist
+                 FROM chunk c
+                 JOIN document d ON d.source_path = c.source_path
+                 WHERE c.tsv @@ replace(plainto_tsquery('simple', $1)::text, ' & ', ' | ')::tsquery
+                   AND ($3::text IS NULL OR c.project = $3)
+                   AND ($4::int IS NULL OR d.updated_at >= now() - make_interval(hours => $4))
+                 ORDER BY dist DESC, c.id
+                 LIMIT $2;",
+                &[&query, &k_i64, &project, &since_hours],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| row_to_hit(r, DistKind::TextRank))
+            .collect())
+    }
+
     async fn count_pg(&self) -> Result<usize> {
         pg_count(&*self.db().await?, "SELECT count(*) FROM chunk;").await
     }

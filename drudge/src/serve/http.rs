@@ -1,6 +1,7 @@
 //! HTTP handlers for the ohmyboring axum API.
 //!
 //! Cross-reference: design decision D3 (write door gated / read door open).
+use std::sync::Arc;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -9,6 +10,8 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::serve::owner;
 use crate::serve::search_route;
@@ -19,8 +22,10 @@ use crate::audit;
 use crate::graph;
 use std::path::PathBuf;
 
+use crate::config::RecallRanking;
+use crate::llm::Llm;
 use crate::pg_detail::{Staged, stage};
-use crate::retrieve;
+use crate::retrieve::{self, Ranking};
 use crate::serve::{
     AppError, AppState, AskReq, AskResp, CompactResp, EventIngestResp, EventLogEntry, EventLogReq,
     EventLogResp, GraphReq, GraphResp, HealthResp, MCP_MAX_RESULTS, MCP_MAX_TOKENS, ProjectsResp,
@@ -29,7 +34,7 @@ use crate::serve::{
     RecurrencesResp, RelatedNote, SearchHit, StalledReq, SyncResp, SyncState, count_wiki_notes,
     recurrences_days, recurrences_limit, register_limit, spawn_query_log, vector_disabled,
 };
-use crate::store::{EventLogFilter, LoggedHit, Store};
+use crate::store::{EventLogFilter, Hit, LoggedHit, Store};
 use crate::vector::VectorIndex;
 use std::collections::HashSet;
 
@@ -39,6 +44,8 @@ const EVENT_INGEST_MAX_BATCH: usize = 100;
 const RELATED_SNIPPET_CHARS: usize = 1200;
 /// /search is 2: score-1 related were used 1/1,300 (C-RELATED0, 10-27). The briefing keeps 1 for its old reason.
 const SEARCH_RELATED_MIN_SHARED: i64 = 2;
+const EVENT_QUERY_CHARS: usize = 200;
+static RECORD_SLOT: Semaphore = Semaphore::const_new(1);
 
 pub(crate) async fn health(State(state): State<AppState>) -> Json<HealthResp> {
     // Non-blocking: try_lock reveals whether a sync is mid-flight without ever waiting on it. The
@@ -459,53 +466,180 @@ async fn search_hits(
     store: &Store,
     s: &AppState,
     req: &crate::serve::SearchReq,
+    ranking: Ranking<'_>,
+    ranked: &mut Option<Ranked>,
 ) -> Result<Vec<SearchHit>, String> {
-    search_hits_inner(store, s, req)
+    let failed = |staged| store.door_staged(&staged);
+    let (hits, list) = rank_hits(store, &s.llm, req, ranking)
         .await
-        .map_err(|staged| store.door_staged(&staged))
+        .map_err(failed)?;
+    *ranked = Some(list);
+    enrich_hits(store, s, req, hits).await.map_err(failed)
 }
 
-async fn search_hits_inner(
+struct Ranked {
+    paths: Vec<String>,
+    ms: u128,
+}
+
+async fn rank_hits(
     store: &Store,
-    s: &AppState,
+    llm: &Llm,
     req: &crate::serve::SearchReq,
-) -> Result<Vec<SearchHit>, Staged> {
-    let max_results = req.max_results.clamp(1, MCP_MAX_RESULTS);
+    ranking: Ranking<'_>,
+) -> Result<(Vec<Hit>, Ranked), Staged> {
     let max_tokens = req.max_tokens.clamp(1, MCP_MAX_TOKENS);
     let max_chars = max_tokens.saturating_mul(4);
+    let started = Instant::now();
     // vector-first: /search is the external accuracy contract (eval gate).
-    let mut mapped: Vec<SearchHit> = retrieve::retrieve_budget_staged(
+    let hits = retrieve::retrieve_budget_staged(
         store,
-        &s.llm,
+        llm,
         &req.query,
-        max_results,
+        req.max_results.clamp(1, MCP_MAX_RESULTS),
         max_chars,
         &[],
         req.project.as_deref(),
         req.since_hours,
         // /search is the one caller that fails (502 `feedback: …`) when the verdict-count read fails.
         retrieve::FeedbackRead::Strict,
+        ranking,
     )
-    .await?
-    .into_iter()
-    .map(|h| SearchHit {
-        id: h.id,
-        origin: h.origin,
-        project: h.project,
-        source_path: h.source_path,
-        snippet: h.content,
-        dist: Some(h.dist),
-        dist_kind: Some(h.dist_kind),
-        related: Vec::new(),
-        superseded_by: Vec::new(),
-        used_count: 0,
-        contested_count: 0,
-        said_by_owner: 0,
-        claims: Vec::new(),
-        claims_total: None,
-        over_ceiling: false,
-    })
-    .collect();
+    .await?;
+    let ranked = Ranked {
+        paths: hits.iter().map(|h| h.source_path.clone()).collect(),
+        ms: started.elapsed().as_millis(),
+    };
+    Ok((hits, ranked))
+}
+
+struct Comparison {
+    mode: RecallRanking,
+    repo: String,
+    candidate_served: bool,
+}
+
+impl Comparison {
+    fn of(mode: RecallRanking, req: &crate::serve::SearchReq) -> Option<Self> {
+        let repo = req.repo()?.to_owned();
+        let candidate_served = match mode {
+            RecallRanking::Record => false,
+            RecallRanking::Split => Sha256::digest(req.query.as_bytes())[0].is_multiple_of(2),
+            RecallRanking::On => true,
+        };
+        Some(Self {
+            mode,
+            repo,
+            candidate_served,
+        })
+    }
+
+    fn served_ranking(&self) -> Ranking<'_> {
+        if self.candidate_served {
+            Ranking::AnyWordAndRepo(&self.repo)
+        } else {
+            Ranking::Current
+        }
+    }
+
+    fn other_ranking(&self) -> Ranking<'_> {
+        if self.candidate_served {
+            Ranking::Current
+        } else {
+            Ranking::AnyWordAndRepo(&self.repo)
+        }
+    }
+
+    fn event(&self, store: &Store, req: &crate::serve::SearchReq, event: &str) -> Value {
+        let query = crate::redact::build_secret_re().map_or_else(
+            |e| format!("redaction unavailable: {e:#}"),
+            |re| crate::redact::redact(re, &req.query),
+        );
+        json!({
+            "component": "recall-ranking",
+            "event": event,
+            "status": if event == "failed" { "error" } else { "ok" },
+            "mode": self.mode.as_str(),
+            "served": if self.candidate_served { "candidate" } else { "now" },
+            "backend": if store.surreal_client().is_some() { "surreal" } else { "pgvector" },
+            "repo": self.repo,
+            "max_results": req.max_results.clamp(1, MCP_MAX_RESULTS),
+            "query": query.chars().take(EVENT_QUERY_CHARS).collect::<String>(),
+        })
+    }
+}
+
+async fn record_comparison(
+    store: Arc<Store>,
+    llm: Arc<Llm>,
+    req: crate::serve::SearchReq,
+    comparison: Comparison,
+    served: Ranked,
+    slot: Option<SemaphorePermit<'static>>,
+) {
+    let ranked = rank_hits(&store, &llm, &req, comparison.other_ranking()).await;
+    drop(slot);
+    let event = match ranked {
+        Ok((_, other)) => {
+            let (now, candidate) = if comparison.candidate_served {
+                (other, served)
+            } else {
+                (served, other)
+            };
+            let mut event = comparison.event(&store, &req, "compared");
+            event["now"] = json!(now.paths);
+            event["candidate"] = json!(candidate.paths);
+            event["candidate_ms"] = json!(candidate.ms);
+            event
+        }
+        Err(staged) => {
+            let mut event = comparison.event(&store, &req, "failed");
+            event["error"] = json!(store.door_staged(&staged));
+            let served_key = if comparison.candidate_served {
+                "candidate"
+            } else {
+                "now"
+            };
+            event[served_key] = json!(served.paths);
+            event
+        }
+    };
+    log_comparison(&store, &event).await;
+}
+
+async fn log_comparison(store: &Store, event: &Value) {
+    if let Err(e) = store.log_event(event).await {
+        eprintln!("[recall-ranking] {e:#}");
+    }
+}
+
+async fn enrich_hits(
+    store: &Store,
+    s: &AppState,
+    req: &crate::serve::SearchReq,
+    hits: Vec<Hit>,
+) -> Result<Vec<SearchHit>, Staged> {
+    let max_results = req.max_results.clamp(1, MCP_MAX_RESULTS);
+    let mut mapped: Vec<SearchHit> = hits
+        .into_iter()
+        .map(|h| SearchHit {
+            id: h.id,
+            origin: h.origin,
+            project: h.project,
+            source_path: h.source_path,
+            snippet: h.content,
+            dist: Some(h.dist),
+            dist_kind: Some(h.dist_kind),
+            related: Vec::new(),
+            superseded_by: Vec::new(),
+            used_count: 0,
+            contested_count: 0,
+            said_by_owner: 0,
+            claims: Vec::new(),
+            claims_total: None,
+            over_ceiling: false,
+        })
+        .collect();
     // Graph-backed enrichments beside every hit — one grouped query each (consumption counts,
     // and the opt-in claims handover). `claims=0` is the §5-R6 frozen shape: no query runs.
     attach_consumption(store, &mut mapped).await?;
@@ -567,7 +701,7 @@ impl StoreUnreachable {
 pub(crate) async fn handle_search(State(s): State<AppState>, body: axum::body::Bytes) -> Response {
     match search_route::parse_search_body(&body) {
         Err(message) => search_route::error_response(StatusCode::BAD_REQUEST, &message),
-        Ok(req) => match s.store.as_deref() {
+        Ok(req) => match s.store.as_ref() {
             None => search_route::error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "store not configured",
@@ -577,11 +711,16 @@ pub(crate) async fn handle_search(State(s): State<AppState>, body: axum::body::B
     }
 }
 
-async fn run_search(s: &AppState, store: &Store, req: &crate::serve::SearchReq) -> Response {
+async fn run_search(s: &AppState, store: &Arc<Store>, req: &crate::serve::SearchReq) -> Response {
     let started = Instant::now();
+    let comparison = Comparison::of(s.cfg.recall_ranking, req);
+    let ranking = comparison
+        .as_ref()
+        .map_or(Ranking::Current, Comparison::served_ranking);
+    let mut ranked = None;
     let outcome = search_route::search_flow(
         req.session_id(),
-        search_hits(store, s, req),
+        search_hits(store, s, req, ranking, &mut ranked),
         // Opt-in handover: everything /search just showed is recorded as handed to the session —
         // the write side of the feedback door. A failure fails the request (the door's 502).
         |session, paths| async move {
@@ -595,6 +734,34 @@ async fn run_search(s: &AppState, store: &Store, req: &crate::serve::SearchReq) 
         |row| write_search_log(store, req, row, started),
     )
     .await;
+    match (comparison, ranked, &outcome) {
+        (Some(comparison), Some(served), Ok(_)) => {
+            let slot = (comparison.mode == RecallRanking::Record)
+                .then(|| RECORD_SLOT.try_acquire())
+                .transpose();
+            if let Ok(slot) = slot {
+                tokio::spawn(record_comparison(
+                    Arc::clone(store),
+                    Arc::clone(&s.llm),
+                    req.clone(),
+                    comparison,
+                    served,
+                    slot,
+                ));
+            } else {
+                let event = comparison.event(store, req, "skipped");
+                let store = Arc::clone(store);
+                tokio::spawn(async move { log_comparison(&store, &event).await });
+            }
+        }
+        (Some(comparison), None, Err(failure)) if comparison.candidate_served => {
+            let mut event = comparison.event(store, req, "failed");
+            event["error"] = json!(failure.message());
+            let store = Arc::clone(store);
+            tokio::spawn(async move { log_comparison(&store, &event).await });
+        }
+        _ => {}
+    }
     match outcome {
         Ok(mut hits) => {
             if let Some(max_dist) = req.max_dist {

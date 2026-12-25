@@ -110,7 +110,7 @@ fn retriever_body(prompt: &str, k: &Knobs) -> Result<J, String> {
             ));
         }
     }
-    let J::Obj(pairs) = search_body(prompt, k) else {
+    let J::Obj(pairs) = search_body(prompt, k, None) else {
         return Err("search body is not an object".to_owned());
     };
     Ok(J::Obj(
