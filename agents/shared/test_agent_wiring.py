@@ -274,6 +274,7 @@ def test_wire_hermes_adds_hint_and_weekly():
         (scripts / "run-weekly-card.sh").write_text("# stub", encoding="utf-8")
         (scripts / "run-repair-judge.sh").write_text("# stub", encoding="utf-8")
         (scripts / "run-advice-write.sh").write_text("# stub", encoding="utf-8")
+        (scripts / "run-curate.sh").write_text("# stub", encoding="utf-8")
         card_plugin = scripts / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -454,6 +455,7 @@ def test_wire_hermes_missing_slack_briefing_has_no_side_effects():
         (source_dir / "run-weekly-card.sh").write_text("# stub\n", encoding="utf-8")
         (source_dir / "run-repair-judge.sh").write_text("# stub\n", encoding="utf-8")
         (source_dir / "run-advice-write.sh").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-curate.sh").write_text("# stub\n", encoding="utf-8")
         card_plugin = source_dir / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -717,9 +719,9 @@ def test_sync_hermes_cron_jobs_adds_managed_job():
             result = agent_wiring._sync_hermes_cron_jobs()
         assert result["changed"] is True
         saved = mock_save.call_args[0][1]
-        # weekly-briefing (managed from config) + morning-briefing (preserved) + memory-ingest-worker.
-        # No codex job: the host worker (launchd/crontab) owns that schedule — see below.
-        assert len(saved["jobs"]) == 3
+        # weekly-briefing (managed from config) + morning-briefing (preserved) + memory-ingest-worker
+        # + memory-curate. No codex job: the host worker (launchd/crontab) owns that schedule — see below.
+        assert len(saved["jobs"]) == 4
         weekly = next(j for j in saved["jobs"] if j["name"] == "weekly-briefing")
         assert weekly["script"] == "weekly-briefing.py"
         assert weekly["enabled"] is True
@@ -938,6 +940,39 @@ def test_ingest_worker_skips_session_inside_stability_window():
             assert worker._eligible(str(settled)) is True
     finally:
         worker.markers.set_mark_dir(original_mark_dir)
+
+
+def test_sync_hermes_cron_jobs_keeps_the_curate_job_on_its_script():
+    existing = {
+        "jobs": [
+            {
+                "name": "memory-curate",
+                "script": "somewhere-else.sh",
+                "schedule": {"kind": "interval", "minutes": 5, "display": "every 5m"},
+                "enabled": False,
+                "skill": "x",
+                "skills": ["x"],
+                "no_agent": False,
+            }
+        ]
+    }
+    with (
+        tempfile.TemporaryDirectory() as d,
+        mock.patch.object(agent_wiring.boring_config, "hermes_cron_jobs", return_value={}),
+        mock.patch.object(agent_wiring, "_load_json", return_value=existing),
+        mock.patch.object(agent_wiring, "_save_json") as mock_save,
+    ):
+        jobs_path = Path(d) / "jobs.json"
+        with mock.patch.object(Path, "expanduser", return_value=jobs_path):
+            agent_wiring._sync_hermes_cron_jobs()
+        saved = mock_save.call_args[0][1]
+        [job] = [j for j in saved["jobs"] if j["name"] == "memory-curate"]
+        assert job["script"] == "run-curate.sh"
+        assert job["schedule"] == {"kind": "interval", "minutes": 20, "display": "every 20m"}
+        assert job["enabled"] is True
+        assert job["no_agent"] is True
+        assert job["skills"] == []
+    assert "run-curate.sh" in agent_wiring._HERMES_ENTRY_SCRIPT_NAMES
 
 
 def test_sync_hermes_cron_jobs_repairs_blocked_absolute_worker_path():

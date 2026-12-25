@@ -13,6 +13,7 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 | `run-repair-judge.sh` | not in the default jobs | Runs the name-merge judge through `drudge card run repair-judge`. |
 | `run-advice-write.sh` | not in the default jobs | Pre-writes the morning card's advice through `drudge card run advice-write`; it has to run before the card. |
 | `ingest-worker.py` | `memory-ingest-worker` job (not config-driven) | Enqueues eligible Claude Code / Codex sessions into the shared distill queue and distills up to QUEUE_PER_TICK (default 3) per tick through the LangGraph distill engine. |
+| `run-curate.sh` | `memory-curate` job (every 20m, not config-driven) | `drudge curate`: for each new wiki note records in `event_log` which established concepts it would attach and which new names mean an existing one; changes nothing. Read with `python3 scripts/curate-report.py`. |
 | `codex-collect-sessions.py` | `codex-memory-ingest-worker` job (not config-driven) | Hermes-safe wrapper that runs the repo collector, pops one eligible Codex session per tick, harvests stable rollout transcripts, skips true subagents, and stores it through the same remember path. |
 
 ## Config-driven cron
@@ -37,7 +38,7 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 - Defaults when `boring.json` has no `hermes_cron_jobs` entry (`src/ohmyboring/config.py` `DEFAULT_HERMES_CRON_JOBS`): `morning-card` and `weekly-card` are enabled and run the card scripts (the launchd job is gone); `weekly-briefing` is `enabled: false` because the weekly card posts itself. Do not enable it next to `weekly-card`, or Monday gets two briefings.
 - The `run-*.sh` entries are what hermes runs; the `run-*.py` files beside them are the old Python path, kept only to roll back. The installer no longer copies them or `card_runner.py`, so rolling back means putting the `.py` names back in `_HERMES_ENTRY_SCRIPT_NAMES` (agents/shared/agent_wiring.py), reinstalling, and pointing the job's `script` at the `.py`.
 - `drudge card run` (and `card_runner.py` before it) holds the per-card lock and the timeout (`DOOR_RUN_CARD_TIMEOUT`), reads `SLACK_BOT_TOKEN` from `$HERMES_HOME/.env` and hands it only to the card process, and finds the card scripts under `$BORING_CARD_ROOT` (default: the repo this file sits in).
-- `memory-ingest-worker` and `codex-memory-ingest-worker` are managed infrastructure jobs, not `hermes_cron_jobs` entries. `make doctor` reports their health and Codex queue status.
+- `memory-ingest-worker`, `memory-curate` and `codex-memory-ingest-worker` are managed infrastructure jobs, not `hermes_cron_jobs` entries. `make doctor` reports their health and Codex queue status.
 - Ingest worker events carry `workflow=memory_ingest`, `workflow_node`, and
   `workflow_outcome` fields that mirror the Rust workflow graph contract.
 

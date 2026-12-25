@@ -22,6 +22,7 @@ pub mod concept_name;
 pub mod concept_similar;
 pub mod concept_variants;
 pub mod config;
+pub mod curate;
 pub mod distill;
 pub mod doctor_probe;
 pub mod entity;
