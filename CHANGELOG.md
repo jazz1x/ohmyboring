@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **세션을 모으고 노트로 만드는 자리를 `drudge` 가 맡는다 (C-PORT-CUTOVER1)** — 크론 `memory-ingest-worker` 가 `run-ingest-worker.sh`(`drudge distill worker`)를, Codex 호스트 수집기와 `make collect`·`make distill-now` 가 `drudge collect` 를 부른다. 호스트에 바이너리가 없거나 옛것이면 전처럼 Python 수집기를 쓴다. 바꾸는 때는 `agent_wiring --install` 을 돌릴 때다.
+
 - **`drudge distill` 이 진짜 모델에게서 노트를 받는다 (C-DISTILL-SCHEMA1)** — 답의 스키마를 키 이름순으로 보내, 모델이 `title` 과 `body` 를 빼고 답했다(진짜 세션 8개 중 8개 실패). 이제 Python 과 같은 차례로 보내고, 시험이 모델에 보내는 글을 바이트까지 견준다. 운영은 아직 Python 이 노트를 만들어 영향이 없었다.
 
 - **새 노트마다 붙일 엔티티와 같은 뜻 이름을 기록만 한다 (C-CURATE-RECORD1)** — `drudge curate`(크론 `memory-curate`, 20분)가 로컬 모델로 고른 것을 `event_log` 에 적고 `scripts/curate-report.py` 로 본다. 맞은 비율을 재기 전이라 노트·그래프·카드는 바꾸지 않는다.
