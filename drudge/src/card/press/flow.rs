@@ -1988,6 +1988,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use crate::card::press::tidy::AFTER_OPEN;
+    use crate::lock_file::BETWEEN;
 
     fn line(key: &str) -> String {
         format!("{{\"{key}\": [{{\"type\": \"divider\"}}]}}\n")
@@ -2018,6 +2019,30 @@ mod tests {
 
     fn no_hook() {
         AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_claim_whose_name_goes_while_it_is_taken_is_tried_again_and_then_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        // how many takes lose the name between the two opens
+        let take = |losses: u32| {
+            let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = opens.clone();
+            BETWEEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                    seen.set(seen.get() + 1);
+                    if seen.get() <= losses {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }));
+            });
+            let taken = Claim::take(tmp.path(), "press-1-1");
+            BETWEEN.with(|h| *h.borrow_mut() = None);
+            (taken, opens.get())
+        };
+        assert!(matches!(take(3), (Ok(Taken::Fresh(_)), 4)));
+        // never an error: an error is what draws the failed mark on the row
+        assert!(matches!(take(u32::MAX), (Ok(Taken::Busy), 4)));
     }
 
     #[test]

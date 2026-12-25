@@ -19,6 +19,7 @@ use crate::hook::pyfmt::{
     J, collapse, dumps_compact, head_chars, path_str, rstrip, splitlines, strip, utf8_error_text,
 };
 use crate::hook::{Crash, Env, Outcome};
+use crate::lock_file::open_after_making;
 use crate::verdict_window::py_repr;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -352,11 +353,7 @@ pub fn execute(
         )));
     }
     let lock_path = cfg.lock_dir.join(format!("{name}.lock"));
-    let handle: File = match OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&lock_path)
-    {
+    let handle: File = match open_after_making(&lock_path, OpenOptions::new().append(true)) {
         Ok(handle) => handle,
         Err(e) => {
             return Ok(failed(format!(

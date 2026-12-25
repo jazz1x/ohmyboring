@@ -8,13 +8,30 @@ use std::path::Path;
 /// create. The handle that comes back is the one to lock.
 // On a Docker Desktop bind mount, no other process sees a flock on the descriptor that made the file.
 pub(crate) fn open_after_making(path: &Path, how: &OpenOptions) -> io::Result<File> {
-    open_in_two_steps(path, how, || {})
+    make_then_open(path, how).and_then(|opened| opened)
 }
 
-fn open_in_two_steps(path: &Path, how: &OpenOptions, between: impl FnOnce()) -> io::Result<File> {
+/// [`open_after_making`] with its two steps told apart: the outer error is the file not being
+/// made, the inner result is what the second open said.
+pub(crate) fn make_then_open(path: &Path, how: &OpenOptions) -> io::Result<io::Result<File>> {
     drop(OpenOptions::new().append(true).create(true).open(path)?);
-    between();
-    how.open(path)
+    #[cfg(test)]
+    BETWEEN.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(path);
+        }
+    });
+    Ok(how.open(path))
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: what happens between the making and the second open (the file goes away).
+    pub(crate) static BETWEEN: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -25,10 +42,13 @@ mod tests {
     #[test]
     fn the_handle_given_is_opened_again_not_the_one_that_made_the_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("a.lock");
-        let gone = open_in_two_steps(&path, OpenOptions::new().append(true), || {
-            let _ = std::fs::remove_file(&path);
+        BETWEEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|p: &Path| {
+                let _ = std::fs::remove_file(p);
+            }));
         });
+        let gone = open_after_making(&tmp.path().join("a.lock"), OpenOptions::new().append(true));
+        BETWEEN.with(|h| *h.borrow_mut() = None);
         assert_eq!(gone.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 

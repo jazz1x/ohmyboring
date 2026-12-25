@@ -17,7 +17,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::lock_file::open_after_making;
+use crate::lock_file::{make_then_open, open_after_making};
 
 /// The press's own folder inside a configured state directory.
 pub const OWN_DIR: &str = "boring-card-press";
@@ -316,7 +316,11 @@ pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
         how
     };
     let file = if create {
-        open_after_making(path, &how(true))?
+        match make_then_open(path, &how(true))? {
+            // renamed or removed between the two opens: a name that moved, like the one below
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Locked::Moved),
+            opened => opened?,
+        }
     } else {
         // a file nobody may write to (read-only) is still locked and read: only appending is lost
         match how(true).open(path) {
@@ -363,6 +367,7 @@ pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String,
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::lock_file::BETWEEN;
 
     const DAY: Duration = Duration::from_hours(24);
 
@@ -426,6 +431,20 @@ mod tests {
         assert_eq!(tidy(tmp.path(), now(), claim_keep(23.0)).removed, 0);
         AFTER_OPEN.with(|h| *h.borrow_mut() = None);
         assert_eq!(std::fs::read_to_string(&claim).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_name_gone_between_the_two_opens_has_moved_and_other_absences_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        BETWEEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|p: &Path| std::fs::remove_file(p).unwrap()));
+        });
+        let gone = lock_path(&tmp.path().join("press-1-1"), true);
+        BETWEEN.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(gone, Ok(Locked::Moved)));
+        // no folder to make it in, and nothing to open without making: still errors
+        assert!(lock_path(&tmp.path().join("no-folder/press-1-1"), true).is_err());
+        assert!(lock_path(&tmp.path().join("press-1-2"), false).is_err());
     }
 
     #[test]
