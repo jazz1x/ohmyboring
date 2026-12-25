@@ -192,6 +192,8 @@ services:
       # door already receive (wiki-2069) — and refuses presses from anyone but the owner.
       BORING_OWNER_TOKEN: ${BORING_OWNER_TOKEN:-}
       SECRETARY_OWNER_ID: ${SECRETARY_OWNER_ID:-}
+      # Where `drudge card press` keeps its files: under the bind mount, so a recreate keeps them.
+      BORING_PRESS_STATE_DIR: /opt/data/card-press
     volumes:
       - ${HOME}/.hermes:/opt/data         # persists config / credentials / session memory (autonomy-augmentation layer)
       - ${HOME}/.claude/projects:/host/.claude/projects:ro  # CC session transcripts (narrowed: ingest-worker.py only globs /host/.claude/projects)

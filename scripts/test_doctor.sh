@@ -151,6 +151,18 @@ if [ "${1:-}" = inspect ]; then
     printf '%s\n' "${DOCTOR_AGENT_MOUNTS:-$HOME/.claude}"
     exit 0
 fi
+# doctor (d5b2) in the hooks state asks the agent whether it can run the hooks (the installer's
+# probe). DOCTOR_AGENT_PROBE is its answer: ready (default), no-patch, or unreachable.
+case "$*" in
+  "exec boring-agent sh -c "*_handle_block_action_event*)
+    if [ "${DOCTOR_AGENT_PROBE:-ready}" = unreachable ]; then
+        echo "Cannot connect to the Docker daemon" >&2
+        exit 1
+    fi
+    echo "${DOCTOR_AGENT_PROBE:-ready}"
+    exit 0
+    ;;
+esac
 echo "fake docker: unmodelled call: $*" >&2
 exit 7
 SH
@@ -186,6 +198,15 @@ case "${1:-}" in
             echo "${4:-}/agents/hermes/$n"
         done
         exit 0
+    fi
+    # (d5b2) the card/memory wiring verdict is the real checker reading the fixture HOME, so a
+    # scene goes red on what config.yaml and the allowlist hold, not on a canned line.
+    # DOCTOR_WIRING_CHECK_DEAD=1 is a checker that dies without a word.
+    if [ "${2:-}" = --check-hermes-wiring ]; then
+        [ "${DOCTOR_WIRING_CHECK_DEAD:-0}" = 1 ] && exit 3
+        py="$ROOT/.venv/bin/python"
+        [ -x "$py" ] || py="$REAL_PY"
+        exec "$py" "$ROOT/agents/shared/agent_wiring.py" --check-hermes-wiring
     fi
     echo "fake python3: unmodelled agent_wiring call: $*" >&2
     exit 7
@@ -1430,6 +1451,86 @@ esac
       exit 1
   fi ) || exit 1
 
+# (d5b2) C-PORT-HOOKS1: the same two jobs as drudge shell hooks. hermes_wiring <case> <plugins on>
+# <hooks: both|card|none> <approved: both|card|none> writes the config and the allowlist.
+hermes_wiring() {
+    cfg="$1/home/.hermes/config.yaml"
+    printf 'plugins:\n  enabled:\n    - orca-status\n' >"$cfg"
+    [ "$2" = on ] && printf '    - boring-card\n    - boring-memory\n' >>"$cfg"
+    [ "$3" = none ] || printf 'hooks:\n  gateway_platform_event:\n    - command: /usr/local/bin/drudge hook hermes-card\n' >>"$cfg"
+    [ "$3" = both ] && printf '  pre_llm_call:\n    - command: /usr/local/bin/drudge hook hermes-memory\n' >>"$cfg"
+    card='{"event":"gateway_platform_event","command":"/usr/local/bin/drudge hook hermes-card"}'
+    memory='{"event":"pre_llm_call","command":"/usr/local/bin/drudge hook hermes-memory"}'
+    case "$4" in
+        both) printf '{"approvals":[%s,%s]}\n' "$card" "$memory" >"$1/home/.hermes/shell-hooks-allowlist.json" ;;
+        card) printf '{"approvals":[%s]}\n' "$card" >"$1/home/.hermes/shell-hooks-allowlist.json" ;;
+    esac
+}
+# wiring_scene <name> <pass|fail> <line that must appear> — the case is $TMP/<name>.
+wiring_scene() {
+    if run_strict "$TMP/$1" "$TMP/$1.out"; then got=pass; else got=fail; fi
+    if [ "$got" != "$2" ] || ! grep -qF "$3" "$TMP/$1.out"; then
+        cat "$TMP/$1.out"
+        echo "FAIL: $1 — wanted strict $2 with '$3', got $got" >&2
+        exit 1
+    fi
+    echo "ok - $1: $3"
+}
+
+# Control: hooks wired and approved, plugins off. The stale plugin copy does not matter then.
+( DOCTOR_CARD_PLUGIN_STATE=drift make_case "$TMP/wiring-hooks" yes
+  hermes_wiring "$TMP/wiring-hooks" off both both
+  wiring_scene wiring-hooks pass "✓ hermes card and memory run as drudge shell hooks"
+  if grep -q "plugin matches the checkout\|hermes/plugins/boring" "$TMP/wiring-hooks.out"; then
+      cat "$TMP/wiring-hooks.out"
+      echo "FAIL: in the hooks state the plugin copies are not judged" >&2
+      exit 1
+  fi ) || exit 1
+
+# Control: a config that is still on the plugins gets the drift check as before.
+( make_case "$TMP/wiring-plugins" yes
+  hermes_wiring "$TMP/wiring-plugins" on none none
+  wiring_scene wiring-plugins pass "✓ hermes boring-card plugin matches the checkout" ) || exit 1
+
+# The wiring is right but the agent cannot run it (an image without the patch), or cannot be asked.
+( make_case "$TMP/wiring-no-patch" yes
+  hermes_wiring "$TMP/wiring-no-patch" off both both
+  export DOCTOR_AGENT_PROBE=no-patch
+  wiring_scene wiring-no-patch fail "✗ hermes card/memory wiring — boring-agent has no block_action patch" ) || exit 1
+
+( make_case "$TMP/wiring-unreachable" yes
+  hermes_wiring "$TMP/wiring-unreachable" off both both
+  export DOCTOR_AGENT_PROBE=unreachable
+  wiring_scene wiring-unreachable fail "✗ cannot measure the hermes card/memory wiring — unmeasured cannot ask boring-agent"
+  event_row "$TMP/wiring-unreachable" failed | grep -qF '"failed_wiring": 1' || {
+      echo "FAIL: wiring-unreachable — the doctor event does not carry failed_wiring=1" >&2
+      exit 1
+  } ) || exit 1
+
+( make_case "$TMP/wiring-double" yes
+  hermes_wiring "$TMP/wiring-double" on both both
+  wiring_scene wiring-double fail "✗ hermes card/memory wiring — handled twice" ) || exit 1
+
+( make_case "$TMP/wiring-unapproved" yes
+  hermes_wiring "$TMP/wiring-unapproved" off both card
+  wiring_scene wiring-unapproved fail "✗ hermes card/memory wiring — not approved" ) || exit 1
+
+( make_case "$TMP/wiring-one-hook" yes
+  hermes_wiring "$TMP/wiring-one-hook" off card both
+  wiring_scene wiring-one-hook fail "✗ hermes card/memory wiring — hooks: must hold each" ) || exit 1
+
+( make_case "$TMP/wiring-neither" yes
+  hermes_wiring "$TMP/wiring-neither" off none none
+  wiring_scene wiring-neither fail "✗ hermes card/memory wiring — no shell hooks" ) || exit 1
+
+( make_case "$TMP/wiring-unreadable" yes
+  printf 'plugins: [\n' >"$TMP/wiring-unreadable/home/.hermes/config.yaml"
+  wiring_scene wiring-unreadable fail "✗ cannot measure the hermes card/memory wiring — unmeasured" ) || exit 1
+
+( make_case "$TMP/wiring-dead-check" yes
+  export DOCTOR_WIRING_CHECK_DEAD=1
+  wiring_scene wiring-dead-check fail "✗ cannot measure the hermes card/memory wiring — the check printed nothing" ) || exit 1
+
 # (d5c) One prompt recorded twice means the recall hook fired twice. The uptake rate cannot see
 # it — both halves of the fraction double — so the ledger is the only place it shows, and it
 # quietly halves the evidence behind a pre-registered sample floor (docs/PRD.md §2).
@@ -2136,8 +2237,9 @@ d7_red "(d7c) hooks: settings.json unreadable is no reading" "$TMP/h-unreadable"
 # The (a1b) sentinel runs through the registered hook command in a sandbox, not through doctor's
 # own `uv run`; with the SessionEnd hook registered as `drudge hook distill` it is a POSIX-sh
 # script and no Python at all, and the Codex status is `drudge collect codex --status`, so the list
-# holds one line.
+# holds the two questions put to the installer: its script list and (d5b2)'s wiring verdict.
 cat >"$TMP/remaining_python.txt" <<'LIST'
+agent_wiring.py --check-hermes-wiring
 agent_wiring.py --list-hermes-scripts
 LIST
 # The scene needs every moved snippet to run: a hermes home with an enabled morning-card job and
@@ -2190,7 +2292,7 @@ if ! diff "$TMP/remaining_python.txt" "$TMP/rp.calls.sorted"; then
     echo "FAIL: strict doctor's uv/python calls differ from the contract's remaining_python (diff above: < expected, > ran)" >&2
     exit 1
 fi
-echo "ok - strict doctor runs exactly the 1 remaining python call, with every snippet executed"
+echo "ok - strict doctor runs exactly the 2 remaining python calls, with every snippet executed"
 
 # Violation: each call moved this slice (and one from the last) put back to Python must show up in
 # that list, so the assertion can go red for every one of them.
