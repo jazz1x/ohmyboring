@@ -8,7 +8,7 @@
 //!
 //! The key is never printed: [`Settings`] hides it from `Debug` and no message here carries a header.
 
-use crate::hook::pyfmt::{py_type_name, strip};
+use crate::hook::pyfmt::{J, dumps_compact, py_type_name, strip};
 use crate::hook::{Crash, Env, Outcome};
 use crate::verdict_window::py_repr;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// What the live container's SDK (0.125.0) sends; the lock file's newer SDK sends a later date.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const SYSTEM_PROMPT: &str = "You emit only compact, valid JSON. No prose outside JSON.";
-const MAX_TOKENS: u64 = 16000;
+const MAX_TOKENS: i64 = 16000;
 const ANTHROPIC_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const ANTHROPIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENAI_TIMEOUT: Duration = Duration::from_secs(120);
@@ -158,35 +158,40 @@ impl Usage {
 }
 
 /// The reply schema the anthropic path asks for (`DISTILL_SCHEMA`): a superset of what the callers
-/// read; no top-level `required`, because the polish and skip answers carry a subset.
-fn distill_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "skip": {"type": "boolean"},
-            "title": {"type": "string"},
-            "body": {"type": "string"},
-            "tags": {"type": "array", "items": {"type": "string"}},
-            "tools": {"type": "array", "items": {"type": "string"}},
-            "concepts": {"type": "array", "items": {"type": "string"}},
-            "claims": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "subject": {"type": "string"},
-                        "predicate": {"type": "string"},
-                        "value": {"type": "string"},
-                        "kind": {"type": "string"},
-                        "confidence": {"type": "string"},
-                    },
-                    "required": ["subject", "predicate", "value", "kind", "confidence"],
-                    "additionalProperties": false,
-                },
-            },
-        },
-        "additionalProperties": false,
-    })
+/// read; no top-level `required`, because the polish and skip answers carry a subset. The model fills
+/// the properties in the order they stand here: asked with the keys sorted, it left out the title and body.
+fn distill_schema() -> J {
+    let typed = |name: &str| J::obj([("type", J::str(name))]);
+    let texts = || J::obj([("type", J::str("array")), ("items", typed("string"))]);
+    let claim_fields = ["subject", "predicate", "value", "kind", "confidence"];
+    let claim = J::obj([
+        ("type", J::str("object")),
+        (
+            "properties",
+            J::obj(claim_fields.map(|f| (f, typed("string")))),
+        ),
+        ("required", J::Arr(claim_fields.map(J::str).to_vec())),
+        ("additionalProperties", J::Bool(false)),
+    ]);
+    J::obj([
+        ("type", J::str("object")),
+        (
+            "properties",
+            J::obj([
+                ("skip", typed("boolean")),
+                ("title", typed("string")),
+                ("body", typed("string")),
+                ("tags", texts()),
+                ("tools", texts()),
+                ("concepts", texts()),
+                (
+                    "claims",
+                    J::obj([("type", J::str("array")), ("items", claim)]),
+                ),
+            ]),
+        ),
+        ("additionalProperties", J::Bool(false)),
+    ])
 }
 
 /// `extract_json`: the first `{`-led JSON value of a reply that may be fenced or trailed by prose.
@@ -319,16 +324,24 @@ impl Model {
             self.settings.explicit_base_url.as_str()
         };
         let url = format!("{}/v1/messages", base.trim_end_matches('/'));
-        let body = json!({
-            "model": self.settings.model,
-            "max_tokens": MAX_TOKENS,
-            "system": SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": prompt}],
-            "output_config": {
-                "format": {"type": "json_schema", "schema": distill_schema()},
-                "effort": "low",
-            },
-        });
+        let question = J::obj([("role", J::str("user")), ("content", J::str(prompt))]);
+        let format = J::obj([
+            ("type", J::str("json_schema")),
+            ("schema", distill_schema()),
+        ]);
+        let body = dumps_compact(
+            &J::obj([
+                ("max_tokens", J::Int(MAX_TOKENS)),
+                ("messages", J::Arr(vec![question])),
+                ("model", J::str(self.settings.model.as_str())),
+                (
+                    "output_config",
+                    J::obj([("format", format), ("effort", J::str("low"))]),
+                ),
+                ("system", J::str(SYSTEM_PROMPT)),
+            ]),
+            false,
+        );
         let (connect, read) = self.limits.anthropic;
         let client = self.client(connect, read)?;
         let key = self.settings.api_key.clone();
@@ -552,7 +565,7 @@ fn should_retry(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
 async fn send_with_retries(
     client: &reqwest::Client,
     url: &str,
-    body: &Value,
+    body: &str,
     decorate: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 ) -> Reply {
     let mut retries_done = 0u32;
@@ -561,7 +574,7 @@ async fn send_with_retries(
             client
                 .post(url)
                 .header("content-type", "application/json")
-                .body(body.to_string()),
+                .body(body.to_owned()),
         );
         let (wait, last) = match request.send().await {
             Err(e) => (None, Reply::Connection(e.to_string())),
@@ -703,7 +716,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let reply = rt.block_on(send_with_retries(&client, &url, &json!({"a": 1}), |r| r));
+        let reply = rt.block_on(send_with_retries(&client, &url, "{\"a\": 1}", |r| r));
         (reply, taken.load(Ordering::SeqCst))
     }
 
