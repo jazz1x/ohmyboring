@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
-- **맥 폴더를 붙인 컨테이너에서 처음 만드는 잠금 파일도 다른 프로세스를 막는다 (C-PRESS-LOCK1)** — 파일을 새로 만든 손잡이에 건 잠금은 다른 프로세스에게 보이지 않았다(20번 중 0번 막힘). 이제 만들고 닫은 뒤 다시 열어 잠근다. 카드 누름의 잠금, `ingest-worker.lock`, `curate.lock`, 사용 기록 장부가 이 길을 쓴다.
+- **맥 폴더를 붙인 컨테이너에서 처음 만드는 잠금 파일도 다른 프로세스를 막는다 (C-PRESS-LOCK1)** — 파일을 새로 만든 손잡이에 건 잠금은 다른 프로세스에게 보이지 않았다(20번 중 0번 막힘). 이제 만들고 닫은 뒤 다시 열어 잠근다. 카드 누름의 잠금, `ingest-worker.lock`, `curate.lock`, 카드 크론 잠금(`card_run`), 사용 기록 장부가 이 길을 쓴다.
 
 - **세션을 모으고 노트로 만드는 자리를 `drudge` 가 맡는다 (C-PORT-CUTOVER1)** — 크론 `memory-ingest-worker` 가 `run-ingest-worker.sh`(`drudge distill worker`)를, Codex 호스트 수집기와 `make collect`·`make distill-now` 가 `drudge collect` 를 부른다. 호스트에 바이너리가 없거나 옛것이면 전처럼 Python 수집기를 쓴다. 바꾸는 때는 `agent_wiring --install` 을 돌릴 때다.
 

@@ -1988,7 +1988,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use crate::card::press::tidy::AFTER_OPEN;
-    use crate::lock_file::BETWEEN;
+    use crate::lock_file::{BETWEEN, LockFileLost};
 
     fn line(key: &str) -> String {
         format!("{{\"{key}\": [{{\"type\": \"divider\"}}]}}\n")
@@ -2019,6 +2019,40 @@ mod tests {
 
     fn no_hook() {
         AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[tokio::test]
+    async fn the_cards_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs(&[("HOME", tmp.path().to_str().unwrap())]);
+        let seat = Seat::missing();
+        let mut handler = Handler {
+            env: &env,
+            live: Live::new(&env, chrono::Utc::now()).unwrap(),
+            owner: String::new(),
+            lang: "en".to_owned(),
+            seat: &seat,
+            now: 0.0,
+            answerable_hours: 23.0,
+            row_window: "24".to_owned(),
+            state: tmp.path().to_owned(),
+            out: Outcome::default(),
+            lock_wait: std::time::Duration::from_secs(1),
+            ident: ("1.2".to_owned(), 0),
+            closed: false,
+            effect_done: false,
+            redraw_failed: None,
+            lock_failed: None,
+        };
+        let card = Card {
+            channel: "C",
+            card_ts: "1.2",
+            idx: 0,
+        };
+        let lost = LockFileLost::between_the_opens();
+        assert!(matches!(handler.card_lock(&card).await, Held::Without));
+        drop(lost);
+        assert!(matches!(handler.card_lock(&card).await, Held::Lock(_)));
     }
 
     #[test]

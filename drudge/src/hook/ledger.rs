@@ -225,6 +225,7 @@ pub fn append_record(env: &Env, record: &J) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -245,6 +246,17 @@ mod tests {
     #[test]
     fn words_shed_sentence_punctuation() {
         assert_eq!(words("Per wiki-1603. Done,"), ["per", "wiki-1603", "done"]);
+    }
+
+    #[test]
+    fn the_ledgers_lock_is_on_a_file_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join("injections.jsonl");
+        let env = Env::from_pairs(&[("BORING_INJECTION_LEDGER", ledger.to_str().unwrap())]);
+        let lost = crate::lock_file::LockFileLost::between_the_opens();
+        assert!(!append_record(&env, &J::Null));
+        drop(lost);
+        assert!(append_record(&env, &J::Null));
     }
 
     #[test]

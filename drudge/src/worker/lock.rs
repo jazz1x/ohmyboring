@@ -72,6 +72,14 @@ mod tests {
     }
 
     #[test]
+    fn the_tick_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _lost = crate::lock_file::LockFileLost::between_the_opens();
+        let why = acquire(&env_in(tmp.path())).unwrap_err();
+        assert!(why.0.contains("cannot open the tick lock"), "{}", why.0);
+    }
+
+    #[test]
     fn a_lock_that_cannot_be_asked_for_is_not_read_as_held() {
         let tmp = tempfile::tempdir().unwrap();
         let env = env_in(tmp.path());

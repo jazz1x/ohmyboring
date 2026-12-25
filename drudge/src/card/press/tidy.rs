@@ -367,7 +367,7 @@ pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String,
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::lock_file::BETWEEN;
+    use crate::lock_file::{BETWEEN, LockFileLost};
 
     const DAY: Duration = Duration::from_hours(24);
 
@@ -676,6 +676,18 @@ mod tests {
         assert_eq!(std::fs::metadata(&log).unwrap().len(), before);
         drop(holder);
         assert!(tidy(tmp.path(), now(), claim_keep(23.0)).log_cut);
+    }
+
+    #[test]
+    fn the_log_cuts_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = "boring-card: a press line of some length\n";
+        let n = usize::try_from(LOG_CAP).unwrap() / line.len() + 10;
+        std::fs::write(tmp.path().join("press.log"), line.repeat(n)).unwrap();
+        let lost = LockFileLost::between_the_opens();
+        assert!(!cap_log(tmp.path()));
+        drop(lost);
+        assert!(cap_log(tmp.path()));
     }
 
     #[test]

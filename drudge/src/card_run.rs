@@ -481,6 +481,24 @@ mod tests {
     }
 
     #[test]
+    fn the_cards_cron_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            lock_dir: tmp.path().join("card-locks"),
+            env_file: tmp.path().join(".env"),
+            timeout_s: 30.0,
+        };
+        fs::write(&cfg.env_file, format!("{TOKEN_NAME}=fake\n")).unwrap();
+        let _lost = crate::lock_file::LockFileLost::between_the_opens();
+        let over = ["true".to_owned()];
+        let answer = execute(CARDS[0].0, &cfg, Some(&over), std::env::current_exe()).unwrap();
+        assert!(matches!(
+            answer,
+            Answer::Ran(Ran { error: Some(why), .. }) if why.starts_with("lock unavailable: ")
+        ));
+    }
+
+    #[test]
     fn fold_says_the_three_lines_doctor_reads() {
         assert_eq!(
             fold("[x]", &ran(Some(0), None, "t", Some("1.5"))),

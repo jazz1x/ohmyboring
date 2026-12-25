@@ -34,6 +34,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// A call site that makes and opens in one step never reaches this, so its test sees it succeed.
+#[cfg(test)]
+pub(crate) struct LockFileLost;
+
+#[cfg(test)]
+impl LockFileLost {
+    pub(crate) fn between_the_opens() -> Self {
+        BETWEEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path: &Path| {
+                let _ = std::fs::remove_file(path);
+            }));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LockFileLost {
+    fn drop(&mut self) {
+        BETWEEN.with(|hook| *hook.borrow_mut() = None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
