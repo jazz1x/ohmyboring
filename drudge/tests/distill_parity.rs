@@ -749,6 +749,8 @@ fn model_scenes_match_the_python_adapter() {
             assert_eq!(a.content_type, b.content_type, "{}", scene.name);
             assert_eq!(a.body, b.body, "{}: what the model was asked", scene.name);
             if scene.provider == "anthropic" {
+                // the model writes its answer in the schema's key order
+                assert_eq!(a.raw, b.raw, "{}: key order", scene.name);
                 // the lock file's SDK (2.8.0) carries the key as a Bearer header; the live one
                 // (0.125.0) sends `x-api-key`, which is what Rust sends
                 assert!(
