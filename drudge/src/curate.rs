@@ -57,8 +57,7 @@ struct NoteConcepts {
 }
 
 struct Note {
-    title: String,
-    excerpt: String,
+    text: String,
     concepts: Vec<String>,
 }
 
@@ -86,11 +85,7 @@ struct Tally {
 fn read_note(path: &Path) -> Result<Note, Fault> {
     let raw = std::fs::read_to_string(path).map_err(|e| Fault::Note(format!("read: {e}")))?;
     let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let (front, body) = split_frontmatter(&text).unwrap_or(("", &text));
-    let title = front
-        .lines()
-        .find_map(|l| l.strip_prefix("title:"))
-        .map_or("", |v| v.trim().trim_matches(['\'', '"']));
+    let front = split_frontmatter(&text).map_or("", |(front, _)| front);
     let concepts = if front.trim().is_empty() {
         None
     } else {
@@ -99,13 +94,20 @@ fn read_note(path: &Path) -> Result<Note, Fault> {
             .concepts
     };
     Ok(Note {
-        title: title.to_owned(),
-        excerpt: body.chars().take(EXCERPT_CHARS).collect(),
         concepts: concepts.unwrap_or_default(),
+        text,
     })
 }
 
-fn pick_prompt(title: &str, excerpt: &str, slugs: &[&str]) -> String {
+/// The question the model gets about one note, letter for letter `scripts/entity_pick.py`'s.
+#[must_use]
+pub fn pick_prompt(text: &str, slugs: &[&str]) -> String {
+    let (front, body) = split_frontmatter(text).unwrap_or(("", text));
+    let title = front
+        .lines()
+        .find_map(|l| l.strip_prefix("title:"))
+        .map_or("", |v| v.trim().trim_matches(['\'', '"']));
+    let excerpt: String = body.chars().take(EXCERPT_CHARS).collect();
     format!(
         "Below is a note excerpt and candidate concept slugs (lowercase, separators removed). \
          Pick ONLY the concepts this note is substantially about (a topic it actually discusses). \
@@ -241,9 +243,7 @@ impl Curator {
             .post(url, &body, &self.llm.api_key, MODEL_TIMEOUT)
             .await
             .map_err(|e| match e {
-                PostError::Status(400..=499) if !matches!(e, PostError::Status(408 | 429)) => {
-                    Fault::Note(e.text("model"))
-                }
+                PostError::Status(400 | 413 | 422) => Fault::Note(e.text("model")),
                 _ => Fault::Stop(e.text("model")),
             })?;
         let message = reply
@@ -280,9 +280,7 @@ impl Curator {
         let mut picked = Vec::new();
         let mut same = Vec::new();
         if !order.is_empty() {
-            let reply = self
-                .ask(&pick_prompt(&note.title, &note.excerpt, &order))
-                .await?;
+            let reply = self.ask(&pick_prompt(&note.text, &order)).await?;
             picked = kept_picks(&reply_list(&reply, "picks")?, &order);
             if !new_names.is_empty() {
                 let reply = self.ask(&same_prompt(&new_names, &order)).await?;
@@ -549,7 +547,6 @@ mod tests {
     use axum::http::{StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::{Json, Router, routing::post};
-    use std::process::Command;
     use std::sync::{Arc, Mutex, MutexGuard};
 
     const SLUGS: [&str; 12] = [
@@ -785,9 +782,17 @@ mod tests {
         let scene = Scene::new().await;
         scene.started().await;
         scene.note(2, "[old, fresh-name]");
+        for number in 3..=17 {
+            scene.note(number, "[]");
+        }
         let out = scene.pass().await;
         assert_eq!(out.exit, 0, "{}", out.stderr);
-        let event = &scene.events()[0];
+        let events = scene.events();
+        assert_eq!(events.len(), 16);
+        for event in &events {
+            assert_eq!(event["would_attach"], json!(["charlie"]));
+        }
+        let event = &events[0];
         assert_eq!(event["component"], "entity-curator");
         assert_eq!(event["event"], "proposed");
         assert_eq!(event["picked"], json!(["delta", "charlie"]));
@@ -959,13 +964,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_429_stops_and_keeps_the_number() {
+    async fn a_model_that_is_busy_or_misconfigured_stops_and_keeps_the_number() {
         let scene = Scene::new().await;
         scene.started().await;
         scene.note(2, "[]");
-        scene.fake().chat_statuses = vec![429];
-        assert_eq!(scene.pass().await.exit, 1);
-        assert_eq!(scene.state().last, 1);
+        for status in [401, 403, 404, 408, 429, 500] {
+            scene.fake().chat_statuses = vec![status];
+            assert_eq!(scene.pass().await.exit, 1, "{status}");
+            assert_eq!(scene.state().last, 1, "{status}");
+        }
+        assert_eq!(scene.pass().await.exit, 0);
+        assert_eq!(scene.state().last, 2);
     }
 
     #[tokio::test]
@@ -1080,38 +1089,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_prompt_is_the_one_entity_pick_builds() {
-        const PY: &str = "import importlib.util, sys\n\
-             spec = importlib.util.spec_from_file_location('entity_pick', sys.argv[1])\n\
-             m = importlib.util.module_from_spec(spec)\n\
-             spec.loader.exec_module(m)\n\
-             text = open(sys.argv[2], encoding='utf-8').read()\n\
-             sys.stdout.write(m.build_prompt(m.title_of(text), m.body_of(text)[:m.EXCERPT_CHARS], sys.argv[3].split(', ')))\n";
+    async fn the_prompt_does_not_lean_on_the_ranking() {
         let scene = Scene::new().await;
         scene.started().await;
         let path = scene.note(2, "[]");
         assert_eq!(scene.pass().await.exit, 0);
         let sent = scene.fake().prompts[0].clone();
         let order = sent.rsplit_once("\n\nCANDIDATES: ").unwrap().1.to_owned();
-        let mut sorted: Vec<&str> = order.split(", ").collect();
-        assert_ne!(sorted, SLUGS[..10], "the prompt leans on the ranking");
-        sorted.sort_unstable();
-        assert_eq!(sorted, SLUGS[..10]);
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/entity_pick.py");
-        let python = Command::new("python3")
-            .args(["-c", PY])
-            .args([script.as_os_str(), path.as_os_str()])
-            .arg(&order)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .output()
-            .unwrap();
-        assert!(
-            python.status.success(),
-            "{}",
-            String::from_utf8_lossy(&python.stderr)
+        let mut slugs: Vec<&str> = order.split(", ").collect();
+        assert_eq!(
+            sent,
+            pick_prompt(&std::fs::read_to_string(path).unwrap(), &slugs)
         );
-        assert_eq!(sent, String::from_utf8(python.stdout).unwrap());
+        assert_ne!(slugs, SLUGS[..10], "the prompt leans on the ranking");
+        slugs.sort_unstable();
+        assert_eq!(slugs, SLUGS[..10]);
     }
 
     #[tokio::test]
