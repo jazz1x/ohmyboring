@@ -156,6 +156,7 @@ failed_graph=0
 failed_queue=0        # (d7a)–(d7c): stalls to be fixed by a person; --fix repairs none of them
 failed_cron=0
 failed_shared=0
+failed_wiring=0       # (d5b2) the card/memory wiring could not be read; --fix cannot make it readable
 
 ok()   { echo "✓ $1"; }
 bad()  { echo "✗ $1"; }
@@ -209,6 +210,7 @@ log_doctor_event() {
             --field "failed_queue=$failed_queue" \
             --field "failed_cron=$failed_cron" \
             --field "failed_shared=$failed_shared" \
+            --field "failed_wiring=$failed_wiring" \
             --field "drudge_down=$drudge_down"; then
             echo "⚠ doctor event log write failed" >&2
         fi
@@ -1393,8 +1395,33 @@ fi
 # green. "hermes present" is the same condition (d5b) uses: when it holds, a missing or
 # diverged plugin is a failure, not silence. The list lives in agent_wiring
 # (HERMES_PLUGINS); doctor re-states it so the check does not import the installer.
+# Since C-PORT-HOOKS1 the same two jobs can run as drudge shell hooks instead, and the
+# installer says which wiring the config holds: in the hooks state the plugins are off and
+# their copies do not matter; both on, half of either, or unreadable is red. In the hooks state
+# the checker also asks boring-agent: an image without the patch is red, no answer is unmeasured.
 hermes_plugins_dir="$HOME/.hermes/plugins"
-for hermes_plugin in boring-card boring-memory; do
+hermes_plugins_to_compare="boring-card boring-memory"
+if [ -d "$hermes_scripts_dir" ] && [ -f "$wiring" ]; then
+    hermes_wiring="$(uv run --locked --project "$BORING_HOME" python "$wiring" --check-hermes-wiring 2>/dev/null)" || true
+    case "$hermes_wiring" in
+        plugins) ;;
+        hooks)
+            ok "hermes card and memory run as drudge shell hooks — both in config.yaml and approved, both plugins off, boring-agent can run them"
+            hermes_plugins_to_compare=""
+            ;;
+        "broken "*)
+            bad "hermes card/memory wiring — ${hermes_wiring#broken }"
+            failed_hooks=1
+            hermes_plugins_to_compare=""
+            ;;
+        *)
+            bad "cannot measure the hermes card/memory wiring — ${hermes_wiring:-the check printed nothing}"
+            failed_wiring=1
+            hermes_plugins_to_compare=""
+            ;;
+    esac
+fi
+for hermes_plugin in $hermes_plugins_to_compare; do
     hermes_plugin_src="$BORING_HOME/agents/hermes/plugins/$hermes_plugin"
     if [ -d "$hermes_scripts_dir" ] && [ -f "$wiring" ] && [ -d "$hermes_plugin_src" ]; then
         hermes_plugin_drift=0
@@ -1791,7 +1818,7 @@ fi
 
 echo
 if [ "$STRICT" -eq 1 ]; then
-    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}${failed_graph}${failed_queue}${failed_cron}${failed_shared}"
+    failures="${failed_env}${failed_hooks}${failed_hookprobe}${failed_engine}${failed_ollama}${failed_containers}${failed_note}${failed_marker}${failed_codex}${failed_resolution}${failed_freshness}${failed_midpoint}${failed_maintenance}${failed_card}${failed_eventlog}${failed_graph}${failed_queue}${failed_cron}${failed_shared}${failed_wiring}"
     # Pass = every flag is 0. Counting zeros by hand broke when a flag was removed (C-PORT-S4).
     if [ -n "$failures" ] && [ -z "$(printf '%s' "$failures" | tr -d 0)" ]; then
         ok "readiness: all doctor checks passed — briefing/write-door dependencies are ready."

@@ -1016,6 +1016,364 @@ def _install_hermes_plugins(boring_home: str | None = None) -> None:
         _install_hermes_plugin(plugin_name, boring_home)
 
 
+#: The same two jobs as HERMES_PLUGINS, as hermes shell hooks: (event, command, timeout). The
+#: path is absolute because /opt/data/.local/bin comes first on the container's PATH.
+HERMES_SHELL_HOOKS = (
+    ("gateway_platform_event", "/usr/local/bin/drudge hook hermes-card", 30),
+    ("pre_llm_call", "/usr/local/bin/drudge hook hermes-memory", 60),
+)
+_HERMES_HOOK_COMMAND = re.compile(r"\bdrudge hook (hermes-card|hermes-memory)\b")
+_HERMES_PROBE = (
+    "f=/opt/hermes/plugins/platforms/slack/adapter.py; "
+    '[ -r "$f" ] || { echo no-adapter; exit 0; }; '
+    'grep -q _handle_block_action_event "$f" || { echo no-patch; exit 0; }; '
+    "/usr/local/bin/drudge hook hermes-card --help >/dev/null 2>&1 && "
+    "/usr/local/bin/drudge hook hermes-memory --help >/dev/null 2>&1 || { echo old-binary; exit 0; }; "
+    "echo ready"
+)
+
+
+def _probe_hermes_hook_support() -> tuple[str, str]:
+    """Ask the running agent whether the shell hooks would work: ready / missing / unknown."""
+    try:
+        done = subprocess.run(
+            ["docker", "exec", "boring-agent", "sh", "-c", _HERMES_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "unknown", f"cannot ask boring-agent ({exc})"
+    answer = done.stdout.strip()
+    if done.returncode == 0 and answer == "ready":
+        return "ready", ""
+    if done.returncode == 0 and answer == "no-patch":
+        return "missing", "boring-agent has no block_action patch (make hermes-build)"
+    if done.returncode == 0 and answer == "old-binary":
+        return "missing", "boring-agent's /usr/local/bin/drudge does not know the hermes hooks"
+    why = (done.stderr.strip() or answer or "no answer").splitlines()[-1]
+    return "unknown", f"cannot ask boring-agent (exit {done.returncode}: {why})"
+
+
+def _load_hermes_yaml(text: str) -> dict | None:
+    """config.yaml as data, for reading and checking only — it is never written back from this."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+def _hermes_hook_entries(data: dict) -> list[tuple[str, str]]:
+    """Every (event, command) in `hooks:` that runs one of our two hermes hooks."""
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    return [
+        (event, entry["command"])
+        for event, entries in hooks.items()
+        if isinstance(entries, list)
+        for entry in entries
+        if isinstance(entry, dict) and _HERMES_HOOK_COMMAND.search(str(entry.get("command", "")))
+    ]
+
+
+def _yaml_child(node, key: str):
+    """(key node, value node) of `key` in a composed mapping, else None."""
+    import yaml
+
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    return next(((k, v) for k, v in node.value if k.value == key), None)
+
+
+def _dash_line(lines: list[str], item) -> int:
+    i = item.start_mark.line
+    while i > 0 and not lines[i].lstrip().startswith("-"):
+        i -= 1
+    return i
+
+
+def _disable_hermes_plugins(text: str) -> str:
+    """Drop our two names from plugins.enabled, one list line each."""
+    import yaml
+
+    lines = text.split("\n")
+    plugins = _yaml_child(yaml.compose(text), "plugins")
+    enabled = _yaml_child(plugins[1], "enabled") if plugins else None
+    if not enabled or not isinstance(enabled[1], yaml.SequenceNode):
+        return text
+    key, seq = enabled
+    ours = [item for item in seq.value if item.value in HERMES_PLUGINS]
+    if not ours:
+        return text
+    if seq.flow_style:
+        raise ValueError("plugins.enabled is a one-line list; make it one name per line")
+    if len(ours) == len(seq.value):
+        lines[key.start_mark.line] = lines[key.start_mark.line].replace("enabled:", "enabled: []", 1)
+    for i in sorted((item.start_mark.line for item in ours), reverse=True):
+        del lines[i]
+    return "\n".join(lines)
+
+
+def _add_hermes_shell_hook(text: str, event: str, command: str, timeout: int) -> str:
+    import yaml
+
+    def item(indent: int) -> list[str]:
+        return [f"{' ' * indent}- command: {command}", f"{' ' * indent}  timeout: {timeout}"]
+
+    lines = text.split("\n")
+    hooks = _yaml_child(yaml.compose(text), "hooks")
+    if hooks is None:
+        if lines and lines[-1] == "":
+            lines.pop()
+        return "\n".join([*lines, "hooks:", f"  {event}:", *item(4)]) + "\n"
+    hooks_key, value = hooks
+    if not value.value:  # `hooks:`, `hooks: {}`
+        lines[hooks_key.start_mark.line : hooks_key.start_mark.line + 1] = ["hooks:", f"  {event}:", *item(4)]
+        return "\n".join(lines)
+    if not isinstance(value, yaml.MappingNode) or value.flow_style:
+        raise ValueError("hooks: is not an indented block")
+    found = _yaml_child(value, event)
+    if found is None:
+        indent = value.value[0][0].start_mark.column
+        at = hooks_key.start_mark.line + 1
+        lines[at:at] = [f"{' ' * indent}{event}:", *item(indent + 2)]
+        return "\n".join(lines)
+    event_key, seq = found
+    if not seq.value:
+        indent = event_key.start_mark.column
+        at = event_key.start_mark.line
+        lines[at : at + 1] = [f"{' ' * indent}{event}:", *item(indent + 2)]
+        return "\n".join(lines)
+    if not isinstance(seq, yaml.SequenceNode) or seq.flow_style:
+        raise ValueError(f"hooks.{event} is not an indented list")
+    if any((c := _yaml_child(entry, "command")) and c[1].value == command for entry in seq.value):
+        return text
+    at = _dash_line(lines, seq.value[0])
+    lines[at:at] = item(len(lines[at]) - len(lines[at].lstrip(" ")))
+    return "\n".join(lines)
+
+
+def _remove_hermes_shell_hook(text: str, event: str, command: str) -> str:
+    import yaml
+
+    lines = text.split("\n")
+    hooks = _yaml_child(yaml.compose(text), "hooks")
+    found = _yaml_child(hooks[1], event) if hooks else None
+    if not found or not isinstance(found[1], yaml.SequenceNode):
+        return text
+    event_key, seq = found
+    ours = [e for e in seq.value if (c := _yaml_child(e, "command")) and c[1].value == command]
+    if not ours:
+        return text
+    if hooks[1].flow_style or seq.flow_style:
+        raise ValueError(f"hooks.{event} is written on one line")
+    for entry in reversed(ours):
+        start = _dash_line(lines, entry)
+        indent = len(lines[start]) - len(lines[start].lstrip(" "))
+        last = start
+        for i in range(start + 1, len(lines)):
+            body = lines[i].strip()
+            if not body or body.startswith("#"):
+                continue
+            if len(lines[i]) - len(lines[i].lstrip(" ")) <= indent:
+                break
+            last = i
+        del lines[start : last + 1]
+    if len(ours) == len(seq.value):
+        del lines[event_key.start_mark.line]
+        if len(hooks[1].value) == 1:
+            del lines[hooks[0].start_mark.line]
+    return "\n".join(lines)
+
+
+def _hermes_config_after(data: dict, target: str) -> dict:
+    """What the edited config.yaml has to mean: the check on the text edits."""
+    after = json.loads(json.dumps(data, default=str))
+    plugins = after.get("plugins") or {}
+    enabled = list(plugins.get("enabled") or [])
+    hooks = dict(after.get("hooks") or {})
+    if target == "hooks":
+        enabled = [name for name in enabled if name not in HERMES_PLUGINS]
+        for event, command, timeout in HERMES_SHELL_HOOKS:
+            entries = list(hooks.get(event) or [])
+            if not any(e.get("command") == command for e in entries if isinstance(e, dict)):
+                entries.insert(0, {"command": command, "timeout": timeout})
+            hooks[event] = entries
+    else:
+        enabled += [name for name in HERMES_PLUGINS if name not in enabled]
+        for event, command, _timeout in HERMES_SHELL_HOOKS:
+            entries = hooks.get(event) or []
+            kept = [e for e in entries if not (isinstance(e, dict) and e.get("command") == command)]
+            if len(kept) == len(entries):
+                continue
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+        if not hooks and data.get("hooks"):
+            after.pop("hooks", None)
+    after["plugins"] = {**plugins, "enabled": enabled}
+    if hooks:
+        after["hooks"] = hooks
+    return after
+
+
+def _edit_hermes_config(text: str, target: str) -> str:
+    data = _load_hermes_yaml(text)
+    if data is None:
+        raise ValueError("config.yaml does not parse as YAML")
+    new = text
+    if target == "hooks":
+        new = _disable_hermes_plugins(new)
+        # reversed: a new event goes at the top of hooks:, so the file reads card, then memory
+        for event, command, timeout in reversed(HERMES_SHELL_HOOKS):
+            new = _add_hermes_shell_hook(new, event, command, timeout)
+    else:
+        for event, command, _timeout in HERMES_SHELL_HOOKS:
+            new = _remove_hermes_shell_hook(new, event, command)
+        for name in HERMES_PLUGINS:
+            new, _ = _enable_hermes_plugin(new, name)
+    got = _load_hermes_yaml(new)
+    if got is None or _comparable_hermes_config(got) != _comparable_hermes_config(
+        _hermes_config_after(data, target)
+    ):
+        raise ValueError("cannot edit this config.yaml layout without changing something else")
+    return new
+
+
+def _comparable_hermes_config(data: dict) -> dict:
+    """Spell an absent and an empty enabled list / hooks block the same way."""
+    out = json.loads(json.dumps(data, default=str))
+    plugins = out.get("plugins") or {}
+    out["plugins"] = {**plugins, "enabled": plugins.get("enabled") or []}
+    if not out.get("hooks"):
+        out.pop("hooks", None)
+    return out
+
+
+def _wire_hermes_card_and_memory(text: str) -> tuple[str, str, str]:
+    """Pick who handles card presses and DM memory, and edit config.yaml for it.
+
+    Returns (text, target, why): "hooks" (drudge shell hooks, plugins off), "plugins" (the
+    Python plugins, our hooks out) or "as-is". Both move together.
+    """
+    forced = os.environ.get("BORING_HERMES_WIRING", "")
+    data = _load_hermes_yaml(text)
+    hooked = bool(_hermes_hook_entries(data)) if data is not None else bool(_HERMES_HOOK_COMMAND.search(text))
+    if forced == "plugins":
+        target, why = "plugins", "BORING_HERMES_WIRING=plugins"
+    elif forced:
+        raise ValueError(f"BORING_HERMES_WIRING={forced!r}: the only value is 'plugins'")
+    else:
+        state, why = _probe_hermes_hook_support()
+        if state == "unknown" and hooked:
+            return text, "as-is", why
+        target = "hooks" if state == "ready" else "plugins"
+    if target == "hooks":
+        try:
+            return _edit_hermes_config(text, "hooks"), "hooks", why
+        except ValueError as exc:
+            if hooked:  # enabling the plugins beside a hook would run one press twice
+                raise
+            target, why = "plugins", str(exc)
+    if data is None and not hooked:  # nothing of ours to take out: only the list edit
+        for name in HERMES_PLUGINS:
+            text, _ = _enable_hermes_plugin(text, name)
+        return text, target, why
+    return _edit_hermes_config(text, "plugins"), target, why
+
+
+def _set_hermes_hook_approvals(approve: bool) -> None:
+    """Add or drop our two (event, command) pairs in hermes' shell-hook allowlist."""
+    path = Path(os.path.expanduser("~/.hermes/shell-hooks-allowlist.json"))
+    if not path.exists() and not approve:
+        return
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"approvals": []}
+    if not isinstance(data, dict) or not isinstance(data.get("approvals"), list):
+        raise ValueError(f"{path} has no approvals list; not overwriting it")
+    pairs = [(event, command) for event, command, _timeout in HERMES_SHELL_HOOKS]
+    approvals = data["approvals"]
+    present = [(a.get("event"), a.get("command")) for a in approvals if isinstance(a, dict)]
+    if approve:
+        now = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+        added = [
+            {"event": event, "command": command, "approved_at": now, "script_mtime_at_approval": None}
+            for event, command in pairs
+            if (event, command) not in present
+        ]
+        if not added:
+            path.chmod(0o600)
+            return
+        data["approvals"] = approvals + added
+    else:
+        kept = [
+            a for a in approvals if not (isinstance(a, dict) and (a.get("event"), a.get("command")) in pairs)
+        ]
+        if len(kept) == len(approvals):
+            return
+        data["approvals"] = kept
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def _check_hermes_wiring() -> int:
+    """One line for doctor (d5b2): plugins | hooks | broken <why> | unmeasured <why>."""
+    home = Path(os.path.expanduser("~/.hermes"))
+    try:
+        config = home / "config.yaml"
+        if not config.exists():
+            print("plugins")
+            return 0
+        data = _load_hermes_yaml(config.read_text(encoding="utf-8"))
+        if data is None:
+            print(f"unmeasured {config} does not parse as YAML")
+            return 1
+        entries = _hermes_hook_entries(data)
+        enabled = [n for n in (data.get("plugins") or {}).get("enabled") or [] if n in HERMES_PLUGINS]
+        if not entries:
+            if len(set(enabled)) == len(HERMES_PLUGINS):
+                print("plugins")
+                return 0
+            print(f"broken no shell hooks and plugins.enabled has only {enabled} — presses go nowhere")
+            return 1
+        if enabled:
+            print(f"broken handled twice: shell hooks and plugins {enabled} are both on")
+            return 1
+        wanted = [(event, command) for event, command, _timeout in HERMES_SHELL_HOOKS]
+        if sorted(entries) != sorted(wanted):
+            print(f"broken hooks: must hold each of the two hooks once, found {entries}")
+            return 1
+        allowlist = home / "shell-hooks-allowlist.json"
+        approvals = []
+        if allowlist.exists():
+            approvals = json.loads(allowlist.read_text(encoding="utf-8"))["approvals"]
+        approved = {(a.get("event"), a.get("command")) for a in approvals}
+        missing = [command for event, command in wanted if (event, command) not in approved]
+        if missing:
+            print(f"broken not approved, so the gateway skips them: {missing}")
+            return 1
+        # A right config on an agent rebuilt without the patch is a button that dies in silence.
+        state, why = _probe_hermes_hook_support()
+        if state != "ready":
+            print(f"{'broken' if state == 'missing' else 'unmeasured'} {why}")
+            return 1
+        print("hooks")
+        return 0
+    except Exception as exc:  # a check that dies has read nothing: say so on its one line
+        print(f"unmeasured {type(exc).__name__}: {exc}".replace("\n", " "))
+        return 1
+
+
 def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
     """Add `name` to plugins.enabled in a config.yaml text, editing only that list.
 
@@ -1050,7 +1408,7 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(lines[j]) - len(lines[j].lstrip(" "))
-        if indent <= 2:
+        if indent < 2 or (indent == 2 and not stripped.startswith("- ")):
             break
         if stripped.startswith("- "):
             if item_indent is None:
@@ -1339,9 +1697,10 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     """Idempotently wire ohmyboring into hermes-agent.
 
     - Adds/updates mcp_servers.ohmyboring in ~/.hermes/config.yaml
-    - Enables every plugin in HERMES_PLUGINS under plugins.enabled (list-only text edit)
+    - Wires card presses and DM memory: drudge shell hooks when boring-agent can run them,
+      else the plugins in HERMES_PLUGINS (BORING_HERMES_WIRING=plugins forces the plugins)
     - Installs the canonical briefing.py and slack_briefing.py into ~/.hermes/scripts/
-    - Installs the plugins into ~/.hermes/plugins/<name>/
+    - Installs the plugins into ~/.hermes/plugins/<name>/ (the way back)
     """
     briefing_sources = _hermes_briefing_sources(boring_home)
     path = path if path is not None else _agent_path("hermes-agent")
@@ -1352,29 +1711,19 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     transport = "http"
 
     text = path.read_text(encoding="utf-8") if path.exists() else ""
+    changed = False
     if not text.strip():
-        body = (
+        text = (
             f"mcp_servers:\n"
             f"  {server_name}:\n"
             f"    url: {url}\n"
             f"    transport: {transport}\n"
             f"plugins:\n"
-            f"  enabled:\n" + "".join(f"    - {name}\n" for name in HERMES_PLUGINS) + f"agent:\n"
+            f"  enabled: []\n"
+            f"agent:\n"
             f"  environment_hint: {_HERMES_HINT!r}\n"
         )
-        _write_text_atomic(path, body)
-        _install_hermes_briefing(briefing_sources)
-        _install_hermes_weekly_briefing(boring_home)
-        _install_hermes_codex_collector(boring_home)
-        _install_hermes_plugins(boring_home)
-        cron_result = _sync_hermes_cron_jobs()
-        return {
-            "agent": "hermes-agent",
-            "path": str(path),
-            "changed": True,
-            "cron_changed": cron_result["changed"],
-            "cron_jobs": cron_result["jobs_count"],
-        }
+        changed = True
 
     lines = text.splitlines()
     mcp_idx = None
@@ -1383,7 +1732,6 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
             mcp_idx = i
             break
 
-    changed = False
     if mcp_idx is None:
         if lines and lines[-1].strip():
             lines.append("")
@@ -1399,15 +1747,26 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     lines, hint_changed = _upsert_hermes_hint(lines)
     changed = changed or hint_changed
 
-    text = "\n".join(lines) + "\n"
-    for plugin_name in HERMES_PLUGINS:
-        text, plugin_changed = _enable_hermes_plugin(text, plugin_name)
-        changed = changed or plugin_changed
-    _write_text_atomic(path, text)
+    before = "\n".join(lines) + "\n"
+    text, target, why = _wire_hermes_card_and_memory(before)
+    rewired = text != before
+    changed = changed or rewired
     _install_hermes_briefing(briefing_sources)
     _install_hermes_weekly_briefing(boring_home)
     _install_hermes_codex_collector(boring_home)
     _install_hermes_plugins(boring_home)
+    # Approvals go in before the config that needs them, and come out after it.
+    if target == "hooks":
+        _set_hermes_hook_approvals(True)
+    _write_text_atomic(path, text)
+    if target == "plugins":
+        _set_hermes_hook_approvals(False)
+    if target == "as-is":
+        print(f"[omb-wire] hermes card/memory wiring left as it is — {why}")
+    elif target == "plugins":
+        print(f"[omb-wire] hermes card/memory stay on the Python plugins — {why}")
+    if rewired:
+        print("[omb-wire] hermes card/memory wiring changed — restart boring-agent to load it")
     cron_result = _sync_hermes_cron_jobs()
     changed = changed or cron_result["changed"]
     return {
@@ -1578,6 +1937,11 @@ def main():
         help="Print every file this installer copies into ~/.hermes/scripts, one path per line",
     )
     parser.add_argument(
+        "--check-hermes-wiring",
+        action="store_true",
+        help="Say whether card presses and DM memory run as plugins, shell hooks, or wrongly",
+    )
+    parser.add_argument(
         "--check-registrations",
         action="store_true",
         help="Report hooks of ours registered more than once across every agent config",
@@ -1602,6 +1966,9 @@ def main():
         for path in paths:
             print(path)
         return 0
+
+    if args.check_hermes_wiring:
+        return _check_hermes_wiring()
 
     if args.check_registrations:
         return _report_duplicate_registrations()

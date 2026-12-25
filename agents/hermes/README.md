@@ -46,6 +46,18 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 
 `agents/hermes/plugins/` holds two standalone hermes plugins: `boring-card` receives the morning card's button presses over the one Slack socket and applies the same effects `card.py` would, and `boring-memory` hands hermes the owner's own memory (the wiki notes the message names, then an engine recall) before it answers a Slack DM.
 
+### Shell hooks instead of the plugins
+
+`agent_wiring.py --install` asks the running `boring-agent` whether its Slack adapter has the `block_action` patch (`patches/0001`) and its `/usr/local/bin/drudge` knows `hook hermes-card` and `hook hermes-memory`. When both are true it moves both jobs at once: the two names leave `plugins.enabled`, `hooks:` gets `gateway_platform_event` → `drudge hook hermes-card` and `pre_llm_call` → `drudge hook hermes-memory`, and the two pairs are approved in `~/.hermes/shell-hooks-allowlist.json` (hermes skips a hook that is not listed there). `hooks_auto_accept` is left alone. Without the patch the plugins stay on (or come back). When the container cannot be asked, nothing is switched. Restart `boring-agent` after a change. In the hooks state `make doctor` asks the container the same question.
+
+Back to the plugins:
+
+```bash
+BORING_HERMES_WIRING=plugins uv run --locked python agents/shared/agent_wiring.py --install --boring-home "$PWD"
+```
+
+The next install without that variable switches to the hooks again.
+
 ## Slack delivery format
 
 Hermes delivers cron script stdout through Slack `chat.postMessage` as plain `text` with `mrkdwn` enabled, so `briefing.py` output stays Slack mrkdwn text, not Block Kit JSON, unless the Hermes Slack adapter grows a `blocks` path. Reference: Slack's [formatting message text](https://docs.slack.dev/messaging/formatting-message-text/), [Block Kit](https://docs.slack.dev/block-kit/), and [`chat.postMessage`](https://docs.slack.dev/reference/methods/chat.postMessage) docs.

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -28,6 +28,24 @@ os.environ.pop("BORING_CONFIG", None)
 os.environ.pop("BORING_HOME", None)
 
 import agent_wiring
+
+# wire_hermes asks `docker exec boring-agent` what it can run. No test may reach the real one:
+# this fake answers for the whole file, and runs the real probe text against a folder that
+# stands in for the container (HERMES_FAKE_CONTAINER; unset = there is no container).
+_FAKE_BIN = tempfile.TemporaryDirectory()
+(Path(_FAKE_BIN.name) / "docker").write_text(
+    "#!/bin/sh\n"
+    '[ -n "${HERMES_FAKE_CONTAINER:-}" ] || { echo "Error: No such container: boring-agent" >&2; exit 1; }\n'
+    '[ "$1 $2 $3 $4" = "exec boring-agent sh -c" ] || exit 7\n'
+    'probe=$(printf %s "$5" | sed "s#/opt/hermes#$HERMES_FAKE_CONTAINER#g; '
+    's#/usr/local/bin/drudge#$HERMES_FAKE_CONTAINER/drudge#g")\n'
+    'exec sh -c "$probe"\n',
+    encoding="utf-8",
+)
+(Path(_FAKE_BIN.name) / "docker").chmod(0o755)
+os.environ["PATH"] = f"{_FAKE_BIN.name}{os.pathsep}{os.environ['PATH']}"
+os.environ.pop("HERMES_FAKE_CONTAINER", None)
+os.environ.pop("BORING_HERMES_WIRING", None)
 
 
 def test_install_reports_failure():
@@ -639,6 +657,320 @@ def test_install_hermes_plugin_sweeps_the_first_generation_leftovers():
             assert sorted(p.name for p in dst.iterdir()) == ["__init__.py", "plugin.yaml"]
             assert (dst / "__init__.py").read_text(encoding="utf-8") == f"# new {plugin_name}\n"
             assert (dst / "plugin.yaml").read_text(encoding="utf-8") == f"name: {plugin_name}\n"
+
+
+_CARD_HOOK = "/usr/local/bin/drudge hook hermes-card"
+_MEMORY_HOOK = "/usr/local/bin/drudge hook hermes-memory"
+_OUR_PAIRS = [("gateway_platform_event", _CARD_HOOK), ("pre_llm_call", _MEMORY_HOOK)]
+_HOOKS_BLOCK = (
+    "hooks:\n"
+    "  gateway_platform_event:\n"
+    f"    - command: {_CARD_HOOK}\n"
+    "      timeout: 30\n"
+    "  pre_llm_call:\n"
+    f"    - command: {_MEMORY_HOOK}\n"
+    "      timeout: 60\n"
+)
+
+
+def _live_config(enabled: str = "    - orca-status\n    - boring-card\n    - boring-memory\n") -> str:
+    return (
+        "mcp_servers:\n"
+        "  ohmyboring:\n"
+        "    url: http://boring-door:7710/mcp\n"
+        "    transport: http\n"
+        "plugins:\n"
+        "  enabled:\n"
+        f"{enabled}"
+        "agent:\n"
+        f"  environment_hint: {agent_wiring._HERMES_HINT!r}\n"
+        "  personalities:\n"
+        "    pirate: 'Arrr!\n"
+        "\n"
+        "      second   line'\n"
+        "  note: |\n"
+        "    - boring-card\n"
+        "    hooks:   # kept   \n"
+        "hooks_auto_accept: false\n"
+    )
+
+
+_SWITCHED = _live_config("    - orca-status\n") + _HOOKS_BLOCK
+
+
+@contextmanager
+def _hermes(config: str | None, container: str | None = "ready", forced: str = ""):
+    """A temporary HOME and checkout, and a boring-agent that is `ready`, `no-patch`,
+    `old-binary` or (None) not there. Yields (config path, run, allowlist path)."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        fake_home = root / "home"
+        scripts = root / "omb" / "agents" / "hermes"
+        scripts.mkdir(parents=True)
+        for name in agent_wiring._HERMES_ENTRY_SCRIPT_NAMES:
+            (scripts / name).write_text("# stub\n", encoding="utf-8")
+        for plugin_name in agent_wiring.HERMES_PLUGINS:
+            (scripts / "plugins" / plugin_name).mkdir(parents=True)
+            for name in ("plugin.yaml", "__init__.py"):
+                (scripts / "plugins" / plugin_name / name).write_text("# stub\n", encoding="utf-8")
+        env = {"BORING_HERMES_WIRING": forced}
+        if container is not None:
+            box = root / "container"
+            adapter = box / "plugins" / "platforms" / "slack" / "adapter.py"
+            adapter.parent.mkdir(parents=True)
+            patched = "def _handle_block_action_event(self):\n" if container != "no-patch" else "# stock\n"
+            adapter.write_text(patched, encoding="utf-8")
+            known = "hermes-card" if container == "old-binary" else "hermes-card|hermes-memory"
+            (box / "drudge").write_text(
+                f'#!/bin/sh\ncase "$2" in {known}) exit 0 ;; esac\nexit 2\n', encoding="utf-8"
+            )
+            (box / "drudge").chmod(0o755)
+            env["HERMES_FAKE_CONTAINER"] = str(box)
+
+        def expand(value):
+            return str(fake_home) + value[1:] if value == "~" or value.startswith("~/") else value
+
+        cfg = fake_home / ".hermes" / "config.yaml"
+        cfg.parent.mkdir(parents=True)
+        if config is not None:
+            cfg.write_text(config, encoding="utf-8")
+
+        def run() -> str:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                agent_wiring.wire_hermes(cfg, boring_home=str(root / "omb"))
+            return out.getvalue()
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(agent_wiring.os.path, "expanduser", side_effect=expand),
+            mock.patch.object(
+                agent_wiring, "_sync_hermes_cron_jobs", return_value={"changed": False, "jobs_count": 0}
+            ),
+        ):
+            yield cfg, run, fake_home / ".hermes" / "shell-hooks-allowlist.json"
+
+
+def _pairs(allowlist: Path) -> list:
+    approvals = json.loads(allowlist.read_text(encoding="utf-8"))["approvals"]
+    return [(a["event"], a["command"]) for a in approvals]
+
+
+def _check(cfg: Path) -> str:
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = agent_wiring._check_hermes_wiring()
+    line = out.getvalue().strip()
+    assert code == (0 if line in ("plugins", "hooks") else 1), (code, line)
+    return line
+
+
+def test_hermes_hooks_replace_the_plugins_when_the_agent_can_run_them():
+    with _hermes(_live_config()) as (cfg, run, allowlist):
+        said = run()
+        assert cfg.read_text(encoding="utf-8") == _SWITCHED
+        assert _pairs(allowlist) == _OUR_PAIRS
+        approval = json.loads(allowlist.read_text(encoding="utf-8"))["approvals"][0]
+        assert sorted(approval) == ["approved_at", "command", "event", "script_mtime_at_approval"]
+        assert allowlist.stat().st_mode & 0o777 == 0o600
+        assert "restart boring-agent" in said
+        for plugin_name in agent_wiring.HERMES_PLUGINS:  # the way back stays installed
+            assert (cfg.parent / "plugins" / plugin_name / "__init__.py").exists()
+        assert _check(cfg) == "hooks"
+
+
+def test_hermes_approvals_are_written_before_the_config_that_needs_them():
+    seen = []
+    real = agent_wiring._write_text_atomic
+    with _hermes(_live_config()) as (_cfg, run, allowlist):
+
+        def spy(path, text):
+            seen.append(allowlist.exists() and _pairs(allowlist) == _OUR_PAIRS)
+            real(path, text)
+
+        with mock.patch.object(agent_wiring, "_write_text_atomic", side_effect=spy):
+            run()
+    assert seen == [True], seen
+
+
+def _assert_plugins_stay(container: str | None, reason: str):
+    with _hermes(_live_config(), container) as (cfg, run, allowlist):
+        said = run()
+        assert cfg.read_text(encoding="utf-8") == _live_config()
+        assert not allowlist.exists()
+        assert reason in said and len(said.splitlines()) == 1, said
+        assert _check(cfg) == "plugins"
+
+
+def test_hermes_keeps_the_plugins_on_an_agent_without_the_patch():
+    _assert_plugins_stay("no-patch", "no block_action patch")
+
+
+def test_hermes_keeps_the_plugins_on_an_agent_with_an_old_binary():
+    _assert_plugins_stay("old-binary", "does not know the hermes hooks")
+
+
+def test_hermes_keeps_the_plugins_when_there_is_no_container():
+    _assert_plugins_stay(None, "No such container")
+
+
+def test_hermes_wiring_of_an_empty_config_goes_through_the_same_judgement():
+    for container, hooked in (("ready", True), ("no-patch", False)):
+        with _hermes(None, container) as (cfg, run, allowlist):
+            run()
+            text = cfg.read_text(encoding="utf-8")
+            assert (_HOOKS_BLOCK in text) is hooked, text
+            assert ("    - boring-card\n" in text) is not hooked, text
+            assert allowlist.exists() is hooked
+            assert _check(cfg) == ("hooks" if hooked else "plugins")
+
+
+def test_hermes_wiring_twice_changes_nothing():
+    with _hermes(_live_config()) as (cfg, run, allowlist):
+        run()
+        first = (cfg.read_bytes(), allowlist.read_bytes())
+        said = run()
+        assert (cfg.read_bytes(), allowlist.read_bytes()) == first
+        assert "restart" not in said, said
+
+
+def test_hermes_rollback_takes_out_only_ours():
+    with _hermes(_live_config()) as (cfg, run, allowlist):
+        theirs = {"event": "pre_llm_call", "command": "/opt/data/theirs.sh", "approved_at": "x"}
+        allowlist.write_text(json.dumps({"approvals": [theirs]}), encoding="utf-8")
+        run()
+        with mock.patch.dict(os.environ, {"BORING_HERMES_WIRING": "plugins"}):
+            run()
+            assert cfg.read_text(encoding="utf-8") == _live_config()
+            assert json.loads(allowlist.read_text(encoding="utf-8"))["approvals"] == [theirs]
+            assert _check(cfg) == "plugins"
+
+
+def test_hermes_hooks_of_others_stay_byte_for_byte():
+    hooks = (
+        "hooks:\n"
+        "    pre_llm_call:\n"
+        "    # theirs\n"
+        "    - command: /opt/data/theirs.sh\n"
+        "      timeout: 5\n"
+        "    post_tool_call:\n"
+        "    - command: /opt/data/other.sh\n"
+    )
+    for before in (_live_config() + hooks, _live_config() + "hooks: {}\n"):
+        with _hermes(before) as (cfg, run, _allowlist):
+            run()
+            after = cfg.read_text(encoding="utf-8")
+            assert after.startswith(_live_config("    - orca-status\n")), after
+            if "theirs" in before:
+                for line in hooks.splitlines():
+                    assert line in after.splitlines(), line
+            assert _check(cfg) == "hooks", after
+            with mock.patch.dict(os.environ, {"BORING_HERMES_WIRING": "plugins"}):
+                run()
+            assert cfg.read_text(encoding="utf-8") == (before if "theirs" in before else _live_config())
+
+
+def test_hermes_hooked_config_is_left_alone_when_the_container_cannot_be_asked():
+    with _hermes(_SWITCHED, None) as (cfg, run, allowlist):
+        said = run()
+        assert cfg.read_text(encoding="utf-8") == _SWITCHED
+        assert not allowlist.exists()
+        assert "left as it is" in said, said
+
+
+def test_hermes_plugins_come_back_when_the_agent_lost_the_patch():
+    with _hermes(_SWITCHED, "no-patch") as (cfg, run, _allowlist):
+        run()
+        assert cfg.read_text(encoding="utf-8") == _live_config()
+
+
+def test_hermes_indentless_enabled_list_survives_both_ways():
+    listed = "  - orca-status\n  - boring-card\n  - boring-memory\n"
+    with _hermes(_live_config(listed)) as (cfg, run, _allowlist):
+        run()
+        assert cfg.read_text(encoding="utf-8") == _live_config("  - orca-status\n") + _HOOKS_BLOCK
+        with mock.patch.dict(os.environ, {"BORING_HERMES_WIRING": "plugins"}):
+            run()
+        assert cfg.read_text(encoding="utf-8") == _live_config(listed)
+
+
+def test_hermes_stays_on_plugins_when_the_layout_cannot_be_edited():
+    one_line = _live_config().replace(
+        "  enabled:\n    - orca-status\n    - boring-card\n    - boring-memory\n",
+        "  enabled:\n    [orca-status, boring-card, boring-memory]\n",
+    )
+    with _hermes(_live_config() + "hooks: {pre_llm_call: [{command: x}]}\n") as (cfg, run, allowlist):
+        said = run()
+        assert "boring-card\n    - boring-memory\n" in cfg.read_text(encoding="utf-8")
+        assert not allowlist.exists() and "stay on the Python plugins" in said, said
+    with _hermes(one_line, forced="") as (cfg, run, allowlist):
+        try:
+            run()
+        except ValueError:
+            pass
+        assert not allowlist.exists()
+        assert "gateway_platform_event" not in cfg.read_text(encoding="utf-8")
+
+
+def test_hermes_broken_allowlist_stops_before_the_config_changes():
+    with _hermes(_live_config()) as (cfg, run, allowlist):
+        allowlist.write_text("not json", encoding="utf-8")
+        try:
+            run()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an unreadable allowlist must fail the install")
+        assert cfg.read_text(encoding="utf-8") == _live_config()
+        assert allowlist.read_text(encoding="utf-8") == "not json"
+
+
+def test_hermes_wiring_check_names_double_half_and_unreadable():
+    approvals = {"approvals": [{"event": e, "command": c} for e, c in _OUR_PAIRS]}
+    one_hook = _live_config("    - orca-status\n") + _HOOKS_BLOCK.split("  pre_llm_call:")[0]
+    cases = [
+        (_live_config() + _HOOKS_BLOCK, approvals, "broken handled twice"),
+        (_SWITCHED, None, "broken not approved"),
+        (_SWITCHED, {"approvals": approvals["approvals"][:1]}, "broken not approved"),
+        (one_hook, approvals, "broken hooks:"),
+        (_SWITCHED + f"    - command: {_MEMORY_HOOK}\n", approvals, "broken hooks:"),
+        (_live_config("    - orca-status\n"), None, "broken no shell hooks"),
+        (_live_config("    - boring-card\n"), None, "broken no shell hooks"),
+        ("plugins: [\n", None, "unmeasured "),
+        (_SWITCHED, "not json", "unmeasured "),
+        (_SWITCHED, approvals, "hooks"),
+        (_live_config(), None, "plugins"),
+    ]
+    for config, allowed, expected in cases:
+        with _hermes(config) as (cfg, _run, allowlist):
+            if allowed is not None:
+                allowlist.write_text(
+                    allowed if isinstance(allowed, str) else json.dumps(allowed), encoding="utf-8"
+                )
+            line = _check(cfg)
+            assert line.startswith(expected), (expected, line)
+
+
+def test_hermes_wiring_check_asks_the_agent_before_it_calls_the_hooks_healthy():
+    approvals = json.dumps({"approvals": [{"event": e, "command": c} for e, c in _OUR_PAIRS]})
+    for container, expected in (
+        ("ready", "hooks"),
+        ("no-patch", "broken boring-agent has no block_action patch"),
+        ("old-binary", "broken boring-agent's /usr/local/bin/drudge does not know"),
+        (None, "unmeasured cannot ask boring-agent"),
+    ):
+        with _hermes(_SWITCHED, container) as (cfg, _run, allowlist):
+            allowlist.write_text(approvals, encoding="utf-8")
+            line = _check(cfg)
+            assert line.startswith(expected), (container, line)
+
+
+def test_hermes_wiring_check_does_not_ask_the_agent_about_the_plugins():
+    with (
+        _hermes(_live_config(), None) as (cfg, _run, _allowlist),
+        mock.patch.object(agent_wiring, "_probe_hermes_hook_support", side_effect=AssertionError("asked")),
+    ):
+        assert _check(cfg) == "plugins"
 
 
 def _stub_host_binary(omb):
