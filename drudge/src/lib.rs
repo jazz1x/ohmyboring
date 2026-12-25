@@ -38,6 +38,7 @@ pub mod ingest_probe;
 pub mod label_judge;
 pub mod ledger_probe;
 pub mod llm;
+mod lock_file;
 pub mod midpoint_probe;
 pub mod named_recall;
 pub mod pg_detail;

@@ -19,6 +19,7 @@ use crate::hook::pyfmt::{
     J, collapse, dumps_compact, head_chars, path_str, rstrip, splitlines, strip, utf8_error_text,
 };
 use crate::hook::{Crash, Env, Outcome};
+use crate::lock_file::open_after_making;
 use crate::verdict_window::py_repr;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -352,11 +353,7 @@ pub fn execute(
         )));
     }
     let lock_path = cfg.lock_dir.join(format!("{name}.lock"));
-    let handle: File = match OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&lock_path)
-    {
+    let handle: File = match open_after_making(&lock_path, OpenOptions::new().append(true)) {
         Ok(handle) => handle,
         Err(e) => {
             return Ok(failed(format!(
@@ -481,6 +478,24 @@ mod tests {
             tail: tail.to_owned(),
             posted_ts: ts.map(str::to_owned),
         })
+    }
+
+    #[test]
+    fn the_cards_cron_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            lock_dir: tmp.path().join("card-locks"),
+            env_file: tmp.path().join(".env"),
+            timeout_s: 30.0,
+        };
+        fs::write(&cfg.env_file, format!("{TOKEN_NAME}=fake\n")).unwrap();
+        let _lost = crate::lock_file::LockFileLost::between_the_opens();
+        let over = ["true".to_owned()];
+        let answer = execute(CARDS[0].0, &cfg, Some(&over), std::env::current_exe()).unwrap();
+        assert!(matches!(
+            answer,
+            Answer::Ran(Ran { error: Some(why), .. }) if why.starts_with("lock unavailable: ")
+        ));
     }
 
     #[test]

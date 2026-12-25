@@ -31,6 +31,7 @@ use crate::card::view::press::{
 use crate::card::wire::decode;
 use crate::hook::pyfmt::{J, collapse, dumps};
 use crate::hook::{Env, Outcome};
+use crate::lock_file::open_after_making;
 use crate::slack;
 use crate::weekly::Clock;
 use futures_util::FutureExt as _;
@@ -691,12 +692,10 @@ impl Handler<'_> {
         let dir = self.state.join("cards");
         let card_ts = card.card_ts;
         let opened = std::fs::create_dir_all(&dir).and_then(|()| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join(super::tidy::card_lock(card_ts)))
+            open_after_making(
+                &dir.join(super::tidy::card_lock(card_ts)),
+                std::fs::OpenOptions::new().read(true).write(true),
+            )
         });
         let file = match opened {
             Ok(file) => file,
@@ -1989,6 +1988,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use crate::card::press::tidy::AFTER_OPEN;
+    use crate::lock_file::{BETWEEN, LockFileLost};
 
     fn line(key: &str) -> String {
         format!("{{\"{key}\": [{{\"type\": \"divider\"}}]}}\n")
@@ -2019,6 +2019,64 @@ mod tests {
 
     fn no_hook() {
         AFTER_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[tokio::test]
+    async fn the_cards_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs(&[("HOME", tmp.path().to_str().unwrap())]);
+        let seat = Seat::missing();
+        let mut handler = Handler {
+            env: &env,
+            live: Live::new(&env, chrono::Utc::now()).unwrap(),
+            owner: String::new(),
+            lang: "en".to_owned(),
+            seat: &seat,
+            now: 0.0,
+            answerable_hours: 23.0,
+            row_window: "24".to_owned(),
+            state: tmp.path().to_owned(),
+            out: Outcome::default(),
+            lock_wait: std::time::Duration::from_secs(1),
+            ident: ("1.2".to_owned(), 0),
+            closed: false,
+            effect_done: false,
+            redraw_failed: None,
+            lock_failed: None,
+        };
+        let card = Card {
+            channel: "C",
+            card_ts: "1.2",
+            idx: 0,
+        };
+        let lost = LockFileLost::between_the_opens();
+        assert!(matches!(handler.card_lock(&card).await, Held::Without));
+        drop(lost);
+        assert!(matches!(handler.card_lock(&card).await, Held::Lock(_)));
+    }
+
+    #[test]
+    fn a_claim_whose_name_goes_while_it_is_taken_is_tried_again_and_then_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        // how many takes lose the name between the two opens
+        let take = |losses: u32| {
+            let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = opens.clone();
+            BETWEEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                    seen.set(seen.get() + 1);
+                    if seen.get() <= losses {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }));
+            });
+            let taken = Claim::take(tmp.path(), "press-1-1");
+            BETWEEN.with(|h| *h.borrow_mut() = None);
+            (taken, opens.get())
+        };
+        assert!(matches!(take(3), (Ok(Taken::Fresh(_)), 4)));
+        // never an error: an error is what draws the failed mark on the row
+        assert!(matches!(take(u32::MAX), (Ok(Taken::Busy), 4)));
     }
 
     #[test]

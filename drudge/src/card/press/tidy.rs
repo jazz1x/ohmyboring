@@ -17,6 +17,8 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::lock_file::{make_then_open, open_after_making};
+
 /// The press's own folder inside a configured state directory.
 pub const OWN_DIR: &str = "boring-card-press";
 /// The suffix of a claim whose effects ran.
@@ -214,13 +216,7 @@ fn cap_log(state: &Path) -> bool {
     if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    let Ok(held) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)
-    else {
+    let Ok(held) = open_after_making(&lock, OpenOptions::new().read(true).write(true)) else {
         return false;
     };
     if held.try_lock().is_err() {
@@ -314,18 +310,23 @@ thread_local! {
 /// file that was locked: a name can be given to another file between the open and the lock, and
 /// an inode number is reused at once on some file systems, so the check is on the name, after.
 pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
-    let open = |append: bool| {
-        OpenOptions::new()
-            .read(true)
-            .append(append)
-            .create(create && append)
-            .truncate(false)
-            .open(path)
+    let how = |append: bool| {
+        let mut how = OpenOptions::new();
+        how.read(true).append(append);
+        how
     };
-    // a file nobody may write to (read-only) is still locked and read: only appending is lost
-    let file = match open(true) {
-        Err(e) if !create && e.kind() == std::io::ErrorKind::PermissionDenied => open(false)?,
-        other => other?,
+    let file = if create {
+        match make_then_open(path, &how(true))? {
+            // renamed or removed between the two opens: a name that moved, like the one below
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Locked::Moved),
+            opened => opened?,
+        }
+    } else {
+        // a file nobody may write to (read-only) is still locked and read: only appending is lost
+        match how(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => how(false).open(path)?,
+            other => other?,
+        }
     };
     #[cfg(test)]
     AFTER_OPEN.with(|h| {
@@ -366,6 +367,7 @@ pub fn unfinished_events(state: &Path, now: SystemTime) -> Vec<(PathBuf, String,
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::lock_file::{BETWEEN, LockFileLost};
 
     const DAY: Duration = Duration::from_hours(24);
 
@@ -429,6 +431,20 @@ mod tests {
         assert_eq!(tidy(tmp.path(), now(), claim_keep(23.0)).removed, 0);
         AFTER_OPEN.with(|h| *h.borrow_mut() = None);
         assert_eq!(std::fs::read_to_string(&claim).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_name_gone_between_the_two_opens_has_moved_and_other_absences_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        BETWEEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|p: &Path| std::fs::remove_file(p).unwrap()));
+        });
+        let gone = lock_path(&tmp.path().join("press-1-1"), true);
+        BETWEEN.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(gone, Ok(Locked::Moved)));
+        // no folder to make it in, and nothing to open without making: still errors
+        assert!(lock_path(&tmp.path().join("no-folder/press-1-1"), true).is_err());
+        assert!(lock_path(&tmp.path().join("press-1-2"), false).is_err());
     }
 
     #[test]
@@ -660,6 +676,18 @@ mod tests {
         assert_eq!(std::fs::metadata(&log).unwrap().len(), before);
         drop(holder);
         assert!(tidy(tmp.path(), now(), claim_keep(23.0)).log_cut);
+    }
+
+    #[test]
+    fn the_log_cuts_lock_is_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = "boring-card: a press line of some length\n";
+        let n = usize::try_from(LOG_CAP).unwrap() / line.len() + 10;
+        std::fs::write(tmp.path().join("press.log"), line.repeat(n)).unwrap();
+        let lost = LockFileLost::between_the_opens();
+        assert!(!cap_log(tmp.path()));
+        drop(lost);
+        assert!(cap_log(tmp.path()));
     }
 
     #[test]
