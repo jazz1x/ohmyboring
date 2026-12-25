@@ -6,11 +6,12 @@ use crate::vault::split_frontmatter;
 use crate::worker::{lock, mirror};
 use crate::{hook::markers, steward};
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const COMPONENT: &str = "entity-curator";
 const MAX_PICKS: usize = 4;
@@ -19,11 +20,28 @@ const ATTACH_RANK: usize = 3;
 const MAX_CANDIDATES: usize = 10;
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(180);
+const RECORD_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT_SECS: u64 = 24 * 60 * 60;
 
 enum Fault {
     Stop(String),
     Note(String),
     Unknown(String),
+    Broken(String),
+}
+
+enum PostError {
+    Status(u16),
+    Other(String),
+}
+
+impl PostError {
+    fn text(&self, what: &str) -> String {
+        match self {
+            Self::Status(code) => format!("{what}: HTTP {code}"),
+            Self::Other(why) => format!("{what}: {why}"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -44,9 +62,17 @@ struct Note {
     concepts: Vec<String>,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    last: u64,
+    #[serde(default)]
+    waiting: BTreeMap<u64, u64>,
+}
+
 struct Curator {
     client: reqwest::Client,
     door: String,
+    sink: String,
     llm: LlmSettings,
 }
 
@@ -160,15 +186,17 @@ impl Curator {
         body: &Value,
         key: &str,
         timeout: Duration,
-    ) -> Result<Value, Fault> {
-        let mut request = self.client.post(&url).timeout(timeout).json(body);
+    ) -> Result<Value, PostError> {
+        let mut request = self.client.post(url).timeout(timeout).json(body);
         if !key.is_empty() {
             request = request.bearer_auth(key);
         }
-        let stop = |e: reqwest::Error| Fault::Stop(format!("{url}: {e}"));
-        let reply = request.send().await.map_err(stop)?;
-        let reply = reply.error_for_status().map_err(stop)?;
-        reply.json().await.map_err(stop)
+        let other = |e: reqwest::Error| PostError::Other(e.without_url().to_string());
+        let reply = request.send().await.map_err(other)?;
+        if !reply.status().is_success() {
+            return Err(PostError::Status(reply.status().as_u16()));
+        }
+        reply.json().await.map_err(other)
     }
 
     async fn entity(&self, arguments: Value) -> Result<Value, Fault> {
@@ -177,19 +205,20 @@ impl Curator {
             "params": {"name": "entity", "arguments": arguments},
         });
         let url = format!("{}/mcp", self.door);
-        let mut reply = self.post(url, &body, "", ENGINE_TIMEOUT).await?;
+        let mut reply = self
+            .post(url, &body, "", ENGINE_TIMEOUT)
+            .await
+            .map_err(|e| Fault::Stop(e.text("entity")))?;
         if let Some(error) = reply.get("error") {
             let message = error.get("message").and_then(Value::as_str).unwrap_or("");
             let text = format!("entity: {error}");
-            return Err(
-                if error.get("code").and_then(Value::as_i64) == Some(-32602)
-                    && message.contains("no note with source_path")
-                {
+            return Err(match error.get("code").and_then(Value::as_i64) {
+                Some(-32602) if message.contains("no note with source_path") => {
                     Fault::Unknown(text)
-                } else {
-                    Fault::Stop(text)
-                },
-            );
+                }
+                Some(-32603) => Fault::Broken(text),
+                _ => Fault::Stop(text),
+            });
         }
         match reply.pointer_mut("/result/structuredContent") {
             Some(content) => Ok(content.take()),
@@ -210,7 +239,13 @@ impl Curator {
         );
         let reply = self
             .post(url, &body, &self.llm.api_key, MODEL_TIMEOUT)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                PostError::Status(400..=499) if !matches!(e, PostError::Status(408 | 429)) => {
+                    Fault::Note(e.text("model"))
+                }
+                _ => Fault::Stop(e.text("model")),
+            })?;
         let message = reply
             .pointer("/choices/0/message")
             .ok_or_else(|| Fault::Stop("model: no choices[0].message".to_owned()))?;
@@ -275,10 +310,22 @@ impl Curator {
             ("same", json!(same)),
         ])
     }
+
+    async fn record(&self, event: &str, fields: &[(&str, Value)]) -> Result<(), String> {
+        let status = if event == "proposed" { "ok" } else { event };
+        events::send_to_engine(
+            &self.client,
+            &self.sink,
+            (COMPONENT, event, status),
+            fields,
+            RECORD_TIMEOUT,
+        )
+        .await
+    }
 }
 
-fn wiki_notes(wiki: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    let mut notes = Vec::new();
+fn wiki_notes(wiki: &Path) -> Result<BTreeMap<u64, PathBuf>> {
+    let mut notes = BTreeMap::new();
     let entries = std::fs::read_dir(wiki).with_context(|| format!("read {}", wiki.display()))?;
     for entry in entries {
         let path = entry
@@ -290,37 +337,135 @@ fn wiki_notes(wiki: &Path) -> Result<Vec<(u64, PathBuf)>> {
             .and_then(|n| n.strip_prefix("wiki-")?.strip_suffix(".md"))
             .and_then(|n| n.parse::<u64>().ok());
         if let Some(number) = number {
-            notes.push((number, path));
+            notes.insert(number, path);
         }
     }
-    notes.sort();
     Ok(notes)
 }
 
-fn read_last(state: &Path) -> Result<Option<u64>> {
-    #[derive(Deserialize)]
-    struct State {
-        last: u64,
-    }
-    let text = match std::fs::read_to_string(state) {
+fn read_state(path: &Path) -> Result<Option<State>> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", state.display())),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let parsed: State =
-        serde_json::from_str(&text).with_context(|| format!("parse {}", state.display()))?;
-    Ok(Some(parsed.last))
+    let state = serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(state))
 }
 
-fn write_last(state: &Path, last: u64) -> Result<()> {
-    let tmp = state.with_extension("json.tmp");
-    std::fs::write(&tmp, json!({"last": last}).to_string())
-        .and_then(|()| std::fs::rename(&tmp, state))
-        .with_context(|| format!("write {}", state.display()))
+fn write_state(path: &Path, state: &State) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(state).context("encode the state")?;
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn seconds_since_epoch(time: SystemTime) -> Result<u64> {
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .context("a time before 1970")?
+        .as_secs())
+}
+
+struct Pass {
+    curator: Curator,
+    state_path: PathBuf,
+    state: State,
+    tally: Tally,
+}
+
+impl Pass {
+    async fn note(&mut self, number: u64, path: Option<&Path>, wiki: &Path) -> Result<()> {
+        let path = path.map_or_else(
+            || wiki.join(format!("wiki-{number:011}.md")),
+            Path::to_path_buf,
+        );
+        let source_path = path.to_string_lossy();
+        let started = Instant::now();
+        let looked = self.curator.look(&path, &source_path).await;
+        let mut stop = None;
+        let (event, mut fields) = match looked {
+            Ok(fields) => ("proposed", fields),
+            Err(Fault::Note(why)) => ("failed", vec![("error", json!(why))]),
+            Err(Fault::Stop(why)) => {
+                stop = Some(why.clone());
+                ("failed", vec![("error", json!(why))])
+            }
+            Err(fault @ (Fault::Unknown(_) | Fault::Broken(_))) => {
+                let born = match self.state.waiting.get(&number) {
+                    Some(born) => *born,
+                    None => seconds_since_epoch(
+                        std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .with_context(|| format!("age of {}", path.display()))?,
+                    )?,
+                };
+                if seconds_since_epoch(SystemTime::now())?.saturating_sub(born) < WAIT_SECS {
+                    self.state.waiting.insert(number, born);
+                    return self.advance(number);
+                }
+                match fault {
+                    Fault::Broken(why) => ("failed", vec![("error", json!(why))]),
+                    Fault::Unknown(why) | Fault::Stop(why) | Fault::Note(why) => {
+                        ("skipped", vec![("error", json!(why))])
+                    }
+                }
+            }
+        };
+        let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let about = [
+            ("source_path", json!(source_path)),
+            ("model", json!(self.curator.llm.model)),
+            ("took_ms", json!(took)),
+        ];
+        fields.extend(about.clone());
+        let mut accepted = self.curator.record(event, &fields).await;
+        if stop.is_none()
+            && let Err(e) = &accepted
+        {
+            let why = format!("the engine did not accept the record: {e}");
+            let mut row = vec![("error", json!(why))];
+            row.extend(about);
+            accepted = self.curator.record("failed", &row).await;
+            stop = Some(why);
+        }
+        if let Some(why) = stop {
+            let unrecorded = accepted
+                .err()
+                .map(|e| format!("; the failed row was not accepted: {e}"))
+                .unwrap_or_default();
+            anyhow::bail!("stopped at wiki note {number}: {why}{unrecorded}");
+        }
+        match event {
+            "proposed" => self.tally.proposed += 1,
+            "skipped" => self.tally.skipped += 1,
+            _ => self.tally.failed += 1,
+        }
+        self.state.waiting.remove(&number);
+        self.advance(number)
+    }
+
+    fn advance(&mut self, number: u64) -> Result<()> {
+        self.state.last = self.state.last.max(number);
+        write_state(&self.state_path, &self.state)
+    }
 }
 
 async fn tick(env: &Env, cfg: &BoringConfig, limit: usize, out: &mut Outcome) -> Result<()> {
-    let _held = match lock::acquire_file(env, "curate.lock").map_err(|c| anyhow::anyhow!(c.0))? {
+    anyhow::ensure!(
+        env.in_container(),
+        "runs only inside the container (BORING_IN_CONTAINER is not set): note paths on a host do \
+         not match the engine's"
+    );
+    let sink = events::sink_url(env)
+        .filter(|_| env.nonempty("BORING_EVENT_ISOLATED_LOG").is_none())
+        .context(
+            "sending events to the engine is off (BORING_EVENT_SINK, BORING_EVENT_DB_MIRROR or \
+             BORING_EVENT_ISOLATED_LOG), so nothing can be recorded",
+        )?;
+    let env = mirror::view_of(env);
+    let _held = match lock::acquire_file(&env, "curate.lock").map_err(|c| anyhow::anyhow!(c.0))? {
         Ok(held) => held,
         Err(why) => {
             out.stdout = format!("curate: {why}; nothing done\n");
@@ -329,76 +474,67 @@ async fn tick(env: &Env, cfg: &BoringConfig, limit: usize, out: &mut Outcome) ->
     };
     let wiki = steward::wiki_dir(None, &|name| env.get(name).map(str::to_owned))?;
     let notes = wiki_notes(&wiki)?;
-    let state = markers::mark_dir(env).join("curate.json");
-    let Some(mut last) = read_last(&state)? else {
-        out.stdout = match notes.last() {
-            Some((newest, _)) => {
-                write_last(&state, *newest)?;
+    let state_path = markers::mark_dir(&env).join("curate.json");
+    let Some(state) = read_state(&state_path)? else {
+        out.stdout = match notes.keys().next_back() {
+            Some(&newest) => {
+                let first = State {
+                    last: newest,
+                    waiting: BTreeMap::new(),
+                };
+                write_state(&state_path, &first)?;
                 format!("curate: first run, starting after wiki note {newest}\n")
             }
             None => "curate: no wiki notes yet\n".to_owned(),
         };
         return Ok(());
     };
-    let curator = Curator {
-        client: reqwest::Client::new(),
-        door: env.door_url().trim_end_matches('/').to_owned(),
-        llm: LlmSettings::resolve(cfg, env),
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("http client")?;
+    let queue: Vec<u64> = state
+        .waiting
+        .keys()
+        .copied()
+        .chain(
+            notes
+                .keys()
+                .copied()
+                .filter(|n| *n > state.last)
+                .take(limit),
+        )
+        .collect();
+    let mut pass = Pass {
+        curator: Curator {
+            client,
+            door: env.door_url().trim_end_matches('/').to_owned(),
+            sink,
+            llm: LlmSettings::resolve(cfg, &env),
+        },
+        state_path,
+        state,
+        tally: Tally::default(),
     };
-    let after = last;
-    let mut tally = Tally::default();
-    for (number, path) in notes.iter().filter(|(n, _)| *n > after).take(limit) {
-        let source_path = path.to_string_lossy();
-        let started = Instant::now();
-        let (event, status, mut fields, stopped) = match curator.look(path, &source_path).await {
-            Ok(fields) => {
-                tally.proposed += 1;
-                ("proposed", "ok", fields, None)
-            }
-            Err(Fault::Unknown(why)) => {
-                tally.skipped += 1;
-                ("skipped", "skipped", vec![("error", json!(why))], None)
-            }
-            Err(Fault::Note(why)) => {
-                tally.failed += 1;
-                ("failed", "failed", vec![("error", json!(why))], None)
-            }
-            Err(Fault::Stop(why)) => {
-                tally.failed += 1;
-                (
-                    "failed",
-                    "failed",
-                    vec![("error", json!(why))],
-                    Some(why.clone()),
-                )
-            }
-        };
-        let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        fields.extend([
-            ("source_path", json!(source_path)),
-            ("model", json!(curator.llm.model)),
-            ("took_ms", json!(took)),
-        ]);
-        events::append(env, COMPONENT, event, status, &fields, out)
-            .await
-            .context("record the event")?;
-        if let Some(why) = stopped {
-            anyhow::bail!("stopped at wiki note {number}: {why}");
-        }
-        write_last(&state, *number)?;
-        last = *number;
+    for number in queue {
+        pass.note(number, notes.get(&number).map(PathBuf::as_path), &wiki)
+            .await?;
     }
     out.stdout = format!(
-        "curate: proposed={} skipped={} failed={} last={last}\n",
-        tally.proposed, tally.skipped, tally.failed
+        "curate: proposed={} skipped={} failed={} waiting={} last={}\n",
+        pass.tally.proposed,
+        pass.tally.skipped,
+        pass.tally.failed,
+        pass.state.waiting.len(),
+        pass.state.last
     );
     Ok(())
 }
 
 pub async fn run(env: &Env, cfg: &BoringConfig, limit: usize) -> Outcome {
-    let env = mirror::view_of(env);
     let mut out = Outcome::default();
-    if let Err(e) = tick(&env, cfg, limit, &mut out).await {
+    if let Err(e) = tick(env, cfg, limit, &mut out).await {
         out.warn(&format!("curate: {e:#}"));
         out.exit = 1;
     }
@@ -409,104 +545,143 @@ pub async fn run(env: &Env, cfg: &BoringConfig, limit: usize) -> Outcome {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use axum::{Json, Router, extract::State, routing::post};
+    use axum::extract::State as Shared;
+    use axum::http::{StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::{Json, Router, routing::post};
     use std::process::Command;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard};
 
-    const SLUGS: [&str; 10] = [
-        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet",
+    const SLUGS: [&str; 12] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima",
     ];
 
     #[derive(Default)]
-    struct Seen {
+    struct Fake {
         prompts: Vec<String>,
         bodies: Vec<Value>,
         events: Vec<Value>,
-        entity_calls: usize,
+        requests: usize,
+        replies: Vec<String>,
+        chat_statuses: Vec<u16>,
+        events_status: Option<u16>,
+        events_delay: Duration,
+        unknown: Vec<String>,
+        broken: Vec<String>,
+        candidates: Option<usize>,
+        redirect_mcp: Option<String>,
+        redirect_chat: Option<String>,
     }
 
-    #[derive(Clone)]
-    struct Fake {
-        seen: Arc<Mutex<Seen>>,
-        replies: Arc<Mutex<Vec<String>>>,
+    type Handle = Arc<Mutex<Fake>>;
+
+    fn redirect(to: &str) -> Response {
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, to.to_owned())],
+        )
+            .into_response()
     }
 
-    async fn mcp(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
-        fake.seen.lock().unwrap().entity_calls += 1;
+    async fn mcp(Shared(handle): Shared<Handle>, Json(body): Json<Value>) -> Response {
+        let mut fake = handle.lock().unwrap();
+        fake.requests += 1;
+        if let Some(to) = &fake.redirect_mcp {
+            return redirect(to);
+        }
         let args = &body["params"]["arguments"];
+        let error = |code: i64, message: &str| {
+            Json(json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}}))
+                .into_response()
+        };
         let content = if let Some(name) = args["name"].as_str() {
             json!({"found": true, "note_count": if name.starts_with("fresh") { 1 } else { 7 }})
         } else {
+            let path = args["source_path"].as_str().unwrap();
+            if fake.unknown.iter().any(|n| path.ends_with(n)) {
+                return error(-32602, "entity: no note with source_path \"x\"");
+            }
+            if fake.broken.iter().any(|n| path.ends_with(n)) {
+                return error(-32603, "entity: store read failed");
+            }
             let candidates: Vec<Value> = SLUGS
                 .iter()
-                .zip([
-                    0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90_f64,
-                ])
+                .take(fake.candidates.unwrap_or(10))
+                .zip((0_i32..).map(|i| 0.99 - f64::from(i) / 100.0))
                 .map(|(slug, score)| json!({"slug": slug, "score": score}))
                 .collect();
             json!({"candidates": candidates})
         };
         Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": content}}))
+            .into_response()
     }
 
-    async fn chat(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
+    async fn chat(Shared(handle): Shared<Handle>, Json(body): Json<Value>) -> Response {
+        let mut fake = handle.lock().unwrap();
+        fake.requests += 1;
+        if let Some(to) = &fake.redirect_chat {
+            return redirect(to);
+        }
         let prompt = body["messages"][0]["content"].as_str().unwrap().to_owned();
         let same = prompt.starts_with("Below are NEW");
-        let mut seen = fake.seen.lock().unwrap();
-        seen.prompts.push(prompt);
-        seen.bodies.push(body);
-        drop(seen);
-        let queued = {
-            let mut replies = fake.replies.lock().unwrap();
-            (!replies.is_empty()).then(|| replies.remove(0))
+        fake.prompts.push(prompt);
+        fake.bodies.push(body);
+        if !fake.chat_statuses.is_empty() {
+            return StatusCode::from_u16(fake.chat_statuses.remove(0))
+                .unwrap()
+                .into_response();
+        }
+        let reply = if !fake.replies.is_empty() {
+            fake.replies.remove(0)
+        } else if same {
+            json!({"same": [
+                {"new": "fresh-name", "existing": "bravo"},
+                {"new": "fresh-name", "existing": "nowhere"},
+                {"new": "old", "existing": "alpha"},
+            ]})
+            .to_string()
+        } else {
+            "Sure: {\"picks\": [\"delta\", \"charlie\", \"nowhere\"]}".to_owned()
         };
-        let reply = queued.unwrap_or_else(|| {
-            if same {
-                json!({"same": [
-                    {"new": "fresh-name", "existing": "bravo"},
-                    {"new": "fresh-name", "existing": "nowhere"},
-                    {"new": "old", "existing": "alpha"},
-                ]})
-                .to_string()
-            } else {
-                "Sure: {\"picks\": [\"delta\", \"charlie\", \"nowhere\"]}".to_owned()
-            }
-        });
-        Json(json!({"choices": [{"message": {"content": reply}}]}))
+        Json(json!({"choices": [{"message": {"content": reply}}]})).into_response()
     }
 
-    async fn record(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
-        fake.seen.lock().unwrap().events.push(body);
-        Json(json!({}))
+    async fn event(Shared(handle): Shared<Handle>, Json(body): Json<Value>) -> Response {
+        let (status, delay) = {
+            let mut fake = handle.lock().unwrap();
+            fake.requests += 1;
+            fake.events.push(body);
+            (fake.events_status.unwrap_or(200), fake.events_delay)
+        };
+        tokio::time::sleep(delay).await;
+        StatusCode::from_u16(status).unwrap().into_response()
     }
 
-    async fn serve() -> (String, Fake) {
-        let fake = Fake {
-            seen: Arc::default(),
-            replies: Arc::default(),
-        };
+    async fn serve() -> (String, Handle) {
+        let handle = Handle::default();
         let app = Router::new()
             .route("/mcp", post(mcp))
             .route("/v1/chat/completions", post(chat))
-            .route("/events", post(record))
-            .with_state(fake.clone());
+            .route("/events", post(event))
+            .with_state(handle.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (url, fake)
+        (url, handle)
     }
 
     struct Scene {
         tmp: tempfile::TempDir,
         env: Env,
         cfg: BoringConfig,
-        fake: Fake,
+        handle: Handle,
         url: String,
     }
 
     impl Scene {
         async fn new() -> Self {
-            let (url, fake) = serve().await;
+            let (url, handle) = serve().await;
             let tmp = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(tmp.path().join("vault/wiki")).unwrap();
             let config = tmp.path().join("boring.json");
@@ -523,17 +698,22 @@ mod tests {
                 ),
                 ("BORING_DOOR_URL", &url),
                 ("BORING_CONFIG", config.to_str().unwrap()),
-                ("BORING_EVENT_SINK_TIMEOUT", "5"),
-            ]);
+                ("BORING_IN_CONTAINER", "1"),
+            ])
+            .with_host_mount(tmp.path().join("host").to_str().unwrap());
             let mut cfg = BoringConfig::default();
             cfg.llm.model = "stand-in".to_owned();
             Self {
                 tmp,
                 env,
                 cfg,
-                fake,
+                handle,
                 url,
             }
+        }
+
+        fn fake(&self) -> MutexGuard<'_, Fake> {
+            self.handle.lock().unwrap()
         }
 
         fn note(&self, number: u64, concepts: &str) -> PathBuf {
@@ -552,13 +732,21 @@ mod tests {
             path
         }
 
-        fn last(&self) -> Option<u64> {
-            read_last(&markers::mark_dir(&self.env).join("curate.json")).unwrap()
+        fn state_file(&self) -> PathBuf {
+            markers::mark_dir(&mirror::view_of(&self.env)).join("curate.json")
+        }
+
+        fn state(&self) -> State {
+            read_state(&self.state_file()).unwrap().unwrap()
+        }
+
+        fn waiting(&self) -> Vec<u64> {
+            self.state().waiting.into_keys().collect()
         }
 
         async fn started(&self) {
             self.note(1, "[]");
-            assert_eq!(run(&self.env, &self.cfg, 20).await.exit, 0);
+            assert_eq!(self.pass().await.exit, 0);
         }
 
         async fn pass(&self) -> Outcome {
@@ -566,7 +754,18 @@ mod tests {
         }
 
         fn events(&self) -> Vec<Value> {
-            self.fake.seen.lock().unwrap().events.clone()
+            self.fake().events.clone()
+        }
+
+        fn kinds(&self) -> Vec<String> {
+            self.events()
+                .iter()
+                .map(|e| e["event"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn spool(&self) -> PathBuf {
+            PathBuf::from(events::spool_path(&self.env))
         }
     }
 
@@ -577,9 +776,8 @@ mod tests {
         scene.note(5, "[]");
         let out = scene.pass().await;
         assert_eq!(out.exit, 0, "{}", out.stderr);
-        assert_eq!(scene.last(), Some(5));
-        let seen = scene.fake.seen.lock().unwrap();
-        assert!(seen.prompts.is_empty() && seen.events.is_empty() && seen.entity_calls == 0);
+        assert_eq!(scene.state().last, 5);
+        assert_eq!(scene.fake().requests, 0);
     }
 
     #[tokio::test]
@@ -600,7 +798,11 @@ mod tests {
             json!([{"new": "fresh-name", "existing": "bravo"}])
         );
         assert_eq!(event["candidates"][0]["slug"], "alpha");
-        let bodies = &scene.fake.seen.lock().unwrap().bodies;
+        assert_eq!(
+            event["otel"]["attributes"]["would_attach"],
+            json!(["charlie"])
+        );
+        let bodies = &scene.fake().bodies;
         assert_eq!(bodies[0]["model"], "stand-in");
         assert_eq!(bodies[0]["reasoning_effort"], "none");
         assert_eq!(bodies[0]["temperature"], 0);
@@ -617,7 +819,7 @@ mod tests {
         assert_eq!(scene.events().len(), 2);
         assert_eq!(scene.pass().await.exit, 0);
         assert_eq!(scene.events().len(), 2);
-        assert_eq!(scene.last(), Some(3));
+        assert_eq!(scene.state().last, 3);
     }
 
     #[tokio::test]
@@ -631,43 +833,206 @@ mod tests {
             .with_var("BORING_LLM_BASE_URL", "http://127.0.0.1:9/v1");
         let out = run(&env, &scene.cfg, 20).await;
         assert_eq!(out.exit, 1, "{}", out.stdout);
-        assert_eq!(scene.last(), Some(1));
-        let events = scene.events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["event"], "failed");
+        assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+        assert_eq!(scene.state().last, 1);
+        assert_eq!(scene.kinds(), ["failed"]);
     }
 
     #[tokio::test]
-    async fn an_event_that_cannot_be_written_keeps_the_number() {
-        let scene = Scene::new().await;
-        scene.started().await;
-        scene.note(2, "[]");
-        let env = scene
-            .env
-            .with_var("BORING_EVENT_SINK", "spool")
-            .with_var("BORING_EVENT_LOG", scene.tmp.path().to_str().unwrap());
-        assert_eq!(run(&env, &scene.cfg, 20).await.exit, 1);
-        assert_eq!(scene.last(), Some(1));
-    }
-
-    #[tokio::test]
-    async fn a_reply_that_is_not_json_does_not_block_the_next_note() {
+    async fn a_record_the_engine_refuses_keeps_the_number_and_spools_nothing() {
         let scene = Scene::new().await;
         scene.started().await;
         scene.note(2, "[]");
         scene.note(3, "[]");
-        scene
-            .fake
-            .replies
-            .lock()
-            .unwrap()
-            .push("I cannot tell.".to_owned());
+        scene.fake().events_status = Some(500);
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 1, "{}", out.stdout);
+        assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+        assert_eq!(scene.state().last, 1);
+        assert_eq!(scene.kinds(), ["proposed", "failed"]);
+        assert!(!scene.spool().exists());
+    }
+
+    #[tokio::test]
+    async fn a_slow_engine_gets_one_row_and_the_number_moves() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.fake().events_delay = Duration::from_millis(800);
         let out = scene.pass().await;
         assert_eq!(out.exit, 0, "{}", out.stderr);
-        let events = scene.events();
-        assert_eq!(events[0]["event"], "failed");
-        assert_eq!(events[1]["event"], "proposed");
-        assert_eq!(scene.last(), Some(3));
+        assert_eq!(scene.kinds(), ["proposed"]);
+        assert_eq!(scene.state().last, 2);
+        assert!(!scene.spool().exists());
+    }
+
+    #[tokio::test]
+    async fn sending_turned_off_stops_at_the_start() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        let env = scene.env.with_var("BORING_EVENT_SINK", "spool");
+        let out = run(&env, &scene.cfg, 20).await;
+        assert_eq!(out.exit, 1);
+        assert!(out.stderr.contains("BORING_EVENT_SINK"), "{}", out.stderr);
+        assert_eq!(scene.state().last, 1);
+        assert_eq!(scene.fake().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_note_waits_and_is_proposed_once_indexed() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.note(3, "[]");
+        scene.fake().unknown = vec!["wiki-00000000002.md".to_owned()];
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert_eq!(scene.kinds(), ["proposed"]);
+        assert_eq!(scene.waiting(), [2]);
+        assert_eq!(scene.state().last, 3);
+        scene.fake().unknown.clear();
+        assert_eq!(scene.pass().await.exit, 0);
+        assert_eq!(scene.kinds(), ["proposed", "proposed"]);
+        let path = scene.events()[1]["source_path"].clone();
+        assert!(path.as_str().unwrap().ends_with("wiki-00000000002.md"));
+        assert_eq!(scene.waiting().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_note_still_unknown_after_a_day_is_recorded_and_dropped() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        for number in [2, 3] {
+            let path = scene.note(number, "[]");
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_hours(25))
+                .unwrap();
+        }
+        scene.fake().unknown = vec!["wiki-00000000002.md".to_owned()];
+        scene.fake().broken = vec!["wiki-00000000003.md".to_owned()];
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert_eq!(scene.kinds(), ["skipped", "failed"]);
+        assert_eq!(scene.waiting().len(), 0);
+        assert_eq!(scene.state().last, 3);
+    }
+
+    #[tokio::test]
+    async fn a_broken_entity_read_waits_like_an_unknown_note() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.fake().broken = vec!["wiki-00000000002.md".to_owned()];
+        assert_eq!(scene.pass().await.exit, 0);
+        assert_eq!(scene.events().len(), 0);
+        assert_eq!(scene.waiting(), [2]);
+    }
+
+    #[tokio::test]
+    async fn a_model_400_on_one_note_does_not_block_the_next() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.note(3, "[]");
+        scene.fake().chat_statuses = vec![400];
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert_eq!(scene.kinds(), ["failed", "proposed"]);
+        assert_eq!(scene.state().last, 3);
+    }
+
+    #[tokio::test]
+    async fn a_model_429_stops_and_keeps_the_number() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.fake().chat_statuses = vec![429];
+        assert_eq!(scene.pass().await.exit, 1);
+        assert_eq!(scene.state().last, 1);
+    }
+
+    #[tokio::test]
+    async fn outside_the_container_nothing_is_touched() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        let before = std::fs::read(scene.state_file()).unwrap();
+        let env = scene.env.with_var("BORING_IN_CONTAINER", "0");
+        let out = run(&env, &scene.cfg, 20).await;
+        assert_eq!(out.exit, 1);
+        assert!(out.stderr.contains("BORING_IN_CONTAINER"), "{}", out.stderr);
+        assert_eq!(std::fs::read(scene.state_file()).unwrap(), before);
+        assert!(!scene.tmp.path().join(".cache").exists());
+        assert_eq!(scene.fake().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn a_broken_state_the_limit_and_extra_candidates() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.note(3, "[]");
+        scene.note(4, "[]");
+        std::fs::write(scene.state_file(), "{broken").unwrap();
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 1);
+        assert_eq!(std::fs::read(scene.state_file()).unwrap(), b"{broken");
+        assert_eq!(scene.fake().requests, 0);
+
+        std::fs::write(scene.state_file(), r#"{"last":1}"#).unwrap();
+        scene.fake().candidates = Some(12);
+        scene.fake().unknown = vec!["wiki-00000000002.md".to_owned()];
+        assert_eq!(run(&scene.env, &scene.cfg, 1).await.exit, 0);
+        assert_eq!(scene.state().last, 2);
+        assert_eq!(scene.events().len(), 0);
+        assert_eq!(run(&scene.env, &scene.cfg, 1).await.exit, 0);
+        assert_eq!(scene.state().last, 3);
+        assert_eq!(scene.waiting(), [2]);
+        assert_eq!(scene.events().len(), 1);
+        assert_eq!(
+            scene.events()[0]["candidates"].as_array().unwrap().len(),
+            10
+        );
+        let prompt = scene.fake().prompts[0].clone();
+        assert!(!prompt.contains("kilo") && !prompt.contains("lima"));
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_and_passwords_are_not_shown() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        let (other, outside) = serve().await;
+        let secret = |url: &str| url.replace("http://", "http://someone:s3cretpw@");
+        let env = scene
+            .env
+            .with_var("BORING_DOOR_URL", &secret(&scene.url))
+            .with_var("BORING_LLM_BASE_URL", &format!("{}/v1", secret(&scene.url)));
+        let mut shown = String::new();
+
+        scene.fake().redirect_chat = Some(format!("{other}/v1/chat/completions"));
+        let out = run(&env, &scene.cfg, 20).await;
+        assert_eq!(out.exit, 1, "{}", out.stdout);
+        shown.push_str(&out.stderr);
+
+        scene.fake().redirect_mcp = Some(format!("{other}/mcp"));
+        let out = run(&env, &scene.cfg, 20).await;
+        assert_eq!(out.exit, 1, "{}", out.stdout);
+        shown.push_str(&out.stderr);
+
+        let gone = env.with_var("BORING_DOOR_URL", "http://someone:s3cretpw@127.0.0.1:9");
+        let out = run(&gone, &scene.cfg, 20).await;
+        assert_eq!(out.exit, 1, "{}", out.stdout);
+        shown.push_str(&out.stderr);
+
+        assert_eq!(outside.lock().unwrap().requests, 0);
+        assert!(!shown.contains("s3cretpw"), "{shown}");
+        assert!(!Value::from(scene.events()).to_string().contains("s3cretpw"));
+        assert_eq!(scene.state().last, 1);
     }
 
     #[tokio::test]
@@ -684,10 +1049,10 @@ mod tests {
             .with_var("BORING_DISTILL_API_KEY", "not-a-key");
         let out = run(&env, &scene.cfg, 20).await;
         assert_eq!(out.exit, 0, "{}", out.stderr);
-        assert_eq!(outside.seen.lock().unwrap().prompts.len(), 0);
-        let seen = scene.fake.seen.lock().unwrap();
-        assert_eq!(seen.prompts.len(), 1, "{}", scene.url);
-        assert_eq!(seen.bodies[0]["model"], "stand-in");
+        assert_eq!(outside.lock().unwrap().requests, 0);
+        let fake = scene.fake();
+        assert_eq!(fake.prompts.len(), 1);
+        assert_eq!(fake.bodies[0]["model"], "stand-in");
     }
 
     #[tokio::test]
@@ -697,7 +1062,7 @@ mod tests {
         let path = scene.note(2, "[old, fresh-name]");
         let before = std::fs::read(&path).unwrap();
         assert_eq!(scene.pass().await.exit, 0);
-        assert_eq!(scene.events()[0]["event"], "proposed");
+        assert_eq!(scene.kinds(), ["proposed"]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
@@ -713,12 +1078,12 @@ mod tests {
         scene.started().await;
         let path = scene.note(2, "[]");
         assert_eq!(scene.pass().await.exit, 0);
-        let sent = scene.fake.seen.lock().unwrap().prompts[0].clone();
+        let sent = scene.fake().prompts[0].clone();
         let order = sent.rsplit_once("\n\nCANDIDATES: ").unwrap().1.to_owned();
         let mut sorted: Vec<&str> = order.split(", ").collect();
-        assert_ne!(sorted, SLUGS, "the prompt leans on the ranking");
+        assert_ne!(sorted, SLUGS[..10], "the prompt leans on the ranking");
         sorted.sort_unstable();
-        assert_eq!(sorted, SLUGS);
+        assert_eq!(sorted, SLUGS[..10]);
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/entity_pick.py");
         let python = Command::new("python3")
             .args(["-c", PY])
@@ -739,11 +1104,11 @@ mod tests {
     #[tokio::test]
     async fn a_held_lock_is_said_in_one_line() {
         let scene = Scene::new().await;
-        let _held = lock::acquire_file(&scene.env, "curate.lock")
+        let _held = lock::acquire_file(&mirror::view_of(&scene.env), "curate.lock")
             .unwrap()
             .unwrap();
         let out = scene.pass().await;
-        assert_eq!(out.exit, 0);
+        assert_eq!(out.exit, 0, "{}", out.stderr);
         assert_eq!(
             out.stdout,
             "curate: another tick holds the lock; nothing done\n"
