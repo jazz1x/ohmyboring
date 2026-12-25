@@ -161,6 +161,11 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Show what the engine's event rows recorded. Read-only
+    Report {
+        #[command(subcommand)]
+        sub: ReportCmd,
+    },
     /// Add the concepts a model picked (JSONL {source_path, picked:[slug]}) to each note's
     /// frontmatter `concepts:`, recording them under `concepts_proposed:`. The next sync reads the
     /// edges; the graph is not written here
@@ -616,6 +621,26 @@ fn finish(outcome: &drudge::hook::Outcome) -> ! {
 }
 
 #[derive(Subcommand)]
+enum ReportCmd {
+    /// What `drudge curate` would have attached to each new note
+    Curate {
+        #[arg(long)]
+        since_hours: Option<i64>,
+        /// engine address (env BORING_URL)
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// What the current and the candidate ranking picked for each past prompt
+    RecallRanking {
+        #[arg(long)]
+        since_hours: Option<i64>,
+        /// engine address (env BORING_URL)
+        #[arg(long)]
+        url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum CollectCmd {
     /// Codex sessions under ~/.codex/sessions → the distill queue (COLLECT_LIMIT per run, one lock)
     Codex {
@@ -806,6 +831,18 @@ async fn main() -> Result<()> {
                     &env,
                 )
                 .await
+            }
+        };
+        finish(&outcome);
+    }
+    if let Cmd::Report { sub } = &cli.cmd {
+        let env = drudge::hook::Env::from_process();
+        let outcome = match sub {
+            ReportCmd::Curate { since_hours, url } => {
+                drudge::report::curate(&env, url.as_deref(), *since_hours).await
+            }
+            ReportCmd::RecallRanking { since_hours, url } => {
+                drudge::report::recall_ranking(&env, url.as_deref(), *since_hours).await
             }
         };
         finish(&outcome);
@@ -1427,6 +1464,7 @@ async fn main() -> Result<()> {
         | Cmd::Steward { .. }
         | Cmd::LabelJudge { .. }
         | Cmd::Curate { .. }
+        | Cmd::Report { .. }
         | Cmd::EntityApply { .. }
         | Cmd::EntityRevert { .. }
         | Cmd::Hook { .. }

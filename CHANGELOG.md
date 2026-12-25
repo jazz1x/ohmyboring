@@ -5,7 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
-- **새 노트마다 붙일 엔티티와 같은 뜻 이름을 기록만 한다 (C-CURATE-RECORD1)** — `drudge curate`(크론 `memory-curate`, 20분)가 로컬 모델로 고른 것을 `event_log` 에 적고 `scripts/curate-report.py` 로 본다. 맞은 비율을 재기 전이라 노트·그래프·카드는 바꾸지 않는다.
+- **새 노트마다 붙일 엔티티와 같은 뜻 이름을 기록만 한다 (C-CURATE-RECORD1)** — `drudge curate`(크론 `memory-curate`, 20분)가 로컬 모델로 고른 것을 `event_log` 에 적고 `drudge report curate` 로 본다. 맞은 비율을 재기 전이라 노트·그래프·카드는 바꾸지 않는다.
+
+- **보기 스크립트 둘이 `drudge` 명령이 됐다 (C-PORT-REPORTS1)** — `drudge report curate` 와 `drudge report recall-ranking` 이 같은 글을 보여 주고, 파이썬 파일 둘과 그 시험은 지웠다.
 
 - **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
 

@@ -244,12 +244,10 @@ fn admin_dsn() -> Option<String> {
 }
 
 fn reader(url: &str) -> (bool, String) {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/recall-ranking.py");
-    let out = Command::new("python3")
-        .args([script, "--url", url])
-        .env("PYTHONDONTWRITEBYTECODE", "1")
+    let out = Command::new(env!("CARGO_BIN_EXE_drudge"))
+        .args(["report", "recall-ranking", "--url", url])
         .output()
-        .expect("python3");
+        .expect("drudge report");
     let text = [out.stdout, out.stderr].concat();
     (
         out.status.success(),

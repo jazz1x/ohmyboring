@@ -160,8 +160,6 @@ uv run --locked --extra memory python scripts/test_retention.py
 uv run --locked --extra memory python scripts/test_entity_pick.py
 uv run --locked --extra memory python scripts/test_self_verify_contract.py
 uv run --locked --extra memory python scripts/test_peek.py
-uv run --locked --extra memory python scripts/test_recall_ranking.py
-uv run --locked --extra memory python scripts/test_curate_report.py
 uv run --locked --extra memory python scripts/test_readme_locale_parity.py
 uv run --locked --extra memory python src/ohmyboring/recall/test_named.py
 uv run --locked --extra memory python src/ohmyboring/search/test_redact.py
