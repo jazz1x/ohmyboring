@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -275,6 +276,7 @@ def test_wire_hermes_adds_hint_and_weekly():
         (scripts / "run-repair-judge.sh").write_text("# stub", encoding="utf-8")
         (scripts / "run-advice-write.sh").write_text("# stub", encoding="utf-8")
         (scripts / "run-curate.sh").write_text("# stub", encoding="utf-8")
+        (scripts / "run-ingest-worker.sh").write_text("# stub", encoding="utf-8")
         card_plugin = scripts / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -456,6 +458,7 @@ def test_wire_hermes_missing_slack_briefing_has_no_side_effects():
         (source_dir / "run-repair-judge.sh").write_text("# stub\n", encoding="utf-8")
         (source_dir / "run-advice-write.sh").write_text("# stub\n", encoding="utf-8")
         (source_dir / "run-curate.sh").write_text("# stub\n", encoding="utf-8")
+        (source_dir / "run-ingest-worker.sh").write_text("# stub\n", encoding="utf-8")
         card_plugin = source_dir / "plugins" / "boring-card"
         card_plugin.mkdir(parents=True)
         (card_plugin / "plugin.yaml").write_text("name: boring-card\n", encoding="utf-8")
@@ -638,14 +641,20 @@ def test_install_hermes_plugin_sweeps_the_first_generation_leftovers():
             assert (dst / "plugin.yaml").read_text(encoding="utf-8") == f"name: {plugin_name}\n"
 
 
+def _stub_host_binary(omb):
+    binary = omb / "drudge" / "target" / "release" / "drudge"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return binary
+
+
 def test_install_codex_host_worker_macos_writes_launch_agent():
     """The default codex adapter creates a visible host-side collector schedule."""
     with tempfile.TemporaryDirectory() as d:
         fake_home = Path(d) / "home"
         omb = Path(d) / "omb"
-        collector = omb / "agents" / "codex" / "collect-sessions.py"
-        collector.parent.mkdir(parents=True)
-        collector.write_text("# stub", encoding="utf-8")
+        collector = _stub_host_binary(omb)
 
         def fake_expanduser(value):
             if value == "~":
@@ -672,19 +681,33 @@ def test_install_codex_host_worker_macos_writes_launch_agent():
         assert text == agent_wiring._codex_host_worker_plist(str(omb))
 
 
-def test_codex_host_worker_plist_pins_the_installing_interpreter():
-    """launchd's PATH is empty, so a bare `python3` resolves to Xcode's 3.9 and dies on import."""
+def test_codex_host_worker_runs_the_engine_collector_and_no_python():
     with tempfile.TemporaryDirectory() as d:
         omb = Path(d) / "omb"
-        collector = omb / "agents" / "codex" / "collect-sessions.py"
-        collector.parent.mkdir(parents=True)
-        collector.write_text("# stub", encoding="utf-8")
+        collector = _stub_host_binary(omb)
 
-        text = agent_wiring._codex_host_worker_plist(str(omb))
+        program = plistlib.loads(agent_wiring._codex_host_worker_plist(str(omb)).encode())["ProgramArguments"]
 
-        assert os.path.isabs(sys.executable)
-        assert f"<string>{sys.executable}</string>" in text
-        assert "<string>python3</string>" not in text
+        assert program[-3:] == [str(collector), "collect", "codex"]
+        assert not any("python" in part for part in program)
+
+
+def test_codex_host_worker_keeps_python_when_the_binary_cannot_collect():
+    """launchd's PATH is empty, so a bare `python3` resolves to Xcode's 3.9 and dies on import."""
+    for older_binary in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            omb = Path(d) / "omb"
+            collector = omb / "agents" / "codex" / "collect-sessions.py"
+            collector.parent.mkdir(parents=True)
+            collector.write_text("# stub", encoding="utf-8")
+            if older_binary:
+                _stub_host_binary(omb).write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+
+            text = agent_wiring._codex_host_worker_plist(str(omb))
+            program = plistlib.loads(text.encode())["ProgramArguments"]
+
+            assert os.path.isabs(sys.executable)
+            assert program[-2:] == [sys.executable, str(collector)]
 
 
 def test_next_cron_run_finds_next_monday():
@@ -727,7 +750,7 @@ def test_sync_hermes_cron_jobs_adds_managed_job():
         assert weekly["enabled"] is True
         assert weekly["deliver"] == "slack:test"
         worker = next(j for j in saved["jobs"] if j["name"] == "memory-ingest-worker")
-        assert worker["script"] == "ingest-worker.py"
+        assert worker["script"] == "run-ingest-worker.sh"
         assert worker["schedule"] == {"kind": "interval", "minutes": 20, "display": "every 20m"}
         assert worker["skill"] is None
         assert worker["skills"] == []
@@ -858,7 +881,8 @@ def test_install_places_ingest_worker_and_job_uses_relative_script():
 
         data = json.loads((fake_home / ".hermes" / "cron" / "jobs.json").read_text(encoding="utf-8"))
         worker = next(j for j in data["jobs"] if j["name"] == "memory-ingest-worker")
-        assert worker["script"] == "ingest-worker.py"
+        assert worker["script"] == "run-ingest-worker.sh"
+        assert (installed.parent / worker["script"]).exists()
         assert not os.path.isabs(worker["script"])
 
 
@@ -1005,7 +1029,7 @@ def test_sync_hermes_cron_jobs_repairs_blocked_absolute_worker_path():
         assert result["changed"] is True
         saved = mock_save.call_args[0][1]
         worker = next(j for j in saved["jobs"] if j["name"] == "memory-ingest-worker")
-        assert worker["script"] == "ingest-worker.py"
+        assert worker["script"] == "run-ingest-worker.sh"
         assert worker["schedule"] == {"kind": "interval", "minutes": 20, "display": "every 20m"}
         assert worker["skill"] is None
         assert worker["skills"] == []

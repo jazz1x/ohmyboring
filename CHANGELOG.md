@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versioning per [
 
 ## [Unreleased]
 
+- **세션을 모으고 노트로 만드는 자리를 `drudge` 가 맡는다 (C-PORT-CUTOVER1)** — 크론 `memory-ingest-worker` 가 `run-ingest-worker.sh`(`drudge distill worker`)를, Codex 호스트 수집기와 `make collect`·`make distill-now` 가 `drudge collect` 를 부른다. 호스트에 바이너리가 없거나 옛것이면 전처럼 Python 수집기를 쓴다. 바꾸는 때는 `agent_wiring --install` 을 돌릴 때다.
+
 - **새 노트마다 붙일 엔티티와 같은 뜻 이름을 기록만 한다 (C-CURATE-RECORD1)** — `drudge curate`(크론 `memory-curate`, 20분)가 로컬 모델로 고른 것을 `event_log` 에 적고 `scripts/curate-report.py` 로 본다. 맞은 비율을 재기 전이라 노트·그래프·카드는 바꾸지 않는다.
 
 - **Surreal 에서 노트의 뜻 가까운 이웃을 고를 때 덜 읽는다 (C-SUR-NEAREST1)** — 청크마다 64행만 묻고 확정이 안 되면 넓혀 다시 물으며, 정확 거리는 4번째 거리 + 오차 여유 안의 청크만 읽는다.
