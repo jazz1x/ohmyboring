@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "shared"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
 from ohmyboring import config as boring_config
+from ohmyboring.result import Err, Ok
 
 BORING_HOME = os.environ.get("BORING_HOME") or os.path.expanduser("~/oh-my-boring")
 
@@ -65,7 +66,6 @@ DEFAULT_MCP_SERVER = {
 }
 
 CODEX_HOST_WORKER_LABEL = "com.ohmyboring.codex-ingest"
-CODEX_HOST_WORKER_INTERVAL_SEC = 20 * 60
 CODEX_HOST_WORKER_LOG = f"/tmp/{CODEX_HOST_WORKER_LABEL}.log"
 
 
@@ -119,6 +119,63 @@ _CLAUDE_CODE_ROLE_SCRIPTS = (
 
 _CHECKOUT_MARKER = ("agents", "shared", "agent_wiring.py")
 
+#: The recall, rules, distill and session-start hooks are `drudge hook <name>` (the engine binary
+#: built into `<checkout>/drudge/target/release/drudge`), not Python scripts. A registration of
+#: either form is the same role, so the old script path and the new command are recognised as one
+#: hook and the old one is rewritten to the new rather than left beside it (both would fire).
+_DRUDGE_HOOK = re.compile(
+    r"(\S+)/drudge/target/release/drudge\s+hook\s+(recall|rules|distill|session-start)\b"
+)
+_DRUDGE_HOOK_ROLES = {
+    "recall": "hooks/recall.py",
+    "rules": "hooks/rules.py",
+    "distill": "hooks/distill-session.py",
+    "session-start": "agents/claude-code/session-start-recall.py",
+}
+
+
+def _drudge_bin() -> str:
+    return f"{BORING_HOME}/drudge/target/release/drudge"
+
+
+def _drudge_bin_runs(binary: str | None = None) -> bool:
+    """True when the host binary exists and is executable (`~` in a registered path expanded)."""
+    path = os.path.expanduser(binary or _drudge_bin())
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _drudge_knows_hook(name: str) -> bool:
+    """True when the binary runs AND knows `hook <name>`: an older build has the file but exits 2
+    on a hook it was built before (clap's unknown-subcommand code), and registering that command
+    would fail every session. `--help` answers 0 without reading stdin or touching anything."""
+    return _drudge_knows(_drudge_bin(), "hook", name)
+
+
+def _drudge_knows(binary: str, *command: str) -> bool:
+    path = os.path.expanduser(binary)
+    if not _drudge_bin_runs(path):
+        return False
+    try:
+        done = subprocess.run(
+            [path, *command, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _drudge_hook_command(name: str) -> str:
+    return f"{_drudge_bin()} hook {name}"
+
+
+def _drudge_hooks(command: str) -> list[tuple[Path, str]]:
+    """(root as written, hook name) for every `<root>/drudge/target/release/drudge hook <name>`."""
+    return [(Path(m.group(1)).expanduser(), m.group(2)) for m in _DRUDGE_HOOK.finditer(command or "")]
+
 
 def _command_roles(command: str, roles) -> set[tuple[Path, str]]:
     """(resolved checkout root, owned role) pairs for a command's raw script tokens.
@@ -149,6 +206,10 @@ def _command_roles(command: str, roles) -> set[tuple[Path, str]]:
                 root = Path(*parts[: -len(role_parts)])
                 if (root / Path(*_CHECKOUT_MARKER)).exists() or not root.exists():
                     out.add((root.resolve(), role))
+    for root, name in _drudge_hooks(command):
+        role = _DRUDGE_HOOK_ROLES[name]
+        if role in roles and ((root / Path(*_CHECKOUT_MARKER)).exists() or not root.exists()):
+            out.add((root.resolve(), role))
     return out
 
 
@@ -170,7 +231,99 @@ def _hook_scripts(command: str) -> set:
             out.add(Path(token).expanduser().resolve())
         except OSError:
             continue
+    # A drudge hook has no script file; "<binary> hook <name>" stands in for it, so two
+    # registrations of the same hook still compare equal here.
+    for root, name in _drudge_hooks(command):
+        out.add(Path(f"{root.resolve()}/drudge/target/release/drudge hook {name}"))
     return out
+
+
+def _role_rooted_at(command: str, root: Path, roles) -> str | None:
+    """The role whose script this command runs from `root` itself, marker or not.
+
+    Unlike `_command_roles` this asks about one known root — the checkout being installed — so it
+    does not need the checkout marker to tell ours from a stranger's.
+    """
+    for token in _SCRIPT_TOKEN.findall(command or ""):
+        parts = Path(token).expanduser().parts
+        for role in roles:
+            role_parts = Path(role).parts
+            if len(parts) > len(role_parts) and parts[-len(role_parts) :] == role_parts:
+                if Path(*parts[: -len(role_parts)]).resolve() == root:
+                    return role
+    return None
+
+
+def _migrate_python_hooks(
+    settings: dict, replacements: dict[str, str], from_any_checkout: tuple[str, ...] = ()
+) -> int:
+    """Rewrite this checkout's `python3 …/hooks/<role>.py` registrations to their drudge command.
+
+    `replacements` maps a role ("hooks/recall.py") to the command that now owns it. Only a
+    registration that names the script file is rewritten, and only when it is rooted at this
+    checkout; its timeout and place in settings stay. Without this, an install over an existing
+    settings.json would add the drudge hook beside the Python one and every prompt would recall
+    twice.
+
+    A role in `from_any_checkout` is rewritten wherever it is rooted (an oh-my-boring checkout
+    or a deleted one), Python or drudge form alike, still in place: the distill hook sits under
+    two events (SessionEnd, PreCompact), and dropping the other checkout's registration to add
+    one anew would leave only the event the installer knows.
+    """
+    current = Path(BORING_HOME).resolve()
+    migrated = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                existing = h.get("command") or ""
+                owned = sorted({role for _, role in _command_roles(existing, from_any_checkout)})
+                if owned:
+                    if existing != replacements[owned[0]]:
+                        h["command"] = replacements[owned[0]]
+                        migrated += 1
+                    continue
+                if _drudge_hooks(existing) or not _SCRIPT_TOKEN.search(existing):
+                    continue
+                role = _role_rooted_at(existing, current, tuple(replacements))
+                if role:
+                    h["command"] = replacements[role]
+                    migrated += 1
+    return migrated
+
+
+def _revert_drudge_hooks(settings: dict, python_commands: dict[str, str]) -> int:
+    """Rewrite this checkout's `drudge hook <name>` registrations to the Python command, in place.
+
+    For a hook whose binary no longer knows it (a rollback to an older build): the registration
+    would exit 2 at every run, and leaving it while the install says the hook "stays on Python"
+    is a warning that lies. Only a command that is exactly `<this checkout>/drudge/target/release/
+    drudge hook <name>` is touched, so its timeout and async flag, other checkouts' registrations
+    and anyone else's hooks stay as they are.
+    """
+    current = Path(BORING_HOME).resolve()
+    reverted = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                found = _DRUDGE_HOOK.fullmatch((h.get("command") or "").strip())
+                if not found or found.group(2) not in python_commands:
+                    continue
+                if Path(found.group(1)).expanduser().resolve() == current:
+                    h["command"] = python_commands[found.group(2)]
+                    reverted += 1
+    return reverted
 
 
 def _already_wired(settings: dict, command: str) -> bool:
@@ -208,7 +361,42 @@ def _already_wired(settings: dict, command: str) -> bool:
     return False
 
 
-def _drop_duplicate_hooks(settings: dict, commands) -> int:
+def _registers_role(settings: dict, role: str) -> bool:
+    """True when any checkout registers `role`, in either form."""
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if isinstance(h, dict) and _command_roles(h.get("command") or "", (role,)):
+                    return True
+    return False
+
+
+def _repoint_dead_role(settings: dict, role: str, command: str) -> int:
+    """Rewrite, in place, every registration of `role` whose checkout no longer exists."""
+    moved = 0
+    for groups in settings.get("hooks", {}).values():
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            for h in entry["hooks"]:
+                if not isinstance(h, dict):
+                    continue
+                existing = h.get("command") or ""
+                if existing != command and any(
+                    not root.exists() for root, _ in _command_roles(existing, (role,))
+                ):
+                    h["command"] = command
+                    moved += 1
+    return moved
+
+
+def _drop_duplicate_hooks(settings: dict, commands, spare_roles: tuple[str, ...] = ()) -> int:
     """Keep one registration per hook role, rooted at this checkout; report removals.
 
     The installer created these before it could see past path spellings, and they stay until
@@ -229,7 +417,7 @@ def _drop_duplicate_hooks(settings: dict, commands) -> int:
     current = Path(BORING_HOME).resolve()
     seen = set()
     removed = 0
-    for groups in settings.get("hooks", {}).values():
+    for event, groups in settings.get("hooks", {}).items():
         if not isinstance(groups, list):
             continue
         for entry in groups:
@@ -241,10 +429,19 @@ def _drop_duplicate_hooks(settings: dict, commands) -> int:
                     kept.append(h)
                     continue
                 existing = h.get("command") or ""
-                if any(root != current for root, _ in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)):
+                if any(
+                    root != current and role not in spare_roles
+                    for root, role in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)
+                ):
                     removed += 1
                     continue
-                own = _hook_scripts(existing) & ours
+                # Per event: one script under SessionEnd and PreCompact fires once per event.
+                # A spared role belongs to another checkout, so its scripts are not in `ours`;
+                # the same registration twice under one event is still one too many.
+                spared = bool(spare_roles) and any(
+                    role in spare_roles for _, role in _command_roles(existing, _CLAUDE_CODE_ROLE_SCRIPTS)
+                )
+                own = {(event, script) for script in _hook_scripts(existing) if spared or script in ours}
                 if own and own & seen:
                     removed += 1
                     continue
@@ -268,18 +465,62 @@ def wire_claude_code(path: Path | None = None) -> dict:
     settings = _load_json(path)
     settings.setdefault("hooks", {})
 
-    distill = _hook_command("hooks/distill-session.py")
-    recall = _hook_command("hooks/recall.py")
-    rules = _hook_command("hooks/rules.py")
     start_recall = _hook_command("agents/claude-code/session-start-recall.py")
 
+    # A registered `drudge hook` whose binary is not there dies with exit 127 on every prompt, and
+    # one whose binary predates the hook exits 2, so each hook is registered as a drudge command
+    # only when the host binary runs it; otherwise its Python registration stays as it is (and as
+    # it is installed on a fresh machine).
     changed = False
-    dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall))
+    commands = {}
+    replacements = {}
+    stale = []
+    for name, role in _DRUDGE_HOOK_ROLES.items():
+        if _drudge_knows_hook(name):
+            commands[name] = replacements[role] = _drudge_hook_command(name)
+        else:
+            commands[name] = _hook_command(role)
+            stale.append(name)
+    distill, recall, rules = commands["distill"], commands["recall"], commands["rules"]
+    start_recall = commands["session-start"]
+    if replacements:
+        distill_role = _DRUDGE_HOOK_ROLES["distill"]
+        migrated = _migrate_python_hooks(
+            settings, replacements, (distill_role,) if distill_role in replacements else ()
+        )
+        if migrated:
+            print(f"[omb-wire] moved {migrated} hook registration(s) to `drudge hook`")
+            changed = True
+    if stale:
+        reverted = _revert_drudge_hooks(settings, {name: commands[name] for name in stale})
+        if reverted:
+            print(f"[omb-wire] moved {reverted} `drudge hook` registration(s) back to the Python hooks")
+            changed = True
+        print(
+            f"[omb-wire] WARNING: {_drudge_bin()} is missing or does not know `hook "
+            f"{'|'.join(stale)}`, so those stay on the Python hooks. "
+            f"Build it: cargo build --release --manifest-path {BORING_HOME}/drudge/Cargo.toml",
+            file=sys.stderr,
+        )
+    # distill sits under two events and the installer only knows one, so while this checkout's
+    # binary cannot take the role, a registration from any checkout is left exactly as it is.
+    # The one exception is a registration whose checkout is gone: its command can never run, so it
+    # is swapped in place for this checkout's Python hook, which keeps a live distill under each
+    # event it was on.
+    distill_role = _DRUDGE_HOOK_ROLES["distill"]
+    distill_parked = "distill" in stale and _registers_role(settings, distill_role)
+    spare = (distill_role,) if distill_parked else ()
+    if distill_parked:
+        revived = _repoint_dead_role(settings, distill_role, distill)
+        if revived:
+            print(f"[omb-wire] moved {revived} dead distill registration(s) to this checkout")
+            changed = True
+    dropped = _drop_duplicate_hooks(settings, (distill, recall, rules, start_recall), spare)
     if dropped:
         print(f"[omb-wire] removed {dropped} duplicate hook registration(s)")
         changed = True
 
-    if not _already_wired(settings, distill):
+    if not distill_parked and not _already_wired(settings, distill):
         settings["hooks"].setdefault("SessionEnd", []).append(
             {
                 "matcher": "",
@@ -367,16 +608,32 @@ def _sh_quote(value: str) -> str:
     return f"'{value}'"
 
 
-def _codex_collector_path(boring_home: str | None = None) -> Path:
-    home = boring_home if boring_home is not None else BORING_HOME
+def _codex_collector_command(home: str) -> list[str]:
+    """`drudge collect codex`, or the Python collector where the host binary is missing or older
+    than that command (`make up` builds only the image)."""
+    binary = str(Path(home) / "drudge" / "target" / "release" / "drudge")
+    if os.path.isfile(binary) and _drudge_knows(binary, "collect", "codex"):
+        return [binary, "collect", "codex"]
     path = Path(home) / "agents" / "codex" / "collect-sessions.py"
     if not path.exists():
         raise FileNotFoundError(f"codex collector not found: {path}")
-    return path
+    return [sys.executable, str(path)]
 
 
-def _codex_host_worker_plist(home: str, python: str = sys.executable) -> str:
-    collector = _codex_collector_path(home)
+def _schedule() -> boring_config.Schedule:
+    """boring.json `schedule`; an invalid block stops the install with the reason."""
+    match boring_config.schedule():
+        case Ok(schedule):
+            return schedule
+        case Err(reason):
+            raise RuntimeError(reason)
+
+
+def _codex_host_worker_plist(home: str) -> str:
+    program = "\n".join(
+        f"\t    <string>{_xml_escape(part)}</string>" for part in _codex_collector_command(home)
+    )
+    interval_sec = _schedule().ingest_tick_minutes * 60
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -391,12 +648,10 @@ def _codex_host_worker_plist(home: str, python: str = sys.executable) -> str:
 	    <string>BORING_HOME={_xml_escape(str(home))}</string>
 	    <string>COLLECT_LIMIT=1</string>
 	    <string>CODEX_INCLUDE_ROLLOUTS=1</string>
-	    <string>COLLECT_STABLE_AGE_SECONDS=1800</string>
-	    <string>{_xml_escape(python)}</string>
-	    <string>{_xml_escape(str(collector))}</string>
+{program}
   </array>
   <key>StartInterval</key>
-  <integer>{CODEX_HOST_WORKER_INTERVAL_SEC}</integer>
+  <integer>{interval_sec}</integer>
   <key>RunAtLoad</key>
   <false/>
   <key>StandardOutPath</key>
@@ -438,12 +693,11 @@ def _install_codex_host_worker_macos(boring_home: str | None = None) -> dict:
 
 def _install_codex_host_worker_linux(boring_home: str | None = None) -> dict:
     home = boring_home if boring_home is not None else BORING_HOME
-    collector = _codex_collector_path(home)
+    program = " ".join(_sh_quote(part) for part in _codex_collector_command(str(home)))
     job = (
-        f"*/20 * * * * cd {_sh_quote(str(home))} && "
+        f"*/{_schedule().ingest_tick_minutes} * * * * cd {_sh_quote(str(home))} && "
         f"BORING_HOME={_sh_quote(str(home))} COLLECT_LIMIT=1 CODEX_INCLUDE_ROLLOUTS=1 "
-        f"COLLECT_STABLE_AGE_SECONDS=1800 "
-        f"{_sh_quote(sys.executable)} {_sh_quote(str(collector))} >>{_sh_quote(CODEX_HOST_WORKER_LOG)} 2>&1 "
+        f"{program} >>{_sh_quote(CODEX_HOST_WORKER_LOG)} 2>&1 "
         f"# {CODEX_HOST_WORKER_LABEL}"
     )
     current = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
@@ -536,10 +790,12 @@ _HERMES_ENTRY_SCRIPT_NAMES = (
     "weekly-briefing.py",
     "codex-collect-sessions.py",
     "ingest-worker.py",
-    "run-morning-card.py",
-    "run-weekly-card.py",
-    "run-repair-judge.py",
-    "run-advice-write.py",
+    "run-ingest-worker.sh",
+    "run-morning-card.sh",
+    "run-weekly-card.sh",
+    "run-repair-judge.sh",
+    "run-advice-write.sh",
+    "run-curate.sh",
 )
 
 #: Entries with an installer of their own further down. Copying them here as well would run
@@ -625,6 +881,9 @@ def _hermes_briefing_sources(boring_home: str | None = None) -> tuple[Path, ...]
         src_dir / name for name in _HERMES_ENTRY_SCRIPT_NAMES if name not in _HERMES_SEPARATELY_INSTALLED
     ]
     for entry in entries:
+        # The card entries are shell (`exec drudge card run <name>`): they import nothing.
+        if entry.suffix != ".py":
+            continue
         for dep in sorted(_local_module_deps(entry, (shared_dir,))):
             if dep not in sources and dep.name not in _HERMES_SEPARATELY_INSTALLED:
                 sources.append(dep)
@@ -757,6 +1016,369 @@ def _install_hermes_plugins(boring_home: str | None = None) -> None:
         _install_hermes_plugin(plugin_name, boring_home)
 
 
+#: The same two jobs as HERMES_PLUGINS, as hermes shell hooks: (event, command, timeout). The
+#: path is absolute because /opt/data/.local/bin comes first on the container's PATH.
+HERMES_SHELL_HOOKS = (
+    ("gateway_platform_event", "/usr/local/bin/drudge hook hermes-card", 30),
+    ("pre_llm_call", "/usr/local/bin/drudge hook hermes-memory", 60),
+)
+_HERMES_HOOK_COMMAND = re.compile(r"\bdrudge hook (hermes-card|hermes-memory)\b")
+_HERMES_PROBE = (
+    "f=/opt/hermes/plugins/platforms/slack/adapter.py; "
+    '[ -r "$f" ] || { echo no-adapter; exit 0; }; '
+    'grep -q _handle_block_action_event "$f" || { echo no-patch; exit 0; }; '
+    "/usr/local/bin/drudge hook hermes-card --help >/dev/null 2>&1 && "
+    "/usr/local/bin/drudge hook hermes-memory --help >/dev/null 2>&1 || { echo old-binary; exit 0; }; "
+    "echo ready"
+)
+
+
+def _probe_hermes_hook_support() -> tuple[str, str]:
+    """Ask the running agent whether the shell hooks would work: ready / missing / unknown."""
+    try:
+        done = subprocess.run(
+            ["docker", "exec", "boring-agent", "sh", "-c", _HERMES_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "unknown", f"cannot ask boring-agent ({exc})"
+    answer = done.stdout.strip()
+    if done.returncode == 0 and answer == "ready":
+        return "ready", ""
+    if done.returncode == 0 and answer == "no-patch":
+        return "missing", "boring-agent has no block_action patch (make hermes-build)"
+    if done.returncode == 0 and answer == "old-binary":
+        return "missing", "boring-agent's /usr/local/bin/drudge does not know the hermes hooks"
+    why = (done.stderr.strip() or answer or "no answer").splitlines()[-1]
+    return "unknown", f"cannot ask boring-agent (exit {done.returncode}: {why})"
+
+
+def _load_hermes_yaml(text: str) -> dict | None:
+    """config.yaml as data, for reading and checking only — it is never written back from this."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+def _hermes_hook_entries(data: dict) -> list[tuple[str, str]]:
+    """Every (event, command) in `hooks:` that runs one of our two hermes hooks."""
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    return [
+        (event, entry["command"])
+        for event, entries in hooks.items()
+        if isinstance(entries, list)
+        for entry in entries
+        if isinstance(entry, dict) and _HERMES_HOOK_COMMAND.search(str(entry.get("command", "")))
+    ]
+
+
+def _yaml_child(node, key: str):
+    """(key node, value node) of `key` in a composed mapping, else None."""
+    import yaml
+
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    return next(((k, v) for k, v in node.value if k.value == key), None)
+
+
+def _dash_line(lines: list[str], item) -> int:
+    i = item.start_mark.line
+    while i > 0 and not lines[i].lstrip().startswith("-"):
+        i -= 1
+    return i
+
+
+def _disable_hermes_plugins(text: str) -> str:
+    """Drop our two names from plugins.enabled, one list line each."""
+    import yaml
+
+    lines = text.split("\n")
+    plugins = _yaml_child(yaml.compose(text), "plugins")
+    enabled = _yaml_child(plugins[1], "enabled") if plugins else None
+    if not enabled or not isinstance(enabled[1], yaml.SequenceNode):
+        return text
+    key, seq = enabled
+    ours = [item for item in seq.value if item.value in HERMES_PLUGINS]
+    if not ours:
+        return text
+    if seq.flow_style:
+        raise ValueError("plugins.enabled is a one-line list; make it one name per line")
+    if len(ours) == len(seq.value):
+        lines[key.start_mark.line] = lines[key.start_mark.line].replace("enabled:", "enabled: []", 1)
+    for i in sorted((item.start_mark.line for item in ours), reverse=True):
+        del lines[i]
+    return "\n".join(lines)
+
+
+def _add_hermes_shell_hook(text: str, event: str, command: str, timeout: int) -> str:
+    import yaml
+
+    def item(indent: int) -> list[str]:
+        return [f"{' ' * indent}- command: {command}", f"{' ' * indent}  timeout: {timeout}"]
+
+    lines = text.split("\n")
+    hooks = _yaml_child(yaml.compose(text), "hooks")
+    if hooks is None:
+        if lines and lines[-1] == "":
+            lines.pop()
+        return "\n".join([*lines, "hooks:", f"  {event}:", *item(4)]) + "\n"
+    hooks_key, value = hooks
+    if not value.value:  # `hooks:`, `hooks: {}`
+        lines[hooks_key.start_mark.line : hooks_key.start_mark.line + 1] = ["hooks:", f"  {event}:", *item(4)]
+        return "\n".join(lines)
+    if not isinstance(value, yaml.MappingNode) or value.flow_style:
+        raise ValueError("hooks: is not an indented block")
+    found = _yaml_child(value, event)
+    if found is None:
+        indent = value.value[0][0].start_mark.column
+        at = hooks_key.start_mark.line + 1
+        lines[at:at] = [f"{' ' * indent}{event}:", *item(indent + 2)]
+        return "\n".join(lines)
+    event_key, seq = found
+    if not seq.value:
+        indent = event_key.start_mark.column
+        at = event_key.start_mark.line
+        lines[at : at + 1] = [f"{' ' * indent}{event}:", *item(indent + 2)]
+        return "\n".join(lines)
+    if not isinstance(seq, yaml.SequenceNode) or seq.flow_style:
+        raise ValueError(f"hooks.{event} is not an indented list")
+    if any((c := _yaml_child(entry, "command")) and c[1].value == command for entry in seq.value):
+        return text
+    at = _dash_line(lines, seq.value[0])
+    lines[at:at] = item(len(lines[at]) - len(lines[at].lstrip(" ")))
+    return "\n".join(lines)
+
+
+def _remove_hermes_shell_hook(text: str, event: str, command: str) -> str:
+    import yaml
+
+    lines = text.split("\n")
+    hooks = _yaml_child(yaml.compose(text), "hooks")
+    found = _yaml_child(hooks[1], event) if hooks else None
+    if not found or not isinstance(found[1], yaml.SequenceNode):
+        return text
+    event_key, seq = found
+    ours = [e for e in seq.value if (c := _yaml_child(e, "command")) and c[1].value == command]
+    if not ours:
+        return text
+    if hooks[1].flow_style or seq.flow_style:
+        raise ValueError(f"hooks.{event} is written on one line")
+    for entry in reversed(ours):
+        start = _dash_line(lines, entry)
+        indent = len(lines[start]) - len(lines[start].lstrip(" "))
+        last = start
+        for i in range(start + 1, len(lines)):
+            body = lines[i].strip()
+            if not body or body.startswith("#"):
+                continue
+            if len(lines[i]) - len(lines[i].lstrip(" ")) <= indent:
+                break
+            last = i
+        del lines[start : last + 1]
+    if len(ours) == len(seq.value):
+        del lines[event_key.start_mark.line]
+        if len(hooks[1].value) == 1:
+            del lines[hooks[0].start_mark.line]
+    return "\n".join(lines)
+
+
+def _hermes_config_after(data: dict, target: str) -> dict:
+    """What the edited config.yaml has to mean: the check on the text edits."""
+    after = json.loads(json.dumps(data, default=str))
+    plugins = after.get("plugins") or {}
+    enabled = list(plugins.get("enabled") or [])
+    hooks = dict(after.get("hooks") or {})
+    if target == "hooks":
+        enabled = [name for name in enabled if name not in HERMES_PLUGINS]
+        for event, command, timeout in HERMES_SHELL_HOOKS:
+            entries = list(hooks.get(event) or [])
+            if not any(e.get("command") == command for e in entries if isinstance(e, dict)):
+                entries.insert(0, {"command": command, "timeout": timeout})
+            hooks[event] = entries
+    else:
+        enabled += [name for name in HERMES_PLUGINS if name not in enabled]
+        for event, command, _timeout in HERMES_SHELL_HOOKS:
+            entries = hooks.get(event) or []
+            kept = [e for e in entries if not (isinstance(e, dict) and e.get("command") == command)]
+            if len(kept) == len(entries):
+                continue
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+        if not hooks and data.get("hooks"):
+            after.pop("hooks", None)
+    after["plugins"] = {**plugins, "enabled": enabled}
+    if hooks:
+        after["hooks"] = hooks
+    return after
+
+
+def _edit_hermes_config(text: str, target: str) -> str:
+    import yaml
+
+    data = _load_hermes_yaml(text)
+    if data is None:
+        raise ValueError("config.yaml does not parse as YAML")
+    new = text
+    try:
+        if target == "hooks":
+            new = _disable_hermes_plugins(new)
+            # reversed: a new event goes at the top of hooks:, so the file reads card, then memory
+            for event, command, timeout in reversed(HERMES_SHELL_HOOKS):
+                new = _add_hermes_shell_hook(new, event, command, timeout)
+        else:
+            for event, command, _timeout in HERMES_SHELL_HOOKS:
+                new = _remove_hermes_shell_hook(new, event, command)
+            for name in HERMES_PLUGINS:
+                new, _ = _enable_hermes_plugin(new, name)
+    except yaml.YAMLError as exc:  # an edit left text the next step cannot read (a `...` ending)
+        raise ValueError("cannot edit this config.yaml layout; check how the file ends") from exc
+    got = _load_hermes_yaml(new)
+    if got is None or _comparable_hermes_config(got) != _comparable_hermes_config(
+        _hermes_config_after(data, target)
+    ):
+        raise ValueError("cannot edit this config.yaml layout without changing something else")
+    return new
+
+
+def _comparable_hermes_config(data: dict) -> dict:
+    """Spell an absent and an empty enabled list / hooks block the same way."""
+    out = json.loads(json.dumps(data, default=str))
+    plugins = out.get("plugins") or {}
+    out["plugins"] = {**plugins, "enabled": plugins.get("enabled") or []}
+    if not out.get("hooks"):
+        out.pop("hooks", None)
+    return out
+
+
+def _wire_hermes_card_and_memory(text: str) -> tuple[str, str, str]:
+    """Pick who handles card presses and DM memory, and edit config.yaml for it.
+
+    Returns (text, target, why): "hooks" (drudge shell hooks, plugins off), "plugins" (the
+    Python plugins, our hooks out) or "as-is". Both move together.
+    """
+    forced = os.environ.get("BORING_HERMES_WIRING", "")
+    data = _load_hermes_yaml(text)
+    hooked = bool(_hermes_hook_entries(data)) if data is not None else bool(_HERMES_HOOK_COMMAND.search(text))
+    if forced == "plugins":
+        target, why = "plugins", "BORING_HERMES_WIRING=plugins"
+    elif forced:
+        raise ValueError(f"BORING_HERMES_WIRING={forced!r}: the only value is 'plugins'")
+    else:
+        state, why = _probe_hermes_hook_support()
+        if state == "unknown" and hooked:
+            return text, "as-is", why
+        target = "hooks" if state == "ready" else "plugins"
+    if target == "hooks":
+        try:
+            return _edit_hermes_config(text, "hooks"), "hooks", why
+        except ValueError as exc:
+            if hooked:  # enabling the plugins beside a hook would run one press twice
+                raise
+            target, why = "plugins", str(exc)
+    if data is None and not hooked:  # nothing of ours to take out: only the list edit
+        for name in HERMES_PLUGINS:
+            text, _ = _enable_hermes_plugin(text, name)
+        return text, target, why
+    return _edit_hermes_config(text, "plugins"), target, why
+
+
+def _set_hermes_hook_approvals(approve: bool) -> None:
+    """Add or drop our two (event, command) pairs in hermes' shell-hook allowlist."""
+    path = Path(os.path.expanduser("~/.hermes/shell-hooks-allowlist.json"))
+    if not path.exists() and not approve:
+        return
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"approvals": []}
+    if not isinstance(data, dict) or not isinstance(data.get("approvals"), list):
+        raise ValueError(f"{path} has no approvals list; not overwriting it")
+    pairs = [(event, command) for event, command, _timeout in HERMES_SHELL_HOOKS]
+    approvals = data["approvals"]
+    present = [(a.get("event"), a.get("command")) for a in approvals if isinstance(a, dict)]
+    if approve:
+        now = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
+        added = [
+            {"event": event, "command": command, "approved_at": now, "script_mtime_at_approval": None}
+            for event, command in pairs
+            if (event, command) not in present
+        ]
+        if not added:
+            path.chmod(0o600)
+            return
+        data["approvals"] = approvals + added
+    else:
+        kept = [
+            a for a in approvals if not (isinstance(a, dict) and (a.get("event"), a.get("command")) in pairs)
+        ]
+        if len(kept) == len(approvals):
+            return
+        data["approvals"] = kept
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def _check_hermes_wiring() -> int:
+    """One line for doctor (d5b2): plugins | hooks | broken <why> | unmeasured <why>."""
+    home = Path(os.path.expanduser("~/.hermes"))
+    try:
+        config = home / "config.yaml"
+        if not config.exists():
+            print("plugins")
+            return 0
+        data = _load_hermes_yaml(config.read_text(encoding="utf-8"))
+        if data is None:
+            print(f"unmeasured {config} does not parse as YAML")
+            return 1
+        entries = _hermes_hook_entries(data)
+        enabled = [n for n in (data.get("plugins") or {}).get("enabled") or [] if n in HERMES_PLUGINS]
+        if not entries:
+            if len(set(enabled)) == len(HERMES_PLUGINS):
+                print("plugins")
+                return 0
+            print(f"broken no shell hooks and plugins.enabled has only {enabled} — presses go nowhere")
+            return 1
+        if enabled:
+            print(f"broken handled twice: shell hooks and plugins {enabled} are both on")
+            return 1
+        wanted = [(event, command) for event, command, _timeout in HERMES_SHELL_HOOKS]
+        if sorted(entries) != sorted(wanted):
+            print(f"broken hooks: must hold each of the two hooks once, found {entries}")
+            return 1
+        allowlist = home / "shell-hooks-allowlist.json"
+        approvals = []
+        if allowlist.exists():
+            approvals = json.loads(allowlist.read_text(encoding="utf-8"))["approvals"]
+        approved = {(a.get("event"), a.get("command")) for a in approvals}
+        missing = [command for event, command in wanted if (event, command) not in approved]
+        if missing:
+            print(f"broken not approved, so the gateway skips them: {missing}")
+            return 1
+        # A right config on an agent rebuilt without the patch is a button that dies in silence.
+        state, why = _probe_hermes_hook_support()
+        if state != "ready":
+            print(f"{'broken' if state == 'missing' else 'unmeasured'} {why}")
+            return 1
+        print("hooks")
+        return 0
+    except Exception as exc:  # a check that dies has read nothing: say so on its one line
+        print(f"unmeasured {type(exc).__name__}: {exc}".replace("\n", " "))
+        return 1
+
+
 def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
     """Add `name` to plugins.enabled in a config.yaml text, editing only that list.
 
@@ -766,8 +1388,10 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
     list survives byte-for-byte.
     """
     lines = text.splitlines()
-    plugins_idx = next((i for i, line in enumerate(lines) if line.rstrip() == "plugins:"), None)
+    plugins_idx = next((i for i, line in enumerate(lines) if re.match(r"plugins:\s*(#|$)", line)), None)
     if plugins_idx is None:
+        if any(line.startswith("plugins:") for line in lines):
+            raise ValueError("config.yaml writes plugins: on one line; make it an indented block")
         out = lines + ["plugins:", "  enabled:", f"    - {name}"]
         return "\n".join(out) + "\n", True
     block_end = len(lines)
@@ -776,14 +1400,28 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
             block_end = j
             break
     enabled_idx = next(
-        (j for j in range(plugins_idx + 1, block_end) if lines[j].strip() in ("enabled:", "enabled: []")),
+        (j for j in range(plugins_idx + 1, block_end) if re.match(r"\s+enabled:\s*($|#|\[)", lines[j])),
         None,
     )
     if enabled_idx is None:
         lines[plugins_idx + 1 : plugins_idx + 1] = ["  enabled:", f"    - {name}"]
         return "\n".join(lines) + "\n", True
-    if lines[enabled_idx].strip() == "enabled: []":
-        lines[enabled_idx] = "  enabled:"
+    head, value = lines[enabled_idx].split("enabled:", 1)
+    value = value.strip()
+    if value.startswith("["):  # a one-line list becomes one name per line, spelled as before
+        import yaml
+
+        try:
+            seq = yaml.compose(value)
+        except yaml.YAMLError as exc:
+            raise ValueError("plugins.enabled is not a list on one line; make it one name per line") from exc
+        if any(item.value == name for item in seq.value):
+            return text, False
+        rest = value[seq.end_mark.index :].strip()
+        lines[enabled_idx : enabled_idx + 1] = [f"{head}enabled:" + (f"  {rest}" if rest else "")] + [
+            f"{head}  - {value[item.start_mark.index : item.end_mark.index]}" for item in seq.value
+        ]
+        block_end += len(seq.value)
     item_indent: int | None = None
     insert_at = enabled_idx + 1
     for j in range(enabled_idx + 1, block_end):
@@ -791,12 +1429,12 @@ def _enable_hermes_plugin(text: str, name: str) -> tuple[str, bool]:
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(lines[j]) - len(lines[j].lstrip(" "))
-        if indent <= 2:
+        if indent < 2 or (indent == 2 and not stripped.startswith("- ")):
             break
         if stripped.startswith("- "):
             if item_indent is None:
                 item_indent = indent
-            item = stripped[2:].split(" #", 1)[0].strip()
+            item = stripped[2:].split(" #", 1)[0].strip().strip("'\"")
             if item == name:
                 return text, False
             insert_at = j + 1
@@ -913,6 +1551,9 @@ def _sync_hermes_cron_jobs() -> dict:
     if _ensure_memory_ingest_worker(jobs, tz, now, BORING_HOME):
         changed = True
 
+    if _ensure_script_job(jobs, now, "memory-curate", "run-curate.sh", 20):
+        changed = True
+
     if _retire_codex_memory_ingest_worker(jobs):
         changed = True
 
@@ -929,17 +1570,28 @@ def _ensure_memory_ingest_worker(
     now: datetime.datetime,
     boring_home: str,
 ) -> bool:
-    """Ensure the autonomous 20-minute session-ingestion worker job exists and points to the
+    """Ensure the autonomous session-ingestion worker job exists and points to the
     canonical repo script. This job is intentionally not exposed in boring.json hermes_cron_jobs
     because it is infrastructure, not user scheduling.
 
-    The job runs `no_agent: true` with no skill: the script offers eligible sessions to the
-    shared distill queue and drains it through the LangGraph engine itself, so hermes must
-    never call a model for it — not even when the script exits non-zero.
+    The job runs `no_agent: true` with no skill: `drudge distill worker` offers eligible sessions
+    to the shared distill queue and drains it itself, so hermes must never call a model for it —
+    not even when the script exits non-zero.
     """
-    script = "ingest-worker.py"
-    desired_schedule = {"kind": "interval", "minutes": 20, "display": "every 20m"}
-    existing = next((j for j in jobs if j.get("name") == "memory-ingest-worker"), None)
+    return _ensure_script_job(
+        jobs, now, "memory-ingest-worker", "run-ingest-worker.sh", _schedule().ingest_tick_minutes
+    )
+
+
+def _ensure_script_job(
+    jobs: list[dict],
+    now: datetime.datetime,
+    name: str,
+    script: str,
+    minutes: int,
+) -> bool:
+    desired_schedule = {"kind": "interval", "minutes": minutes, "display": f"every {minutes}m"}
+    existing = next((j for j in jobs if j.get("name") == name), None)
     if existing:
         needs_update = (
             existing.get("script") != script
@@ -953,7 +1605,7 @@ def _ensure_memory_ingest_worker(
             return False
         existing["script"] = script
         existing["schedule"] = desired_schedule
-        existing["schedule_display"] = "every 20m"
+        existing["schedule_display"] = desired_schedule["display"]
         existing["enabled"] = True
         existing["state"] = "scheduled"
         existing["skills"] = []
@@ -967,7 +1619,7 @@ def _ensure_memory_ingest_worker(
     jobs.append(
         {
             "id": secrets.token_hex(8),
-            "name": "memory-ingest-worker",
+            "name": name,
             "prompt": "",
             "skills": [],
             "skill": None,
@@ -978,7 +1630,7 @@ def _ensure_memory_ingest_worker(
             "no_agent": True,
             "context_from": None,
             "schedule": desired_schedule,
-            "schedule_display": "every 20m",
+            "schedule_display": desired_schedule["display"],
             "repeat": {"times": None, "completed": 0},
             "enabled": True,
             "state": "scheduled",
@@ -1066,9 +1718,10 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     """Idempotently wire ohmyboring into hermes-agent.
 
     - Adds/updates mcp_servers.ohmyboring in ~/.hermes/config.yaml
-    - Enables every plugin in HERMES_PLUGINS under plugins.enabled (list-only text edit)
+    - Wires card presses and DM memory: drudge shell hooks when boring-agent can run them,
+      else the plugins in HERMES_PLUGINS (BORING_HERMES_WIRING=plugins forces the plugins)
     - Installs the canonical briefing.py and slack_briefing.py into ~/.hermes/scripts/
-    - Installs the plugins into ~/.hermes/plugins/<name>/
+    - Installs the plugins into ~/.hermes/plugins/<name>/ (the way back)
     """
     briefing_sources = _hermes_briefing_sources(boring_home)
     path = path if path is not None else _agent_path("hermes-agent")
@@ -1079,29 +1732,19 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     transport = "http"
 
     text = path.read_text(encoding="utf-8") if path.exists() else ""
+    changed = False
     if not text.strip():
-        body = (
+        text = (
             f"mcp_servers:\n"
             f"  {server_name}:\n"
             f"    url: {url}\n"
             f"    transport: {transport}\n"
             f"plugins:\n"
-            f"  enabled:\n" + "".join(f"    - {name}\n" for name in HERMES_PLUGINS) + f"agent:\n"
+            f"  enabled: []\n"
+            f"agent:\n"
             f"  environment_hint: {_HERMES_HINT!r}\n"
         )
-        _write_text_atomic(path, body)
-        _install_hermes_briefing(briefing_sources)
-        _install_hermes_weekly_briefing(boring_home)
-        _install_hermes_codex_collector(boring_home)
-        _install_hermes_plugins(boring_home)
-        cron_result = _sync_hermes_cron_jobs()
-        return {
-            "agent": "hermes-agent",
-            "path": str(path),
-            "changed": True,
-            "cron_changed": cron_result["changed"],
-            "cron_jobs": cron_result["jobs_count"],
-        }
+        changed = True
 
     lines = text.splitlines()
     mcp_idx = None
@@ -1110,7 +1753,6 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
             mcp_idx = i
             break
 
-    changed = False
     if mcp_idx is None:
         if lines and lines[-1].strip():
             lines.append("")
@@ -1126,15 +1768,26 @@ def wire_hermes(path: Path | None = None, boring_home: str | None = None) -> dic
     lines, hint_changed = _upsert_hermes_hint(lines)
     changed = changed or hint_changed
 
-    text = "\n".join(lines) + "\n"
-    for plugin_name in HERMES_PLUGINS:
-        text, plugin_changed = _enable_hermes_plugin(text, plugin_name)
-        changed = changed or plugin_changed
-    _write_text_atomic(path, text)
+    before = "\n".join(lines) + "\n"
+    text, target, why = _wire_hermes_card_and_memory(before)
+    rewired = text != before
+    changed = changed or rewired
     _install_hermes_briefing(briefing_sources)
     _install_hermes_weekly_briefing(boring_home)
     _install_hermes_codex_collector(boring_home)
     _install_hermes_plugins(boring_home)
+    # Approvals go in before the config that needs them, and come out after it.
+    if target == "hooks":
+        _set_hermes_hook_approvals(True)
+    _write_text_atomic(path, text)
+    if target == "plugins":
+        _set_hermes_hook_approvals(False)
+    if target == "as-is":
+        print(f"[omb-wire] hermes card/memory wiring left as it is — {why}")
+    elif target == "plugins":
+        print(f"[omb-wire] hermes card/memory stay on the Python plugins — {why}")
+    if rewired:
+        print("[omb-wire] hermes card/memory wiring changed — restart boring-agent to load it")
     cron_result = _sync_hermes_cron_jobs()
     changed = changed or cron_result["changed"]
     return {
@@ -1217,7 +1870,31 @@ def _report_duplicate_registrations():
         checked += 1
         counts = {}
         role_roots = {}
+        #: (event, root, hook name) -> how many `drudge hook` registrations, and how many
+        #: python-script registrations of the same role. The script count below cannot see a
+        #: drudge hook (it has no script file), and cannot see the old and new form of one role
+        #: side by side. Per event: distill under SessionEnd and PreCompact is two triggers.
+        drudge_counts: dict[tuple[str, Path, str], int] = {}
+        python_counts: dict[tuple[str, Path, str], int] = {}
+        role_names = {role: name for name, role in _DRUDGE_HOOK_ROLES.items()}
+        missing_binaries: set[str] = set()
         for event, command in _registered_commands(path):
+            for root, name in _drudge_hooks(command):
+                key = (event, root.resolve(), name)
+                drudge_counts[key] = drudge_counts.get(key, 0) + 1
+                binary = f"{root}/drudge/target/release/drudge"
+                if binary not in missing_binaries and not _drudge_bin_runs(binary):
+                    # Registered and not runnable: the hook exits 127 on every prompt.
+                    missing_binaries.add(binary)
+                    duplicates += 1
+                    print(
+                        f"hook_binary_missing agent={agent_id} hook={name} binary={binary}",
+                        file=sys.stderr,
+                    )
+            if not _drudge_hooks(command):
+                for root, role in _command_roles(command, tuple(_DRUDGE_HOOK_ROLES.values())):
+                    key = (event, root, role_names[role])
+                    python_counts[key] = python_counts.get(key, 0) + 1
             # The script count below only sees files under this checkout; the same role
             # registered from two checkouts is two different files and walks past it, so count
             # roles across checkout roots on their own.
@@ -1250,6 +1927,14 @@ def _report_duplicate_registrations():
                     f"hook_registered_twice agent={agent_id} count={count} event={event} script={script}",
                     file=sys.stderr,
                 )
+        for (event, root, name), count in sorted(drudge_counts.items()):
+            total = count + python_counts.get((event, root, name), 0)
+            if total > 1:
+                duplicates += 1
+                print(
+                    f"hook_registered_twice agent={agent_id} count={total} script={root}/drudge/target/release/drudge hook {name}",
+                    file=sys.stderr,
+                )
         for role in sorted(role_roots):
             roots = role_roots[role]
             if len(roots) > 1:
@@ -1271,6 +1956,11 @@ def main():
         "--list-hermes-scripts",
         action="store_true",
         help="Print every file this installer copies into ~/.hermes/scripts, one path per line",
+    )
+    parser.add_argument(
+        "--check-hermes-wiring",
+        action="store_true",
+        help="Say whether card presses and DM memory run as plugins, shell hooks, or wrongly",
     )
     parser.add_argument(
         "--check-registrations",
@@ -1297,6 +1987,9 @@ def main():
         for path in paths:
             print(path)
         return 0
+
+    if args.check_hermes_wiring:
+        return _check_hermes_wiring()
 
     if args.check_registrations:
         return _report_duplicate_registrations()

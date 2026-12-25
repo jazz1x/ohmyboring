@@ -257,12 +257,14 @@ def _fetch_engine_events(
     component: str | None = None,
     event_name: str | None = None,
     status: str | None = None,
+    since_hours: int | None = None,
 ) -> list[dict[str, Any]] | None:
     url = _event_sink_url()
     if not url:
         return None
     params = {
         "limit": str(limit),
+        "since_hours": None if since_hours is None else str(since_hours),
         "component": component,
         "event": event_name,
         "status": status,
@@ -309,6 +311,18 @@ def iter_events() -> list[dict[str, Any]]:
         if isinstance(event, dict):
             events.append(event)
     return events
+
+
+def recent_engine_events(
+    limit: int,
+    component: str | None = None,
+    event_name: str | None = None,
+    status: str | None = None,
+    since_hours: int | None = None,
+) -> list[dict[str, Any]] | None:
+    """The engine store only; None = it could not be read. Unlike `recent_events` there is no
+    fallback to the local log, which holds rows only when the DB sink failed."""
+    return _fetch_engine_events(limit, component, event_name, status, since_hours)
 
 
 def recent_events(
@@ -442,6 +456,12 @@ def gate_line(state: GateState) -> tuple[bool, str]:
             return False, f"gate={GATE_JOB} 못 잼 (unmeasurable): {reason}"
 
 
+#: Rows `drudge distill` writes for a run that spent tokens and ended with no verdict. They keep the
+#: day's budget whole and say nothing about the note, so they must not replace an earlier verdict
+#: of the same session (a failure followed by one of them would read as no failure).
+UNFINISHED_REASONS = frozenset({"draft_unusable", "note_unusable", "budget_stopped", "run_crashed"})
+
+
 def recent_resolution_failures(limit: int = 3, hours: int | None = None) -> list[dict[str, Any]]:
     if hours is None:
         raw_hours = os.environ.get("BORING_EVENT_RECENT_HOURS") or str(DEFAULT_RECENT_HOURS)
@@ -457,6 +477,8 @@ def recent_resolution_failures(limit: int = 3, hours: int | None = None) -> list
             continue
         ts = _parse_ts(str(event.get("ts") or ""))
         if ts is not None and ts < cutoff:
+            continue
+        if event.get("reason") in UNFINISHED_REASONS:
             continue
         key = _resolution_event_key(event)
         if key is None:

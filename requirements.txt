@@ -15,19 +15,8 @@ PyYAML>=6.0
 # imported lazily inside main()/dispatch() so the handlers and their tests still run without the
 # package. The brain (secretary_core) speaks to the engine, never to Slack, and needs nothing here.
 slack-sdk>=3.27
-# fastapi + uvicorn are the door's whole runtime (agents/door/door.py) — the proxy in front of
-# the Rust engine: it relays the engine's contract routes and answers its own door routes.
-# The door lives outside hooks/ on purpose: hooks stay stdlib-only, a door may have dependencies.
-fastapi>=0.110
-uvicorn>=0.29
 # langgraph, langchain_core, langchain_ollama and pydantic are the core package's dependencies:
 # their versions live in pyproject.toml (`pip install .` brings them), not here.
-# psycopg is the door's first read of the store (agents/door/approved.py — what the morning
-# card's 「해」 judged). Bare name on purpose: scripts/test_python_deps.py matches import names
-# literally and knows no extra→distribution mapping; the Dockerfile installs psycopg[binary],
-# the same distribution with the prebuilt driver.
+# psycopg is the eval gate's read of the store (data/eval/run_eval.py). Bare name on purpose:
+# scripts/test_python_deps.py matches import names literally and knows no extra→distribution mapping.
 psycopg>=3.2
-# deepagents is agents/memory/deep_agent.py — a Deep Agent whose /memories/ is BoringStore and whose
-# recall tool is BoringRetriever. It pulls 17 packages (langchain-anthropic, langchain-google-genai,
-# google-genai, anthropic, …) into the same install as the morning card; none of them is called.
-deepagents>=0.7.18

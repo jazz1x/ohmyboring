@@ -16,14 +16,18 @@ mkdir -p "$boring/agents/codex" "$boring/agents/shared" "$boring/src/ohmyboring/
 : > "$boring/agents/shared/agent_wiring.py"
 printf '#!/bin/sh\necho "verify-llm ok"\n' > "$boring/scripts/verify-llm.sh"
 chmod +x "$boring/scripts/verify-llm.sh"
+. "$ROOT/scripts/lib/fake_host_cli.sh"
+install_host_cli "$boring"
 
-stub_url="http://127.0.0.1:7865"
-python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' 7865 &
+. "$ROOT/scripts/lib/stub_port.sh"
+python3 "$STUB" '{"status":"ok","vector":true,"sync":"idle","corpus_count":5,"db_healthy":true}' "$tmp/health-stub.port" &
 srv=$!
 # (d7d) a worker that landed something, so the strict base below is not red for the ingest line.
-python3 "$ROOT/scripts/lib/events_stub.py" 5 0 0 7887 &
+python3 "$ROOT/scripts/lib/events_stub.py" 5 0 0 "$tmp/events-stub.port" &
 srv2=$!
 trap 'kill "$srv" "$srv2" 2>/dev/null; rm -rf "$tmp"' EXIT
+stub_url="http://127.0.0.1:$(await_stub_port "$tmp/health-stub.port")"
+ingest_url="http://127.0.0.1:$(await_stub_port "$tmp/events-stub.port")"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     curl -sf -m1 "$stub_url/health" >/dev/null 2>&1 && break
     sleep 0.3
@@ -40,7 +44,7 @@ run_doctor() {
     env HOME="$tmp/home" \
         BORING_HOME="$boring" \
         BORING_URL="$stub_url" \
-        BORING_INGEST_EVENTS_URL="http://127.0.0.1:7887" \
+        BORING_INGEST_EVENTS_URL="$ingest_url" \
         BORING_EVENT_LOG="$tmp/home/.cache/oh-my-boring/events.ndjson" \
         BORING_SKIP_LEDGER_PROBE=1 \
         BORING_SKIP_CONFIG_PROBE=1 \
@@ -52,7 +56,7 @@ run_doctor() {
 # Case (h) asserts doctor's own exit code, so the rest of the fixture has to pass --strict too:
 # wired hooks (with a deliverable SessionEnd command), a fresh note and hook marker, a healthy
 # compose stack, and no door. The fake docker answers only the calls doctor makes.
-mkdir -p "$tmp/home/.claude" "$tmp/fakebin" "$boring/vault/wiki" "$tmp/home/.cache/boring-distill/queue"
+mkdir -p "$tmp/home/.codex/sessions" "$tmp/home/.claude" "$tmp/fakebin" "$boring/vault/wiki" "$tmp/home/.cache/boring-distill/queue"
 touch "$boring/vault/wiki/wiki-0001.md"
 touch "$tmp/home/.cache/boring-distill/session.ts"
 cat > "$tmp/home/.claude/settings.json" <<'JSON'
@@ -63,7 +67,9 @@ cat > "$tmp/fakebin/docker" <<'SH'
 case "${1:-} ${2:-}" in
   "compose version") echo "Docker Compose version v2.27.0"; exit 0 ;;
   "compose ps") echo "boring-drudge Up"; exit 0 ;;
-  "compose exec") exit 0 ;;
+  # (d5f) graph A·B query: one row notes|linked|concepts|single, so only the card line can flip readiness.
+  # (d5g) graph-onto.sql (marked C-ONTO1-METRICS1) answers an S line plus edges; A·B answers one row.
+  "compose exec") [ "${4:-}" = boring-postgres ] && { q="$(cat)"; case "$q" in *C-ONTO1-METRICS1*) printf 'S|100|10|50|20|3|1\nE|a|x\nE|b|x\n' ;; *) echo "100|80|50|20" ;; esac; }; exit 0 ;;
 esac
 [ "${1:-}" = logs ] && { echo "INFO ready"; exit 0; }
 # (d7c) boring-agent's bind mounts: one real, filled folder of the fixture home.
@@ -77,7 +83,8 @@ run_doctor_strict() {
     env HOME="$tmp/home" \
         BORING_HOME="$boring" \
         BORING_URL="$stub_url" \
-        BORING_INGEST_EVENTS_URL="http://127.0.0.1:7887" \
+        BORING_INGEST_EVENTS_URL="$ingest_url" \
+        BORING_EVENT_SINK_URL="$ingest_url/events" \
         DOOR_URL="http://127.0.0.1:1" \
         PATH="$tmp/fakebin:$PATH" \
         DOCKER_BIN="$tmp/fakebin/docker" \

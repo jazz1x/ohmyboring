@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""redact.py 비밀 가림 시험 — drudge/src/redact.rs 시험의 이식 + pg.log_query 경계.
+"""redact.py 비밀 가림 시험 — drudge/src/redact.rs 시험의 이식.
 
 Run: python3 ohmyboring/search/test_redact.py   (no pytest dependency)
 
 토큰 가족마다 합성 토큰 하나씩 — 실제 키는 절대 시험에 안 쓴다. 깨끗한 한글·영문
 문장은 바이트 그대로 살아야 한다.
 
-Mutation targets: log_query 의 redact 호출을 빼는 변이는 pg 수준 시험이
-(가짜 커서가 받은 값으로) 사망 확인, SECRET_PATTERN 의 (?i:...) 그룹을 빼는 변이는
+Mutation targets: SECRET_PATTERN 의 (?i:...) 그룹을 빼는 변이는
 password=… 대문자·소문자 쌍 사망 확인.
 """
 
@@ -15,15 +14,13 @@ from __future__ import annotations
 
 import sys
 import unittest
-import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[2]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from ohmyboring.result import Err, Ok  # noqa: E402
-from ohmyboring.search import pg, redact  # noqa: E402
+from ohmyboring.search import redact  # noqa: E402
 
 SCRUB_CASES: tuple[tuple[str, str, str], ...] = (
     # (가족, 합성 토큰을 품은 더러운 문장, 사라져야 할 부분)
@@ -88,31 +85,6 @@ class RedactTests(unittest.TestCase):
             "redact probe 훅",
         ):
             self.assertEqual(redact.redact(clean), clean)
-
-
-class LogQueryScrubTests(unittest.TestCase):
-    """pg.log_query 가 적기 전 가림 — 가짜 커서가 받은 값으로 본다 (DB 없음)."""
-
-    def test_log_query_redacts_query_and_answer_snippet_before_insert(self):
-        conn = unittest.mock.MagicMock()
-        cur = conn.cursor.return_value.__enter__.return_value
-        row = pg.QueryLogRow(
-            endpoint="search",
-            query="redact probe password=abcdefghijklmnop1234 훅",
-            logged_hits=(),
-            sources=(),
-            answer_snippet="답에 xoxb-1234567890abcdef 실림",
-            latency_ms=3,
-        )
-        match pg.log_query(conn, row):
-            case Ok(_):
-                pass
-            case Err(e):
-                self.fail(f"log_query: {e}")
-        _, params = cur.execute.call_args[0]
-        self.assertEqual(params[1], "redact probe ‹REDACTED› 훅", "query 는 INSERT 전에 가려져야 한다")
-        self.assertEqual(params[6], "답에 ‹REDACTED› 실림", "answer_snippet 도 INSERT 전에 가려져야 한다")
-        conn.commit.assert_called_once_with()
 
 
 if __name__ == "__main__":

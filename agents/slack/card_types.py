@@ -154,6 +154,30 @@ class Advice(BaseModel):
     evidence: list[Evidence] = Field(min_length=1)
 
 
+class SealedValue(BaseModel):
+    """The value a claim replaced: its text, the note it came from, when it was sealed (ISO UTC)."""
+
+    value: str
+    note: str
+    superseded_at: str
+
+
+class ValuePair(BaseModel):
+    """One current claim of a row's note and what it replaced — `prior` is None when the engine
+    found no sealed earlier value (Absent)."""
+
+    subject: str
+    predicate: str
+    value: str
+    prior: SealedValue | None = None
+
+
+class PairsUnread(BaseModel):
+    """The engine's /claim-priors could not be read — the row says so instead of drawing Absent."""
+
+    reason: str
+
+
 class Proposal(BaseModel):
     """One thing the card advises: a bottleneck sentence, a today-do-this sentence, and the
     evidence (past notes, quoted and located) that grounds them. `subject` is the register
@@ -173,6 +197,8 @@ class Proposal(BaseModel):
     bottleneck: str = Field(min_length=MIN_BOTTLENECK_CHARS)
     advice: str = Field(min_length=MIN_ADVICE_CHARS)
     evidence: list[Evidence] = Field(min_length=1)
+    pairs: list[ValuePair] = []
+    pairs_unread: bool = False
 
 
 class ResolvedNote(BaseModel):
@@ -312,6 +338,9 @@ class ProposedVerdict(BaseModel):
     works: list[str] = []
     # Why the agent judged so — one assistant sentence, verbatim from the transcript.
     reason: str = ""
+    # The note's current claims with what each replaced, newest first; [] = not looked up.
+    pairs: list[ValuePair] = []
+    pairs_unread: bool = False
 
 
 class Rejected(BaseModel):
@@ -319,6 +348,15 @@ class Rejected(BaseModel):
     logs the reason and keeps listening."""
 
     reason: str
+
+
+#: What a repair row merges: claim subjects (split-subjects), one bundle of concept names
+#: (concept-variants), or — "concept-plural", C-MERGE-BATCH1 — every bundle whose names differ
+#: only by a plural, in one press.
+RepairKind = Literal["subject", "concept", "concept-plural"]
+
+#: The batch row has no subject of its own; this is the key its hold and its 사건 rows carry.
+PLURAL_BATCH_SUBJECT = "concept-plural-batch"
 
 
 class CardPress(BaseModel):
@@ -338,6 +376,9 @@ class RepairPress(CardPress):
 
     lane: Literal["repair"] = "repair"
     subject: str
+    #: "concept" — the row merges concept names (POST /repairs/concept-variants), not claim
+    #: subjects; an old button value without the key is a claim-subject row.
+    kind: RepairKind = "subject"
 
 
 class AdvicePress(CardPress):
@@ -356,7 +397,7 @@ class ReviewPress(CardPress):
     """The review lane's press — `session` is the proposing session a flip would judge;
     `sessions` is every session the row grouped (the press fans out to all of them; empty
     for an ungrouped row, where `session` alone is the list). `sample` is set only on a
-    확인용 무작위 표본 row, whose buttons are 맞아요/아니에요 alone."""
+    확인용 무작위 표본 row, whose buttons are 채택/거절 alone."""
 
     lane: Literal["review"] = "review"
     choice: Literal["do", "delegate", "defer", "drop"]
@@ -444,6 +485,7 @@ class ExecuteRepair(BaseModel):
 
     effect: Literal["execute_repair"] = "execute_repair"
     subject: str
+    kind: RepairKind = "subject"
 
 
 #: One element of card_press.effects' answer — which collaborator, with what arguments.
@@ -462,6 +504,24 @@ class PostedCard(BaseModel):
 #: parse validates against this, never against a language table, so a Japanese-language
 #: run folds the same three words.
 REPAIR_JUDGE_VERDICTS: tuple[str, ...] = ("same_name", "generic", "unsure")
+
+
+def fold_subject(subject: str) -> str:
+    """The engine's `ingest::group_key`: lowercase, whitespace/`_`/`-`/`.` runs folded into one `-`
+    (a dot counts like the others — `claude.md`, `claude-md`, `claude md` are one group).
+    An 이름 맞추기 group is named by its most-used raw spelling, which can move as rows come and
+    go, so a hold or a comment on the group is matched by this fold, not by the spelling."""
+    out: list[str] = []
+    prev_sep = False
+    for ch in subject.lower():
+        if ch.isspace() or ch in "_-.":
+            prev_sep = True
+            continue
+        if prev_sep and out:
+            out.append("-")
+        prev_sep = False
+        out.append(ch)
+    return "".join(out)
 
 
 class RepairJudgment(BaseModel):
@@ -506,7 +566,25 @@ class Repair(BaseModel):
     variants: list[str] = Field(min_length=2)
     rows: int
     notes: int
+    #: What the merge changes: the rows (and their notes) NOT already spelled as `subject`. An
+    #: older engine does not send them; the card then says no count rather than the total.
+    change_rows: int | None = None
+    change_notes: int | None = None
     judgment: RepairJudgment | None = None
+    #: "concept" rows come from GET /repairs/concept-variants: `subject` is the canonical's
+    #: label, `variants` every member's label (canonical first), `canonical` the key the merge
+    #: is asked by. The suffix rule is deterministic, so the row carries the rule's judgment.
+    kind: RepairKind = "subject"
+
+
+class PluralBatchRepair(Repair):
+    """The "concept-plural" row (C-MERGE-BATCH1): `rows` is the bundle count, `notes` the notes
+    the press rewrites, `examples` a few "plural → singular" lines the door chose to show. A
+    subclass, not a field on Repair: every Repair row is dumped into its card_row 사건, and the
+    rows that exist today must keep the exact fields they have."""
+
+    kind: RepairKind = "concept-plural"
+    examples: list[str] = []
 
 
 class RepairDone(BaseModel):
@@ -517,6 +595,11 @@ class RepairDone(BaseModel):
     reread_notes: int
     remaining_variants: int | None = None
     owner_held: list[str] = []
+    #: A concept merge deletes no claim rows (deleted_rows is a true 0) — it rewrites notes.
+    kind: RepairKind = "subject"
+    rewritten_notes: int | None = None
+    #: A "concept-plural" merge: how many bundles the door merged.
+    bundles: int | None = None
 
 
 class RepairFailed(BaseModel):

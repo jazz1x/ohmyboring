@@ -80,6 +80,10 @@ class InternalNamesTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(aw.internal_names(text), text)
 
+    def test_a_wiki_number_is_flagged_whole_at_five_and_six_digits(self):
+        self.assertEqual(aw.internal_names("wiki-10001 노트를 본다"), ["wiki-10001"])
+        self.assertEqual(aw.internal_names("wiki-100012 노트를 본다"), ["wiki-100012"])
+
     def test_plain_korean_with_numbers_and_dates_is_clean(self):
         text = "2026-10-19 아침에 3218건 중 212건을 다시 읽었다 (95%)"
         self.assertEqual(aw.internal_names(text), [])
@@ -90,7 +94,7 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
         )
-        out = aw.revise(_proposal(), invoke, "ko")
+        out = aw.revise(_proposal(), invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
         self.assertEqual(out.proposal.bottleneck, "문 응답이 자꾸 늦는데 이유를 모른다")
         self.assertEqual(len(invoke.prompts), 1)
@@ -100,7 +104,7 @@ class ReviseTests(unittest.TestCase):
             _answer("advise_stats 가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
             _answer("조언 집계가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
         )
-        out = aw.revise(_proposal(), invoke, "ko")
+        out = aw.revise(_proposal(), invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
         self.assertEqual(out.proposal.bottleneck, "조언 집계가 자꾸 비는데 이유를 모른다")
         self.assertEqual(len(invoke.prompts), 2)
@@ -110,7 +114,7 @@ class ReviseTests(unittest.TestCase):
         original = _proposal()
         flagged = _answer("advise_stats 가 자꾸 빈다는 걸 알았다", "오늘은 늦은 시각을 30건만 모아 본다")
         invoke = Invoker(flagged, flagged)
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "kept_original")
         self.assertEqual(out.proposal, original)
         self.assertEqual(len(invoke.prompts), 2)
@@ -120,7 +124,7 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 몇 건만 모아 본다")
         )
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "lost_facts")
         self.assertEqual(out.proposal, original)
         self.assertEqual(len(invoke.prompts), 1)
@@ -130,12 +134,12 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 응답 시각을 30건만 모아 본다")
         )
-        out = aw.revise(original, invoke, "ko")
+        out = aw.revise(original, invoke, "ko", [])
         self.assertEqual(out.revise, "rewritten")
 
     def test_an_answer_that_is_not_the_two_sentences_keeps_the_original(self):
         original = _proposal()
-        out = aw.revise(original, Invoker("모르겠다"), "ko")
+        out = aw.revise(original, Invoker("모르겠다"), "ko", [])
         self.assertEqual(out.revise, "unusable")
         self.assertEqual(out.proposal, original)
 
@@ -143,10 +147,71 @@ class ReviseTests(unittest.TestCase):
         invoke = Invoker(
             _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
         )
-        aw.revise(_proposal(), invoke, "ko")
+        aw.revise(_proposal(), invoke, "ko", [])
         prompt = invoke.prompts[0]
         self.assertEqual(prompt.count("목표:"), 1)
         self.assertEqual(prompt.count("선:"), 1)
+
+    def test_the_rewrite_prompt_explains_a_name_and_ends_proposals_one_way(self):
+        """Card polish W1: the line says explain a name (not erase it into a vague noun), and
+        both rewrite and first-write prompts carry the one proposal ending 「~하십시오」."""
+        invoke = Invoker(
+            _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        )
+        aw.revise(_proposal(), invoke, "ko", [])
+        prompt = invoke.prompts[0]
+        self.assertIn("적힌 만큼만 풀어 쓰고, 거기 없으면 지어내지 않는다", prompt)
+        self.assertIn("「~하십시오」 한 가지로 맺고", prompt)
+        self.assertIn("「~하겠습니다」", prompt)
+
+    def test_the_rewrite_reads_the_evidence_quote_and_the_records_the_first_write_read(self):
+        """Card polish 2: a name's meaning comes from the notes' own words, so the rewrite is
+        handed the quote of every evidence and the hits' text; with no records there is no block."""
+        answer = _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        invoke = Invoker(answer)
+        aw.revise(_proposal(), invoke, "ko", ["본문 한 줄\n  - 문 — 지연: 느리다"])
+        lines = invoke.prompts[0].splitlines()
+        self.assertIn("근거: 문 응답 지연이 반복된다", lines)
+        self.assertLess(lines.index("근거: 문 응답 지연이 반복된다"), lines.index("과거 기록:"))
+        self.assertEqual(lines[lines.index("과거 기록:") + 1 :][:2], ["본문 한 줄", "  - 문 — 지연: 느리다"])
+        bare = Invoker(answer)
+        aw.revise(_proposal(), bare, "ko", [])
+        self.assertIn("근거: 문 응답 지연이 반복된다", bare.prompts[0])
+        self.assertNotIn("과거 기록:", bare.prompts[0])
+
+    def test_every_evidence_quote_rides_in_order_and_whitespace_is_folded(self):
+        proposal = _proposal().model_copy(
+            update={
+                "evidence": [
+                    cc.Evidence(note="/vault/wiki/wiki-0900.md", quote="첫째 인용\n두 줄", line=2),
+                    cc.Evidence(note="/vault/wiki/wiki-0901.md", quote="둘째   인용", line=3),
+                ]
+            }
+        )
+        invoke = Invoker(
+            _answer("문 응답이 자꾸 늦는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다")
+        )
+        aw.revise(proposal, invoke, "ko", [])
+        self.assertEqual(
+            [line for line in invoke.prompts[0].splitlines() if line.startswith("근거: ")],
+            ["근거: 첫째 인용 두 줄", "근거: 둘째 인용"],
+        )
+
+    def test_the_second_pass_prompt_keeps_the_evidence_next_to_what_was_flagged(self):
+        invoke = Invoker(
+            _answer("advise_stats 가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
+            _answer("조언 집계가 자꾸 비는데 이유를 모른다", "오늘은 늦은 시각을 30건만 모아 본다"),
+        )
+        aw.revise(_proposal(), invoke, "ko", ["기록 본문"])
+        self.assertIn("근거: 문 응답 지연이 반복된다", invoke.prompts[1])
+        self.assertIn("기록 본문", invoke.prompts[1])
+
+    def test_the_first_write_prompt_has_the_ending_and_the_already_done_rule(self):
+        import card_advice as ca
+
+        prompt = ca.build_advice_prompt("주어", "risks", [], "ko")
+        self.assertIn("「~하십시오」 한 가지로 맺고", prompt)
+        self.assertIn("이미 끝난 일을 적은 것이거나", prompt)
 
 
 def _entry(proposal: cc.Proposal, **over) -> dict:
@@ -199,15 +264,24 @@ class _Graph:
 
 
 class MainTests(unittest.TestCase):
-    def _main(self, graph, door="http://door"):
+    def _main(self, graph, door="http://door", vault=None):
         import contextlib
         import io
         import os
+        import tempfile
         from unittest import mock
 
         import card
 
-        env = {"BORING_DOOR_URL": door} if door else {}
+        if vault is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            (Path(tmp.name) / "wiki").mkdir()
+            (Path(tmp.name) / "wiki" / "wiki-1.md").write_text("n")
+            vault = tmp.name
+        env = {"BORING_VAULT_DIR": vault}
+        if door:
+            env["BORING_DOOR_URL"] = door
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.dict(os.environ, env, clear=True),
@@ -232,6 +306,19 @@ class MainTests(unittest.TestCase):
         rc, _, err = self._main(_Graph({"advice_revisions": []}), door="")
         self.assertEqual(rc, 2)
         self.assertIn("BORING_DOOR_URL", err)
+
+    def test_a_missing_vault_is_exit_4_with_the_path(self):
+        rc, _, err = self._main(_Graph({"advice_revisions": []}), vault="/nonexistent/vault-x")
+        self.assertEqual(rc, 4)
+        self.assertIn("/nonexistent/vault-x", err)
+
+    def test_an_empty_vault_is_exit_4_with_the_path(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as empty:
+            rc, _, err = self._main(_Graph({"advice_revisions": []}), vault=empty)
+        self.assertEqual(rc, 4)
+        self.assertIn(empty, err)
 
 
 if __name__ == "__main__":

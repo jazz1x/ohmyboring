@@ -90,10 +90,13 @@ fi
 # scripts find the engine and use the canonical MCP server name.
 if [ -n "$AGENT" ]; then
   echo "▶ Wiring hermes-agent settings …"
-  python3 agents/shared/agent_wiring.py --install --boring-home "$PWD" || true
+  uv run --locked python --version
+  uv run --locked python agents/shared/agent_wiring.py --install --boring-home "$PWD"
 fi
 
-$COMPOSE $PROFILES up -d --build boring-drudge $AGENT
+# --remove-orphans: a boring-door container left from before the door was retired still holds
+# 127.0.0.1:7710 and the boring-door name, so the engine could not bind its second port.
+$COMPOSE $PROFILES up -d --build --remove-orphans boring-drudge ${PROFILES:+boring-postgres} $AGENT
 
 echo "▶ Waiting for boring-drudge health …"
 for _ in $(seq 1 60); do curl -sf -m3 http://127.0.0.1:7700/health >/dev/null 2>&1 && break; sleep 3; done

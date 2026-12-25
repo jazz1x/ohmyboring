@@ -33,10 +33,29 @@ echo "\$*" >> "$STUB_LOG"
 case "\$*" in
   "compose version") echo "Docker Compose version v2.29.0"; exit 0 ;;
   *"pg_restore -l"*) exit \${STUB_PGRESTORE_L_RC:-0} ;;
+  *"pg_restore -U"*) exit \${STUB_RESTORE_RC:-0} ;;
+  *"FROM document"*) echo "\${STUB_DOCS-41}" ;;
+  *"FROM pg_database"*) echo 1 ;;
+  *RENAME*) exit \${STUB_SWAP_RC:-0} ;;
+  ps\ *) printf '%s' "\${STUB_ENGINE-abc}" ;;
   *) exit 0 ;;
 esac
 STUB
-  chmod +x "$STUB_BIN/docker"
+  cat > "$STUB_BIN/uv" <<'STUB'
+#!/bin/sh
+[ "${STUB_BACKEND:-pgvector}" != unreadable ] || exit 1
+echo "${STUB_BACKEND:-pgvector}"
+STUB
+  chmod +x "$STUB_BIN/docker" "$STUB_BIN/uv"
+}
+
+engine_started() { grep -q "start boring-drudge" "$STUB_LOG"; }
+
+restored_on() { # backend
+  setup
+  printf 'realish' > "$WORK/ok.dump"
+  RC=0; FILE="$WORK/ok.dump" STUB_PGRESTORE_L_RC=0; STUB_BACKEND="$1"; export STUB_BACKEND; run "y"
+  unset STUB_BACKEND
 }
 
 teardown() { rm -rf "$WORK"; }
@@ -85,6 +104,56 @@ val_line=$(grep -n "pg_restore -l" "$STUB_LOG" | head -1 | cut -d: -f1)
 drop_line=$(grep -n "dropdb" "$STUB_LOG" | head -1 | cut -d: -f1)
 { [ "$RC" = 0 ] && [ -n "$val_line" ] && [ -n "$drop_line" ] && [ "$val_line" -lt "$drop_line" ]; }
 check "validation runs before dropdb on confirm" $?
+teardown
+
+restored_on pgvector
+{ [ "$RC" = 0 ] && engine_started; }; check "pgvector: the engine is started again" $?
+teardown
+
+restored_on surreal
+{ [ "$RC" = 0 ] && ! engine_started && grep -q "make restore-surreal" "$WORK/out" && grep -q "docker compose up -d boring-drudge" "$WORK/out"; }
+check "surreal: the engine stays stopped and the next steps are named" $?
+teardown
+
+restored_on unreadable
+{ [ "$RC" = 0 ] && ! engine_started && grep -q "docker compose up -d boring-drudge" "$WORK/out"; }
+check "unknown backend: the engine stays stopped" $?
+teardown
+
+live_dropped() { grep -Eq "dropdb .* boring$" "$STUB_LOG"; }
+swapped() { grep -q "RENAME" "$STUB_LOG"; }
+
+restore_with() { # NAME=VALUE for the stubs
+  setup
+  printf 'realish' > "$WORK/ok.dump"
+  RC=0; FILE="$WORK/ok.dump" STUB_PGRESTORE_L_RC=0; export "$1"; run "y"
+  unset "${1%%=*}"
+}
+
+restore_with STUB_DOCS=41
+{ [ "$RC" = 0 ] && swapped && ! live_dropped \
+  && [ "$(grep -n 'pg_restore -U boring -d boring_restore' "$STUB_LOG" | cut -d: -f1)" -lt "$(grep -n RENAME "$STUB_LOG" | cut -d: -f1)" ]; }
+check "the dump goes into boring_restore before the swap; boring is never dropped" $?
+teardown
+
+for broken in STUB_RESTORE_RC=1 STUB_DOCS=0 STUB_DOCS=; do
+  restore_with "$broken"
+  { [ "$RC" != 0 ] && ! swapped && ! live_dropped && engine_started && grep -q "dropdb .* boring_restore" "$STUB_LOG"; }
+  check "$broken: no swap, the scratch database dropped, the engine started again" $?
+  teardown
+done
+
+restore_with STUB_SWAP_RC=1
+{ [ "$RC" != 0 ] && ! live_dropped && engine_started; }
+check "a failed swap: the engine started again" $?
+teardown
+
+setup
+printf 'realish' > "$WORK/ok.dump"
+RC=0; FILE="$WORK/ok.dump" STUB_PGRESTORE_L_RC=0; STUB_RESTORE_RC=1; STUB_ENGINE=; export STUB_RESTORE_RC STUB_ENGINE; run "y"
+unset STUB_RESTORE_RC STUB_ENGINE
+{ [ "$RC" != 0 ] && ! engine_started; }
+check "an engine that was stopped stays stopped after a failure" $?
 teardown
 
 echo

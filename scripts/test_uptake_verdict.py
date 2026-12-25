@@ -55,10 +55,60 @@ def _event(session, used, total, when=IN_WINDOW):
     }
 
 
+class PerNoteDetailLeavesTheVerdictAlone(unittest.TestCase):
+    """The per-note list rides the same event the verdict reads; the verdict must not move."""
+
+    def test_sums_and_verdict_output_are_the_same_with_and_without_the_list(self):
+        import tempfile
+
+        import uptake_core
+
+        snippet = "the pool died because deadpool recycled a closed socket " * 3
+        hits = [{"source_path": f"/vault/wiki/wiki-{n:04d}.md", "snippet": snippet} for n in (7, 8)]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "BORING_EVENT_LOG": os.path.join(tmp, "events.ndjson"),
+                "BORING_EVENT_SINK": "spool",
+                "BORING_INJECTION_LEDGER": os.path.join(tmp, "ledger.jsonl"),
+            }
+            with mock.patch.dict(os.environ, env):
+                record = uptake_core.injection_record("s-verdict", "why", hits, 3)
+                uptake_core.append_record(record)
+                text = "[assistant] per wiki-0007.\n"
+                expected = uptake_core.session_uptake([record], text)
+                uv.distill_core.log_uptake_event(
+                    "s-verdict", "repo", text, "claude-code", distill_skipped=False
+                )
+                with open(env["BORING_EVENT_LOG"], encoding="utf-8") as handle:
+                    logged = [json.loads(line) for line in handle if line.strip()]
+        event = next(e for e in logged if e["event"] == "injection_uptake")
+        self.assertEqual((event["used_hits"], event["total_hits"]), (expected.used_hits, expected.total_hits))
+        self.assertEqual(len(event["notes"]), 2, "the list is on the event the verdict reads")
+
+        def row(attributes):
+            return {
+                "event": "injection_uptake",
+                "observed_at": IN_WINDOW,
+                "session_id": "s-verdict",
+                "attributes": attributes,
+            }
+
+        plain = {k: v for k, v in event.items() if k not in ("ts", "component", "event", "status", "otel")}
+        without = {k: v for k, v in plain.items() if k not in ("notes", "notes_handed")}
+        outputs = []
+        for attributes in (plain, without):
+            out = io.StringIO()
+            with mock.patch.object(uv, "fetch_events_paged", return_value=[row(attributes)]):
+                with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    uv.main(["--json"])
+            outputs.append(out.getvalue())
+        self.assertEqual(outputs[0], outputs[1])
+
+
 class JsonMode(unittest.TestCase):
     def _run(self, rows, argv=("--json",)):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(uv, "fetch_events", return_value=rows):
+        with mock.patch.object(uv, "fetch_events_paged", return_value=rows):
             with redirect_stdout(out), redirect_stderr(err):
                 code = uv.main(list(argv))
         return code, out.getvalue(), err.getvalue()
@@ -83,6 +133,31 @@ class JsonMode(unittest.TestCase):
         self.assertEqual(payload["unreported"], {"sessions": 2, "prompts": 9})
         self.assertIn("측정 안 된 주입", err, "the human line must still be printed, on stderr")
 
+    def test_the_paged_read_asks_for_injection_unreported_too(self):
+        """C-VERDICT-UNREPORTED1: the fixture above hands rows in, so it never noticed that the read
+        itself never asked for `injection_unreported` — the unmeasured-injection count was 0 on a
+        live window. Here the rows come from the fake engine's per-name answers, as they do live.
+        """
+        unreported = {
+            "event": "injection_unreported",
+            "observed_at": IN_WINDOW,
+            "attributes": {"aged_sessions": 2, "aged_rows": 9},
+        }
+        by_name = {"injection_uptake": [_event("a", 0, 10)], "injection_unreported": [unreported]}
+        asked = []
+
+        def events_all(_base, name, _since_hours):
+            asked.append(name)
+            return by_name.get(name, [])
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(uv.engine_read, "events_all", side_effect=events_all):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = uv.main(["--json"])
+        self.assertEqual(code, 0)
+        self.assertIn("injection_unreported", asked)
+        self.assertEqual(json.loads(out.getvalue())["unreported"], {"sessions": 2, "prompts": 9})
+
     def test_an_unreachable_engine_is_not_an_empty_one(self):
         """Exit 2 and `reachable: false`, never a zero count.
 
@@ -90,7 +165,7 @@ class JsonMode(unittest.TestCase):
         repo has now found in itself three times in one day.
         """
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(uv, "fetch_events", return_value=None):
+        with mock.patch.object(uv, "fetch_events_paged", return_value=None):
             with redirect_stdout(out), redirect_stderr(err):
                 code = uv.main(["--json"])
         self.assertEqual(code, 2)
@@ -129,7 +204,7 @@ class Midpoint(unittest.TestCase):
     def _cli(self, rows, today, argv=("--midpoint",), url_ok=True):
         err = io.StringIO()
         fetch = (lambda *a, **k: rows) if url_ok else (lambda *a, **k: None)
-        with mock.patch.object(uv, "fetch_events", fetch):
+        with mock.patch.object(uv, "fetch_events_paged", fetch):
             with mock.patch.dict(os.environ, {"BORING_TODAY": today}):
                 with redirect_stdout(io.StringIO()), redirect_stderr(err):
                     code = uv.main(list(argv))
@@ -289,12 +364,12 @@ class WindowScoping(unittest.TestCase):
         left unchanged), and the cost is the coverage denominator arriving truncated again."""
         seen = {}
 
-        def _fetch(url, limit, since_hours=None):
+        def _fetch(url, since_hours=None):
             seen["since_hours"] = since_hours
             return []
 
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(uv, "fetch_events", _fetch):
+        with mock.patch.object(uv, "fetch_events_paged", _fetch):
             with redirect_stdout(out), redirect_stderr(err):
                 uv.main([])
         self.assertIsNotNone(seen["since_hours"], "main must scope the fetch to the window")
@@ -371,7 +446,7 @@ class SessionEndDenominator(unittest.TestCase):
 
     def test_an_ended_session_with_no_uptake_row_is_the_clause_firing(self):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(uv, "fetch_events", lambda *a, **k: [self._end("a")]):
+        with mock.patch.object(uv, "fetch_events_paged", lambda *a, **k: [self._end("a")]):
             with redirect_stdout(out), redirect_stderr(err):
                 code = uv.main([])
         self.assertEqual(code, 1)
@@ -381,7 +456,7 @@ class SessionEndDenominator(unittest.TestCase):
     def test_no_ended_session_is_an_empty_sample_not_a_fault(self):
         out, err = io.StringIO(), io.StringIO()
         rows = [self._end("a", when="2026-08-01T00:00:00+00:00")]  # outside the window
-        with mock.patch.object(uv, "fetch_events", lambda *a, **k: rows):
+        with mock.patch.object(uv, "fetch_events_paged", lambda *a, **k: rows):
             with redirect_stdout(out), redirect_stderr(err):
                 uv.main([])
         self.assertNotIn("계측 조사", out.getvalue() + err.getvalue())
@@ -396,7 +471,7 @@ class RepeatedSessionEnd(unittest.TestCase):
 
     def _payload(self, rows):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(uv, "fetch_events", return_value=rows):
+        with mock.patch.object(uv, "fetch_events_paged", return_value=rows):
             with redirect_stdout(out), redirect_stderr(err):
                 code = uv.main(["--json"])
         self.assertEqual(code, 0, err.getvalue())
@@ -423,6 +498,121 @@ class RepeatedSessionEnd(unittest.TestCase):
         claude = self._payload(rows)["post_repair"]["claude-code"]
         self.assertEqual(claude["sessions"], 2)
         self.assertEqual(claude["total_prompts"], 30)
+
+
+class WindowLargerThanOnePage(unittest.TestCase):
+    """C-VERDICT-REOPEN1: `/events` clamps `limit` to 1000 rows and the last window held more, so
+    the number the script printed was a lower bound of its own sample. The default read has to walk
+    the pages, and the verdict has to come out the same way it would have on a feed with no cap."""
+
+    N = 2500
+
+    def test_a_window_that_fits_one_page_reads_the_same_by_both_paths(self):
+        """The change moves the read, not the count: where the cap never bit, the old read and the
+        new one hand `collect` the same rows, so the printed verdict is byte-identical."""
+        outputs = []
+        for argv in ([], ["--source", "events"]):
+            urlopen, _ = self._serve(self._rows(900))
+            out = io.StringIO()
+            with mock.patch.object(uv.urllib.request, "urlopen", urlopen):
+                with mock.patch.object(uv.engine_read.urllib.request, "urlopen", urlopen):
+                    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                        uv.main(["--json", *argv])
+            outputs.append(out.getvalue())
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_a_uniform_feed_keeps_its_rate_when_the_cap_comes_off(self):
+        """Same ledger, before and after: 1000 of 2500 sessions seen, then 2500 of 2500. With one
+        rate everywhere the rate cannot move — only the sample grows."""
+        rows = [dict(r, attributes=dict(r["attributes"], used_prompts=2)) for r in self._rows(self.N)]
+        rates = []
+        for argv in (["--source", "events"], []):
+            urlopen, _ = self._serve(rows)
+            out = io.StringIO()
+            with mock.patch.object(uv.urllib.request, "urlopen", urlopen):
+                with mock.patch.object(uv.engine_read.urllib.request, "urlopen", urlopen):
+                    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                        uv.main(["--json", *argv])
+            c = json.loads(out.getvalue())["post_repair"]["claude-code"]
+            rates.append((c["sessions"], c["used_prompts"], c["total_prompts"]))
+        self.assertEqual(rates, [(1000, 2000, 10000), (2500, 5000, 25000)])
+        self.assertEqual(rates[0][1] / rates[0][2], rates[1][1] / rates[1][2])
+
+    @staticmethod
+    def _rows(n):
+        # id grows with time; newest 1000 are control-heavy on purpose, so a read that stops at
+        # the first page would not just be smaller, it would be a different sample.
+        out = []
+        for i in range(1, n + 1):
+            used = 0 if i > n - 1000 else 2
+            row = _event(f"s{i}", used, 10)
+            row["id"] = i
+            out.append(row)
+        return out
+
+    def _serve(self, rows):
+        """A `urlopen` stand-in for the engine's `/events`: 1000-row clamp, newest first by id,
+        `before_id` cursor, `maybe_truncated` from the clamp itself."""
+        import urllib.parse as up
+
+        seen = []
+
+        class _Resp:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(self.body).encode()
+
+        def _urlopen(req, timeout=0):
+            url = req if isinstance(req, str) else req.full_url
+            seen.append(url)
+            q = {k: v[0] for k, v in up.parse_qs(up.urlparse(url).query).items()}
+            hits = [r for r in rows if r["event"] == q.get("event", r["event"])]
+            if "before_id" in q:
+                hits = [r for r in hits if r["id"] < int(q["before_id"])]
+            hits.sort(key=lambda r: -r["id"])
+            limit = min(int(q.get("limit", 1000)), 1000)
+            page = hits[:limit]
+            return _Resp({"entries": page, "maybe_truncated": len(hits) > limit, "limit_applied": limit})
+
+        return _urlopen, seen
+
+    def _verdict(self, argv):
+        urlopen, seen = self._serve(self._rows(self.N))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(uv.urllib.request, "urlopen", urlopen):
+            with mock.patch.object(uv.engine_read.urllib.request, "urlopen", urlopen):
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = uv.main(["--json", *argv])
+        return code, json.loads(out.getvalue()), err.getvalue(), seen
+
+    def test_the_default_read_counts_every_row_of_a_window_over_one_page(self):
+        code, payload, err, seen = self._verdict([])
+        claude = payload["post_repair"]["claude-code"]
+        self.assertEqual(claude["sessions"], self.N, f"2500 of 2500 sessions expected, stderr: {err}")
+        self.assertEqual(claude["used_prompts"], 2 * (self.N - 1000))
+        self.assertNotIn("came back full", err)
+        self.assertGreater(len([u for u in seen if "injection_uptake" in u]), 2, "it must have walked pages")
+
+    def test_the_one_page_read_is_the_old_lower_bound_and_says_so(self):
+        _, payload, err, _ = self._verdict(["--source", "events"])
+        self.assertEqual(payload["post_repair"]["claude-code"]["sessions"], 1000)
+        self.assertIn("came back full", err)
+
+    def test_the_default_source_is_the_paged_one(self):
+        with mock.patch.object(uv, "fetch_events_paged", return_value=[]) as paged:
+            with mock.patch.object(uv, "fetch_events", return_value=[]) as one:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    uv.main([])
+        self.assertTrue(paged.called)
+        self.assertFalse(one.called)
 
 
 if __name__ == "__main__":

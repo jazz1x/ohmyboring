@@ -293,6 +293,47 @@ class EventLogTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0]["session_id"], "bad")
 
+    def _verdict_then(self, *rows):
+        event_log.append_event(
+            "distill-session",
+            "distill_resolution",
+            "failed",
+            session_id="s",
+            resolution="evidence",
+            verifier_status="failed",
+        )
+        for fields in rows:
+            event_log.append_event("distill-session", "distill_resolution", "ok", session_id="s", **fields)
+        return event_log.recent_resolution_failures()
+
+    def test_unfinished_row_after_a_failure_leaves_it_red(self):
+        for reason in ("draft_unusable", "note_unusable", "budget_stopped", "run_crashed"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                failures = self._verdict_then(
+                    {"resolution": "evidence", "verifier_status": "skipped", "reason": reason}
+                )
+                self.assertEqual(len(failures), 1)
+
+    def test_real_success_after_a_failure_and_an_unfinished_row_goes_green(self):
+        failures = self._verdict_then(
+            {"resolution": "evidence", "verifier_status": "skipped", "reason": "draft_unusable"},
+            {"resolution": "evidence", "verifier_status": "pass", "remember_status": "remembered"},
+        )
+        self.assertEqual(failures, [])
+
+    def test_only_unfinished_rows_stay_green(self):
+        event_log.append_event(
+            "distill-session",
+            "distill_resolution",
+            "ok",
+            session_id="s",
+            resolution="evidence",
+            verifier_status="skipped",
+            reason="budget_stopped",
+        )
+        self.assertEqual(event_log.recent_resolution_failures(), [])
+
     def test_recent_resolution_failures_keeps_latest_failure_after_success(self):
         event_log.append_event(
             "distill-session",

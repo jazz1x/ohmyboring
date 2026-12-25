@@ -30,14 +30,6 @@ from ohmyboring.distill.resolution_event import log_skip_event
 from ohmyboring.distill.settings import distill_resolution as _distill_resolution
 
 TRANSCRIPT_FORMAT = boring_config.agent_config("claude-code").get("format") or "claude-json"
-# Direct SessionEnd distill calls the local LLM synchronously. The ceiling lives in transcript.py
-# beside the extractor that produces the text, because the two are one decision: widening what is
-# extracted is worthless if this cuts it back down. That is not hypothetical — this line read
-# `or "2000"` while extraction was producing a median of 12,420 chars, so the model saw 0.16% of a
-# median session and every extraction improvement upstream was silently discarded here.
-# `claude_distill_clamp()` reads the same DISTILL_CLAMP knob this line already honoured, so an
-# operator override behaves exactly as before. Mirrors agents/codex/distill-session.py.
-CLAMP = transcript.claude_distill_clamp()
 
 
 def extract(path):
@@ -115,12 +107,17 @@ def main() -> int:
         if session_id:
             _mark(session_id)
         return 0
-    text, was_clamped = transcript.clamp_text(text, CLAMP)
-    if was_clamped:
-        print(f"[omb-distill] transcript clamped to {len(text)} chars", file=sys.stderr)
 
     if distill_queue.enqueue(
-        distill_queue.QueueItem(session_id, "claude-code", origin, repo, text, since=since)
+        distill_queue.QueueItem(
+            session_id,
+            "claude-code",
+            origin,
+            repo,
+            text,
+            since=since,
+            until=transcript.last_timestamp(transcript_path, since),
+        )
     ):
         print("[omb-distill] queued for hermes", file=sys.stderr)
     return 0

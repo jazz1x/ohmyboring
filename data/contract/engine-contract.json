@@ -1,20 +1,5 @@
 {
-  "door_routes": [
-    "GET /approved",
-    "GET /claim-source",
-    "GET /claim-sources",
-    "GET /projects",
-    "GET /repairs/split-subjects",
-    "GET /repairs/split-subjects/samples",
-    "GET /rules",
-    "POST /gap",
-    "POST /repairs/split-subjects",
-    "POST /run/advice-write",
-    "POST /run/morning-card",
-    "POST /run/repair-judge",
-    "POST /run/weekly-card",
-    "POST /search"
-  ],
+  "door_routes": [],
   "get_shapes": {
     "/audit": {
       "optional": [],
@@ -86,7 +71,12 @@
     }
   },
   "http_routes": [
+    "GET /approved",
     "GET /audit",
+    "GET /claim-priors",
+    "GET /claim-source",
+    "GET /claim-sources",
+    "GET /closed-claims",
     "GET /events",
     "GET /health",
     "GET /mcp",
@@ -95,6 +85,10 @@
     "GET /query-log",
     "GET /recall-label-stats",
     "GET /recall-labels",
+    "GET /repairs/concept-variants",
+    "GET /repairs/split-subjects",
+    "GET /repairs/split-subjects/samples",
+    "GET /rules",
     "POST /ask",
     "POST /brief",
     "POST /compact",
@@ -102,6 +96,7 @@
     "POST /context",
     "POST /decisions",
     "POST /events",
+    "POST /gap",
     "POST /graph",
     "POST /handover",
     "POST /mcp",
@@ -110,11 +105,17 @@
     "POST /recall-labels",
     "POST /recurrences",
     "POST /remember",
+    "POST /repairs/concept-variants",
+    "POST /repairs/concept-variants/revert",
+    "POST /repairs/split-subjects",
+    "POST /repairs/split-subjects/reread",
     "POST /risks",
+    "POST /rules/match",
     "POST /search",
     "POST /stalled",
     "POST /status",
     "POST /sync",
+    "POST /uptake-edges",
     "POST /weekly"
   ],
   "mcp_tools": {
@@ -265,6 +266,23 @@
       },
       "type": "object"
     },
+    "entity": {
+      "properties": {
+        "limit": {
+          "description": "recent notes returned by `name` (default 10, clamped 1..50, echoed as limit_applied)",
+          "type": "integer"
+        },
+        "name": {
+          "description": "concept name to look up, e.g. 'hand-off'",
+          "type": "string"
+        },
+        "source_path": {
+          "description": "source_path of a note to propose established concepts for",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "events": {
       "properties": {
         "component": {
@@ -323,10 +341,43 @@
       },
       "type": "object"
     },
+    "gap": {
+      "properties": {
+        "handed": {
+          "description": "source_path of the notes you were handed (required for stale).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "missing",
+            "stale",
+            "broken"
+          ],
+          "type": "string"
+        },
+        "query": {
+          "description": "The question memory could not answer.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Your session id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "query",
+        "kind"
+      ],
+      "type": "object"
+    },
     "neighbors": {
       "properties": {
         "query": {
-          "description": "topic or document to anchor traversal on",
+          "description": "topic or document to anchor traversal on; a wiki-NNNN number in it anchors on that note (no embedding); a number with no stored note is listed in named_not_found",
           "type": "string"
         }
       },
@@ -369,7 +420,7 @@
           "type": "integer"
         },
         "max_tokens": {
-          "description": "approximate token budget (default 2000)",
+          "description": "accepted for compatibility and ignored: each leg reads a fixed pool and the answer is cut by max_results",
           "type": "integer"
         },
         "project": {
@@ -462,10 +513,12 @@
           "type": "array"
         },
         "concepts": {
-          "description": "key technical concepts/patterns (≤6)",
+          "description": "key technical concepts/patterns (1-6, required). 이미 쓰던 개념 이름을 먼저 쓴다(recall·neighbors·entity 결과의 concepts). 소문자 영어 낱말을 '-' 로 잇는다(예: mutation-testing). 단수만, 사건·PR·사이클·날짜 번호 금지(c-thread3, pr-617 아님), 넓은 한 낱말 금지(devops, blocked 아님).",
           "items": {
             "type": "string"
           },
+          "maxItems": 6,
+          "minItems": 1,
           "type": "array"
         },
         "judge": {
@@ -525,7 +578,8 @@
       },
       "required": [
         "title",
-        "body"
+        "body",
+        "concepts"
       ],
       "type": "object"
     },
@@ -542,6 +596,26 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "slice_history": {
+      "properties": {
+        "key": {
+          "description": "Subject, e.g. slice/c-514b.",
+          "type": "string"
+        },
+        "ledger_from": {
+          "description": "First ledger line you count (host file).",
+          "type": "integer"
+        },
+        "ledger_to": {
+          "description": "Last ledger line you count (host file).",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key"
+      ],
       "type": "object"
     },
     "stalled": {

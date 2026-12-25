@@ -399,13 +399,6 @@ def test_codex_collector_exits_1_and_logs_failed_when_the_write_door_is_closed()
 
 
 if __name__ == "__main__":
-    test_claude_collector_exits_1_and_logs_failed_when_the_write_door_is_closed()
-    test_codex_collector_exits_1_and_logs_failed_when_the_write_door_is_closed()
-    test_claude_backfill_does_not_claim_to_be_a_session_end()
-    test_claude_marked_respects_a_fresh_retry_marker()
-    test_claude_marked_excludes_dead_lettered_session()
-    test_claude_collector_run_makes_no_sync_request()
-    test_claude_collector_fails_when_distill_fails()
-    test_codex_collector_run_makes_no_sync_request()
-    test_codex_collector_fails_when_distill_fails()
-    print("ok - scheduler collectors")
+    from ohmyboring.run_tests import run_all
+
+    run_all(globals(), "scheduler collectors")

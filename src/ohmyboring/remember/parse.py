@@ -64,7 +64,7 @@ class Claim:
 class FrontMatter:
     """render 가 받는 머리말 칸들 — remember 가 정하는 것만 담는다."""
 
-    title: str
+    title: str | None  # 볼트에서 읽은 노트는 title 이 없을 수 있다(Rust Option) — remember 는 늘 str
     kind: str
     origin: str
     project: str
@@ -263,32 +263,6 @@ def normalize_supersedes_path(raw: str) -> str:
     if "/" not in raw:
         return f"/vault/wiki/{raw}"
     return raw
-
-
-def parse_supersedes(args: dict[str, Any]) -> Either[list[str], str]:
-    """supersedes 인자 하나 — mcp.rs:2026. 없으면 빈 목록, 모양이 다류면 -32602 사유."""
-    if "supersedes" not in args:
-        return Ok([])
-    raw = args["supersedes"]
-    if not isinstance(raw, list):
-        return Err("supersedes must be an array of source_path strings")
-    out: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            return Err("supersedes items must be strings (source_path of the note this one corrects)")
-        if item.strip():
-            out.append(normalize_supersedes_path(item.strip()))
-    return Ok(out)
-
-
-def parse_judge(args: dict[str, Any]) -> Either[str | None, str]:
-    """judge 인자 하나 — mcp.rs:2068 parse_person. 없으면 None, 어휘는 author 와 같다."""
-    if "judge" not in args:
-        return Ok(None)
-    raw = args["judge"]
-    if not isinstance(raw, str):
-        return Err("judge must be a string")
-    return parse_author(raw)
 
 
 def _parse_provenance(args: dict[str, Any]) -> Either[tuple[str, int | None], str]:
