@@ -7,6 +7,7 @@
 
 use super::pyfmt::{J, collapse, dumps, head_chars};
 use super::{Crash, Env, pyfmt};
+use crate::lock_file::open_after_making;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -211,11 +212,7 @@ pub fn append_record(env: &Env, record: &J) -> bool {
     {
         return false;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(target)
-    else {
+    let Ok(mut file) = open_after_making(target, std::fs::OpenOptions::new().append(true)) else {
         return false;
     };
     if file.lock().is_err() {
@@ -228,6 +225,7 @@ pub fn append_record(env: &Env, record: &J) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -248,6 +246,17 @@ mod tests {
     #[test]
     fn words_shed_sentence_punctuation() {
         assert_eq!(words("Per wiki-1603. Done,"), ["per", "wiki-1603", "done"]);
+    }
+
+    #[test]
+    fn the_ledgers_lock_is_on_a_file_opened_again_after_it_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join("injections.jsonl");
+        let env = Env::from_pairs(&[("BORING_INJECTION_LEDGER", ledger.to_str().unwrap())]);
+        let lost = crate::lock_file::LockFileLost::between_the_opens();
+        assert!(!append_record(&env, &J::Null));
+        drop(lost);
+        assert!(append_record(&env, &J::Null));
     }
 
     #[test]
