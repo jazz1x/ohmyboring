@@ -93,15 +93,15 @@ remember: ## Save + ingest a note immediately   make remember M="content" [T="ti
 	    '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"remember",arguments:{title:$$t,body:$$b,concepts:["manual-note"]}}}')" \
 	  | jq -r '.result.content[0].text // .error.message'
 
-COLLECT_CLAUDE = $(if $(wildcard drudge/target/release/drudge),./drudge/target/release/drudge collect claude,uv run --locked python agents/schedulers/collect-sessions.py)
+COLLECT_CLAUDE = $(if $(shell ./drudge/target/release/drudge collect claude --help >/dev/null 2>&1 && echo yes),./drudge/target/release/drudge collect claude,uv run --locked python agents/schedulers/collect-sessions.py)
 
 collect: ## Lazily collect past Claude Code sessions (one at a time)   make collect [N=1]
-	@BORING_HOME="$(CURDIR)" COLLECT_LIMIT=$${N:-1} $(COLLECT_CLAUDE)
+	@COLLECT_LIMIT=$${N:-1} $(COLLECT_CLAUDE)
 
 distill-now: ## Queue the CURRENT session, then have hermes drain the queue right now (re-runnable)   make distill-now
-	@BORING_HOME="$(CURDIR)" $(COLLECT_CLAUDE) --now
+	@$(COLLECT_CLAUDE) --now
 	@docker exec -u "$$(id -u):$$(id -g)" boring-agent /usr/local/bin/drudge distill worker --drain-only >/dev/null \
-	  || { echo 'hermes (boring-agent) is not running — the session stays queued; it is distilled on the next hermes tick'; exit 1; }
+	  || { echo 'boring-agent could not drain the queue (not running, or an image older than drudge distill worker) — the session stays queued; it is distilled on the next hermes tick'; exit 1; }
 
 smoke: ## end-to-end smoke test
 	./scripts/smoke.sh

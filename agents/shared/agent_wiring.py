@@ -612,7 +612,7 @@ def _codex_collector_command(home: str) -> list[str]:
     """`drudge collect codex`, or the Python collector where the host binary is missing or older
     than that command (`make up` builds only the image)."""
     binary = str(Path(home) / "drudge" / "target" / "release" / "drudge")
-    if _drudge_knows(binary, "collect", "codex"):
+    if os.path.isfile(binary) and _drudge_knows(binary, "collect", "codex"):
         return [binary, "collect", "codex"]
     path = Path(home) / "agents" / "codex" / "collect-sessions.py"
     if not path.exists():
