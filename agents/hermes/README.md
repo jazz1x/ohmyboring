@@ -12,7 +12,7 @@ hermes-agent connects to oh-my-boring over MCP and runs cron-driven automation.
 | `run-weekly-card.sh` | `hermes_cron_jobs.weekly-card` (`0 9 * * 1`, `deliver: local`) | Runs the weekly card through `drudge card run weekly-card`. |
 | `run-repair-judge.sh` | not in the default jobs | Runs the name-merge judge through `drudge card run repair-judge`. |
 | `run-advice-write.sh` | not in the default jobs | Pre-writes the morning card's advice through `drudge card run advice-write`; it has to run before the card. |
-| `ingest-worker.py` | `memory-ingest-worker` job (not config-driven) | Enqueues eligible Claude Code / Codex sessions into the shared distill queue and distills up to QUEUE_PER_TICK (default 3) per tick through the LangGraph distill engine. |
+| `run-ingest-worker.sh` | `memory-ingest-worker` job (not config-driven) | `drudge distill worker`: enqueues eligible Claude Code / Codex sessions into the shared distill queue and distills up to QUEUE_PER_TICK (default 3) per tick. `ingest-worker.py` stays installed as the way back. |
 | `run-curate.sh` | `memory-curate` job (every 20m, not config-driven) | `drudge curate`: for each new wiki note records in `event_log` which established concepts it would attach and which new names mean an existing one; changes nothing. Read with `drudge report curate`. |
 | `codex-collect-sessions.py` | `codex-memory-ingest-worker` job (not config-driven) | Hermes-safe wrapper that runs the repo collector, pops one eligible Codex session per tick, harvests stable rollout transcripts, skips true subagents, and stores it through the same remember path. |
 

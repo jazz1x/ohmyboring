@@ -148,12 +148,16 @@ def _drudge_knows_hook(name: str) -> bool:
     """True when the binary runs AND knows `hook <name>`: an older build has the file but exits 2
     on a hook it was built before (clap's unknown-subcommand code), and registering that command
     would fail every session. `--help` answers 0 without reading stdin or touching anything."""
-    if not _drudge_bin_runs():
+    return _drudge_knows(_drudge_bin(), "hook", name)
+
+
+def _drudge_knows(binary: str, *command: str) -> bool:
+    path = os.path.expanduser(binary)
+    if not _drudge_bin_runs(path):
         return False
-    path = os.path.expanduser(_drudge_bin())
     try:
         done = subprocess.run(
-            [path, "hook", name, "--help"],
+            [path, *command, "--help"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=10,
@@ -604,12 +608,16 @@ def _sh_quote(value: str) -> str:
     return f"'{value}'"
 
 
-def _codex_collector_path(boring_home: str | None = None) -> Path:
-    home = boring_home if boring_home is not None else BORING_HOME
+def _codex_collector_command(home: str) -> list[str]:
+    """`drudge collect codex`, or the Python collector where the host binary is missing or older
+    than that command (`make up` builds only the image)."""
+    binary = str(Path(home) / "drudge" / "target" / "release" / "drudge")
+    if os.path.isfile(binary) and _drudge_knows(binary, "collect", "codex"):
+        return [binary, "collect", "codex"]
     path = Path(home) / "agents" / "codex" / "collect-sessions.py"
     if not path.exists():
         raise FileNotFoundError(f"codex collector not found: {path}")
-    return path
+    return [sys.executable, str(path)]
 
 
 def _schedule() -> boring_config.Schedule:
@@ -621,8 +629,10 @@ def _schedule() -> boring_config.Schedule:
             raise RuntimeError(reason)
 
 
-def _codex_host_worker_plist(home: str, python: str = sys.executable) -> str:
-    collector = _codex_collector_path(home)
+def _codex_host_worker_plist(home: str) -> str:
+    program = "\n".join(
+        f"\t    <string>{_xml_escape(part)}</string>" for part in _codex_collector_command(home)
+    )
     interval_sec = _schedule().ingest_tick_minutes * 60
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -638,8 +648,7 @@ def _codex_host_worker_plist(home: str, python: str = sys.executable) -> str:
 	    <string>BORING_HOME={_xml_escape(str(home))}</string>
 	    <string>COLLECT_LIMIT=1</string>
 	    <string>CODEX_INCLUDE_ROLLOUTS=1</string>
-	    <string>{_xml_escape(python)}</string>
-	    <string>{_xml_escape(str(collector))}</string>
+{program}
   </array>
   <key>StartInterval</key>
   <integer>{interval_sec}</integer>
@@ -684,11 +693,11 @@ def _install_codex_host_worker_macos(boring_home: str | None = None) -> dict:
 
 def _install_codex_host_worker_linux(boring_home: str | None = None) -> dict:
     home = boring_home if boring_home is not None else BORING_HOME
-    collector = _codex_collector_path(home)
+    program = " ".join(_sh_quote(part) for part in _codex_collector_command(str(home)))
     job = (
         f"*/{_schedule().ingest_tick_minutes} * * * * cd {_sh_quote(str(home))} && "
         f"BORING_HOME={_sh_quote(str(home))} COLLECT_LIMIT=1 CODEX_INCLUDE_ROLLOUTS=1 "
-        f"{_sh_quote(sys.executable)} {_sh_quote(str(collector))} >>{_sh_quote(CODEX_HOST_WORKER_LOG)} 2>&1 "
+        f"{program} >>{_sh_quote(CODEX_HOST_WORKER_LOG)} 2>&1 "
         f"# {CODEX_HOST_WORKER_LABEL}"
     )
     current = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
@@ -781,6 +790,7 @@ _HERMES_ENTRY_SCRIPT_NAMES = (
     "weekly-briefing.py",
     "codex-collect-sessions.py",
     "ingest-worker.py",
+    "run-ingest-worker.sh",
     "run-morning-card.sh",
     "run-weekly-card.sh",
     "run-repair-judge.sh",
@@ -1185,12 +1195,12 @@ def _ensure_memory_ingest_worker(
     canonical repo script. This job is intentionally not exposed in boring.json hermes_cron_jobs
     because it is infrastructure, not user scheduling.
 
-    The job runs `no_agent: true` with no skill: the script offers eligible sessions to the
-    shared distill queue and drains it through the LangGraph engine itself, so hermes must
-    never call a model for it — not even when the script exits non-zero.
+    The job runs `no_agent: true` with no skill: `drudge distill worker` offers eligible sessions
+    to the shared distill queue and drains it itself, so hermes must never call a model for it —
+    not even when the script exits non-zero.
     """
     return _ensure_script_job(
-        jobs, now, "memory-ingest-worker", "ingest-worker.py", _schedule().ingest_tick_minutes
+        jobs, now, "memory-ingest-worker", "run-ingest-worker.sh", _schedule().ingest_tick_minutes
     )
 
 
