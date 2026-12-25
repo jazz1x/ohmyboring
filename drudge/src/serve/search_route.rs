@@ -593,6 +593,7 @@ pub(crate) fn parse_search_body(body: &[u8]) -> Result<SearchReq, String> {
     let project = str_field(&entries, "project", true);
     let session_id = str_field(&entries, "session_id", true);
     let max_dist = float_field(&entries, "max_dist");
+    let repo = str_field(&entries, "repo", true);
     match (
         query,
         max_results,
@@ -604,6 +605,7 @@ pub(crate) fn parse_search_body(body: &[u8]) -> Result<SearchReq, String> {
         project,
         session_id,
         max_dist,
+        repo,
     ) {
         (
             Ok(query),
@@ -616,8 +618,10 @@ pub(crate) fn parse_search_body(body: &[u8]) -> Result<SearchReq, String> {
             Ok(project),
             Ok(session_id),
             Ok(max_dist),
+            Ok(repo),
         ) => Ok(SearchReq {
             query,
+            repo,
             max_results: max_results.map_or(5, |v| v.usize()),
             max_tokens: max_tokens.map_or(2000, |v| v.usize()),
             project,
@@ -639,6 +643,7 @@ pub(crate) fn parse_search_body(body: &[u8]) -> Result<SearchReq, String> {
             project,
             session_id,
             max_dist,
+            repo,
         ) => {
             let problems: Vec<Problem> = [
                 query.err(),
@@ -651,6 +656,7 @@ pub(crate) fn parse_search_body(body: &[u8]) -> Result<SearchReq, String> {
                 project.err(),
                 session_id.err(),
                 max_dist.err(),
+                repo.err(),
             ]
             .into_iter()
             .flatten()

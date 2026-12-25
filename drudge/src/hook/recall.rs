@@ -251,7 +251,7 @@ async fn run_inner(stdin: &str, env: &Env, out: &mut Outcome) -> Result<(), Cras
 
 /// The `/search` request body: the `recall_core` knobs, with `max_dist` only when the engine
 /// judges the ceiling.
-pub(crate) fn search_body(prompt: &str, k: &Knobs) -> J {
+pub(crate) fn search_body(prompt: &str, k: &Knobs, repo: Option<&str>) -> J {
     let total = k.max_results + k.control_results;
     let mut payload = vec![
         ("query", J::str(prompt)),
@@ -265,6 +265,9 @@ pub(crate) fn search_body(prompt: &str, k: &Knobs) -> J {
     }
     if !k.ceiling_in_python {
         payload.push(("max_dist", J::Float(k.relevance_max_dist)));
+    }
+    if let Some(repo) = repo.filter(|r| !r.is_empty()) {
+        payload.push(("repo", J::str(repo)));
     }
     J::Obj(
         payload
@@ -289,7 +292,9 @@ async fn search_and_inject(
     let Ok(client) = Client::new(&env.door_url(), timeout, retries) else {
         return Ok(());
     };
-    let body = search_body(prompt, k);
+    let cwd = data.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let entry = repo_table::read(env, cwd);
+    let body = search_body(prompt, k, entry.as_ref().map(|(_, repo)| repo.as_str()));
     match client.post("/search", &body).await {
         Ok(reply) => {
             // `data.get("hits", [])` on a dict; anything else reads as no hits.

@@ -79,6 +79,40 @@ pub struct BoringConfig {
     /// Raw boring.json `checkout_roots`; read through [`BoringConfig::checkout_roots`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout_roots: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub recall_ranking: RecallRanking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecallRanking {
+    #[default]
+    Record,
+    Split,
+    On,
+}
+
+impl RecallRanking {
+    /// # Errors
+    /// The value is none of `record`, `split`, `on` or blank.
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("" | "record") => Ok(Self::Record),
+            Some("split") => Ok(Self::Split),
+            Some("on") => Ok(Self::On),
+            Some(other) => anyhow::bail!(
+                "BORING_RECALL_RANKING={other:?} is not one of record, split, on (blank = record)"
+            ),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Split => "split",
+            Self::On => "on",
+        }
+    }
 }
 
 impl Default for BoringConfig {
@@ -98,6 +132,7 @@ impl Default for BoringConfig {
             collect: CollectConfig::default(),
             hermes_cron_jobs: None,
             checkout_roots: None,
+            recall_ranking: RecallRanking::default(),
         }
     }
 }

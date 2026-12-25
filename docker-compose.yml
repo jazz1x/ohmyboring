@@ -105,6 +105,7 @@ services:
       # hermes button plugin, which has it; DOOR_*/DOOR_PG_DSN/OLLAMA_HOST served only door code).
       SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       BORING_SPLIT_SETTLE: "on"
+      BORING_RECALL_RANKING: ${BORING_RECALL_RANKING:-}
       # The door carried these two; with vector.backend=surreal the engine now does the Surreal
       # reads the door used to route (slice_history, claims, rules). No password = settings() fails.
       BORING_SURREAL_URL: ${BORING_SURREAL_URL:-http://boring-surreal:8000}

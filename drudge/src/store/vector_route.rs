@@ -65,6 +65,28 @@ impl Store {
             }
         }
     }
+
+    /// # Errors
+    /// The backend's query or the pg hydrate failed.
+    pub async fn text_search_any_word(
+        &self,
+        query: &str,
+        k: usize,
+        project: Option<&str>,
+        since_hours: Option<i32>,
+    ) -> Result<Vec<Hit>> {
+        match &self.vector_route {
+            VectorRoute::Pgvector => {
+                self.pg_text_search_any_word(query, k, project, since_hours)
+                    .await
+            }
+            VectorRoute::Surreal(client) => {
+                SurrealView { client }
+                    .text_search_any_word(query, k, project, since_hours)
+                    .await
+            }
+        }
+    }
 }
 
 impl Store {
