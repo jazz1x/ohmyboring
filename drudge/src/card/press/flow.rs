@@ -31,6 +31,7 @@ use crate::card::view::press::{
 use crate::card::wire::decode;
 use crate::hook::pyfmt::{J, collapse, dumps};
 use crate::hook::{Env, Outcome};
+use crate::lock_file::open_after_making;
 use crate::slack;
 use crate::weekly::Clock;
 use futures_util::FutureExt as _;
@@ -691,12 +692,10 @@ impl Handler<'_> {
         let dir = self.state.join("cards");
         let card_ts = card.card_ts;
         let opened = std::fs::create_dir_all(&dir).and_then(|()| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join(super::tidy::card_lock(card_ts)))
+            open_after_making(
+                &dir.join(super::tidy::card_lock(card_ts)),
+                std::fs::OpenOptions::new().read(true).write(true),
+            )
         });
         let file = match opened {
             Ok(file) => file,

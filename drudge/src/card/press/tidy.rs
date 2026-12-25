@@ -17,6 +17,8 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::lock_file::open_after_making;
+
 /// The press's own folder inside a configured state directory.
 pub const OWN_DIR: &str = "boring-card-press";
 /// The suffix of a claim whose effects ran.
@@ -214,13 +216,7 @@ fn cap_log(state: &Path) -> bool {
     if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    let Ok(held) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock)
-    else {
+    let Ok(held) = open_after_making(&lock, OpenOptions::new().read(true).write(true)) else {
         return false;
     };
     if held.try_lock().is_err() {
@@ -314,18 +310,19 @@ thread_local! {
 /// file that was locked: a name can be given to another file between the open and the lock, and
 /// an inode number is reused at once on some file systems, so the check is on the name, after.
 pub fn lock_path(path: &Path, create: bool) -> std::io::Result<Locked> {
-    let open = |append: bool| {
-        OpenOptions::new()
-            .read(true)
-            .append(append)
-            .create(create && append)
-            .truncate(false)
-            .open(path)
+    let how = |append: bool| {
+        let mut how = OpenOptions::new();
+        how.read(true).append(append);
+        how
     };
-    // a file nobody may write to (read-only) is still locked and read: only appending is lost
-    let file = match open(true) {
-        Err(e) if !create && e.kind() == std::io::ErrorKind::PermissionDenied => open(false)?,
-        other => other?,
+    let file = if create {
+        open_after_making(path, &how(true))?
+    } else {
+        // a file nobody may write to (read-only) is still locked and read: only appending is lost
+        match how(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => how(false).open(path)?,
+            other => other?,
+        }
     };
     #[cfg(test)]
     AFTER_OPEN.with(|h| {

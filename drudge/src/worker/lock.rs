@@ -8,6 +8,7 @@
 //! tick and `make distill-now`'s `docker exec`.
 
 use crate::hook::{Crash, Env, markers};
+use crate::lock_file::open_after_making;
 use std::fs::{File, TryLockError};
 
 /// The lock, held until this value is dropped (or the process ends).
@@ -26,10 +27,7 @@ pub(crate) fn acquire_file(env: &Env, name: &str) -> Result<Result<Tick, String>
     let dir = markers::mark_dir(env);
     std::fs::create_dir_all(&dir).map_err(|e| Crash(format!("OSError: {e}")))?;
     let path = dir.join(name);
-    let file = File::options()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let file = open_after_making(&path, File::options().append(true))
         .map_err(|e| Crash(format!("cannot open the tick lock {}: {e}", path.display())))?;
     match file.try_lock() {
         Ok(()) => Ok(Ok(Tick { _file: file })),

@@ -7,6 +7,7 @@
 
 use super::pyfmt::{J, collapse, dumps, head_chars};
 use super::{Crash, Env, pyfmt};
+use crate::lock_file::open_after_making;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -211,11 +212,7 @@ pub fn append_record(env: &Env, record: &J) -> bool {
     {
         return false;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(target)
-    else {
+    let Ok(mut file) = open_after_making(target, std::fs::OpenOptions::new().append(true)) else {
         return false;
     };
     if file.lock().is_err() {
