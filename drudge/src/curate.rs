@@ -933,6 +933,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_that_is_not_json_does_not_block_the_next_note() {
+        let scene = Scene::new().await;
+        scene.started().await;
+        scene.note(2, "[]");
+        scene.note(3, "[]");
+        scene.fake().replies = vec!["I cannot tell.".to_owned()];
+        let out = scene.pass().await;
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        assert_eq!(scene.kinds(), ["failed", "proposed"]);
+        assert_eq!(scene.state().last, 3);
+    }
+
+    #[tokio::test]
     async fn a_model_400_on_one_note_does_not_block_the_next() {
         let scene = Scene::new().await;
         scene.started().await;
